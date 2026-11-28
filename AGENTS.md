@@ -6,27 +6,80 @@ Build a small, usable, non-destructive desktop video editor. The motivating work
 
 All media assets and their streams are peers. No asset is inherently the reference, the best picture or the correct soundtrack. The output has its own timeline and may incorporate any portion of any asset. Audio and picture can be chosen and edited independently; multiple audio tracks can contribute simultaneously. Do not infer a preferred source from resolution, filename, language or import order.
 
-## Agent workflow
+## Agent workflow — one task, one commit
 
-- Read this file and the assigned `TASK_XX.md` before changing code. Execute tasks in numerical order unless the human directs otherwise. Inspect the existing repository first; do not replace existing working implementations merely to match this specification. If a contract must change, document why and update its consumers and tests.
-- Each task is a complete, bounded implementation milestone. Do not implement later tasks speculatively. If a prerequisite is absent, report it and implement only the minimum needed to satisfy the current task safely. Do not mark a task complete on the basis of stubs, fake media or mocked UI alone.
-- Run existing tests plus the new tests; add regression tests for every bug fixed. Run the task's manual acceptance checks where the environment supports them. Report what was actually executed, failures, limitations and files changed. Do not claim GUI playback or rendering was verified without doing so.
-- Keep `README.md` accurate. Maintain `docs/architecture.md` for decisions and invariants, `docs/progress.md` for task completion, deviations and outstanding checks. Record deliberate scope changes instead of silently changing requirements. Do not commit unless asked.
-- Never overwrite imported assets. Never delete user media or overwrite an existing output without explicit consent. Use disposable synthetic fixtures, not the user's films, in tests.
+These instructions apply equally to the implementer and to any coordinating or
+reviewing agent. For the current batch, the assigned task's **Acceptance**
+section is the complete verification obligation, not a starting point for an
+additional audit. Preserve the existing product contracts.
+
+1. **Identify the boundary.** Read this file, TASK_PLAN.md for the next
+   assignment, and that assignment. Inspect the named code and existing tests.
+   State the outcome and intended checks in a short progress update. Read
+   additional code only as needed to understand the change.
+2. **Implement the named change.** Prefer the smallest coherent change that
+   preserves the existing behaviour outside the task. Reuse existing code and
+   tests. For a defect, add or adapt a focused regression that demonstrates the
+   defect and has an independently justified expectation. Use real synthetic
+   media where the task requires media correctness. Do not build a second
+   implementation, test harness, abstraction or diagnostic programme merely
+   to provide additional reassurance.
+3. **Handle discoveries by scope.** If a discovery is necessary to meet the
+   current acceptance criteria, address it within the assigned boundary. If
+   unrelated, append a one- or two-line deferred finding in docs/progress.md:
+   observed symptom, location/evidence, and existing follow-up task if known.
+   Continue without investigating, reproducing, benchmarking, assigning a
+   root cause, writing tests for or fixing that finding. Do not create tasks
+   or expand acceptance. If the finding actually blocks an acceptance check
+   and a fix would exceed scope, record the failing check and the reason it
+   blocks completion; stop and request a reviewer decision. Do not silently
+   relax a contract or hide a failing test.
+4. **Verify once against the named acceptance.** Run the specified focused
+   checks after the change and rerun an affected check only when needed to
+   establish that a relevant fix worked. Check lint on changed Python files.
+   A named test failure is not a pass; an already documented, unrelated
+   failure remains visible. Do not run the full suite, extra suites, duplicate
+   independent measurements, mutation experiments, repeated green runs or
+   desktop scripts unless the assignment explicitly calls for them or a
+   reviewer requests them. Full-suite and integration verification belong to
+   the designated checkpoints. If an unexpected relevant failure cannot be
+   resolved within scope, follow the blocker procedure instead of widening it.
+   The coordinator may inspect the diff, results and evidence, but must not
+   repeat a completed acceptance run just to confirm the implementer's run.
+5. **Finish.** Once acceptance is satisfied, append a brief entry to
+   docs/progress.md: change, checks/exit status (include counts, skips and
+   measured elapsed time when available), deferred findings, DONE. Update
+   architecture/README only if their existing statements would be incorrect.
+   Give a short completion update and **commit immediately**, with subject
+   `TASK_<id>: <one outcome>` and a short body listing the acceptance checks
+   and result. One completed task per commit: never combine assignments into a
+   single commit or start the next task before committing the current one.
+   Do not continue improving or checking a completed task. For a blocked task,
+   record BLOCKED, commit the progress note (not a knowingly broken fix),
+   preserve unfinished work separately, and wait for a reviewer; never mark it
+   complete. The coordinator follows the same rules when dispatching work.
+
+For tasks outside the lean pilot, follow their own stated acceptance criteria,
+including explicitly scheduled full-suite and desktop checks. Do not run
+unrequested extra suites. A successful command with missing dependencies or
+skipped required cases is not evidence of those cases passing. For a
+long-running required check, capture exit status and logs; do not busy-poll.
+Report only what was observed, not inferred real-film/playback quality.
 
 ## Active corrective roadmap (after TASK_12)
 
-The previous TASK_12 was intentionally left unaccepted at `52f586e`. Do not rerun its broad instructions end to end. The historical report in TASK_12.md is evidence; TASK_12b onwards are the current instructions. The old TASK_13–15 have been superseded. Older references to those numbers (including in progress/architecture notes) describe the previous roadmap, not the new assignments. See TASK_PLAN.md for the precise order and coverage.
+TASK_12 was intentionally left unaccepted at `52f586e`; its remaining scope
+was superseded by TASK_12b onward. TASK_PLAN.md defines the order. Do not read
+old task instructions as additional requirements, revise the roadmap yourself
+or implement future work. Record unrelated defects rather than solving them.
 
-For the corrective roadmap:
-
-- Work on **one assigned task at a time**. Before editing, state the single outcome, relevant files, smallest reproduction and intended test. Do not start the next task, fix unrelated findings, or alter the plan files to make an assignment easier. Log unrelated findings for review.
-- Separate diagnosis from implementation. For a bug, first establish a reproducible failing check whose expectation is independently justified (hand-worked exact arithmetic, measured fixture metadata, decoded media, or a simple reference implementation). Test the test: ensure a fixture actually contains what it claims, compare frame numbers versus seconds, and verify tool versions. Never derive expected output from the same implementation being tested.
-- Run focused baseline tests, one minimal change, then focused regression and affected suites. Record commands, actual/expected values, exit codes, elapsed time and skips. Run the complete suite at explicit checkpoints (TASK_12m, TASK_22c, TASK_35, TASK_37), or when a shared interface changes broadly; run the three unattended desktop scripts at TASK_12m and TASK_37, and the shorter A/B and teardown checks at TASK_35. This focused-testing rule supersedes the earlier instruction to run every existing test after each tiny task. The current known-red picture baseline is allowed only up to its designated corrective checkpoint; report remaining failures by name, never hide them through skips or loosened expectations.
-- Give brief visible progress updates at diagnosis, first measurement and verification, not just tool activity. Keep the task record in docs/progress.md concise: observation, change, evidence, remaining problem, status (DONE / BLOCKED / DIAGNOSTIC). Record architecture decisions when they change. Do not repeat the full task specification in progress notes.
-- If an experiment contradicts the intended contract, stop and explain the contradiction before changing the contract. If two materially different attempted fixes fail or work expands beyond the assigned boundary, stop with a minimal reproducible case, smallest failing test/log, hypotheses already ruled out and one proposed next experiment. Ask for a narrower follow-up or reviewer decision; do not keep rewriting the system. A blocked milestone is not accepted. Diagnostic-only milestones may intentionally leave named production defects red.
-- For long runs capture stdout/stderr and exit status in a durable local log, use explicit timeouts and check the actual process. Reproduce hangs with fixed test order and faulthandler. When comparing revisions in a worktree, ensure PYTHONPATH/import path points at that worktree, not an editable install from another checkout. Never use modified tests to mask a genuine regression.
-- Preserve TASK_09–11 safety/document/audio behaviour. No source is preferred, no automatic alignment or feature work before the final human review.
+The lean pilot begins at TASK_17b. Execute only the currently assigned task;
+if asked to execute the batch, advance through its listed tasks individually
+with a commit between them and stop at the stated batch boundary for review.
+Preserve TASK_09–11 safety/document/audio behaviour and the picture contracts
+completed in TASK_12b–12n. The existing 18-versus-16 thread-budget failure
+belongs to TASK_22. Never overwrite or delete imported media, or overwrite an
+existing output without explicit consent. Use disposable synthetic fixtures.
 
 ## Proposed technical defaults (change only with rationale)
 
@@ -68,4 +121,4 @@ TASK_00–TASK_08 deliver the manual editor. Do not start automated matching unt
 
 ## Quality bar
 
-Tests must cover fractional rates, nonzero stream origins, gaps, independent tracks, clipping boundaries, long timelines, invalid edits and failure/cancellation paths as relevant. Integration fixtures must have distinguishable video and audio so correctness is measurable (e.g. solid-colour sections and sine tones at different frequencies); testing only file existence is insufficient. For real-world format features not implemented, fail clearly rather than silently produce incorrect media. Avoid adding unrelated functionality.
+Across the project, tests must cover fractional rates, nonzero stream origins, gaps, independent tracks, clipping boundaries, long timelines, invalid edits and failure/cancellation paths as relevant. Integration fixtures must have distinguishable video and audio so correctness is measurable (e.g. solid-colour sections and sine tones at different frequencies); testing only file existence is insufficient. For real-world format features not implemented, fail clearly rather than silently produce incorrect media. Avoid adding unrelated functionality.
