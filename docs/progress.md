@@ -2890,6 +2890,85 @@ request first; the guard is therefore tested through a fake child only.
 
 ---
 
+## TASK_17c — Source-window extraction belongs to the runner — DONE
+
+**Single outcome.** `media/extractor.py` (its `subprocess.run(capture_output=True)`
+replaced by `media.process.run_process`, plus one unique owned output path per request
+and removal of that request's own partial file), `tests/test_extractor.py` (four new
+fake-child / output-ownership tests; the three existing extraction tests unmodified)
+and one sentence of `docs/architecture.md`. `media/process.py`, the other media
+modules, `ui/viewer.py` (its call stays synchronous), the preview caches and every
+preview file the viewer already made are untouched; `StreamPreview`'s fields,
+`covers()`, the `-map 0:<index>` selection, the `-ss`/`-t` interval arguments, both
+codec chains and the 60 s `MAX_WINDOW_SECONDS` cap are unchanged.
+
+**Observation.** `extract_stream_window` wrote a **name fixed for the whole
+directory** — `stream_<index>_preview.mka` / `.mp4` — with ffmpeg's `-y`, so two
+requests for one stream shared one file and either one overwrote whatever was already
+there, including a file that was never its own. The child ran under
+`subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)`: no cancellation
+at all and no byte bound on either pipe. A cancelled or failed pass left its partial
+output in the caller's directory, and FFmpeg's answer was discarded — every failure
+path was a bare `return None` with nothing recorded.
+
+**Change.** The runner owns the child. `cancel` is a `threading.Event` read before
+launch and while waiting, independent of output, and `ProcessCancelled` becomes the new
+`StreamPreviewCancelled` — its own outcome for TASK_19 to catch, never a `None` that
+would read as "FFmpeg cannot preview this stream". The output path is claimed by
+`tempfile.mkstemp` (prefix `stream_<index>_`, container suffix last because that is how
+ffmpeg chooses the muxer) before the child starts, so it cannot land on an existing file
+and `-y` only ever meets the empty file this call just made. Capture reflects where the
+answer actually is: the preview is the file on disk, not a pipe payload, so
+`stdout_limit=0` — drained, so a printing child can never block on it, and nothing of it
+kept — while the log keeps its tail at one measured pipe-full
+(`DIAGNOSTIC_LIMIT = DEFAULT_CAPTURE_LIMIT`), as in `thumbnails.py` and `waveform.py`.
+Ordinary failure still answers `None`, and now records why: a warning on
+`video_editor.media.extractor` carrying FFmpeg's bounded last 300 characters and how
+many bytes of its log were dropped (`_stderr_note`, the same note `waveform.py` builds,
+built from the capture a result, a timeout and a launch failure all carry).
+`_discard` removes only the path this call created — on cancellation, on a
+launch/timeout/runner failure and on a non-zero exit or missing file — and never the
+caller's directory.
+
+**Checks** (`-p no:randomly`, offscreen, wrapped in `timeout 600`; one run):
+
+- the task's own command — `pytest -q tests/test_extractor.py` — **7 passed / 0 failed /
+  0 skipped in 2.61 s**, exit 0: the audio-only, video-window-offset and missing-source
+  tests unmodified in expectation, plus cancellation-and-reap of a flooding silent
+  child, ordinary failure leaving nothing and recording the reason, a pre-existing file
+  in the caller's directory surviving with its bytes, and two requests for one stream
+  owning distinct output paths.
+- `ruff check` clean on the two changed Python files; `git status` limited to them plus
+  the doc lines.
+
+**Measured process state** (`/tmp/opencode/m17c/measure_children.py`, which drives the
+test module's own fake and helpers and reads the kernel's direct-child list
+`/proc/self/task/*/children`): the fake child writes 50 bytes at the output path it was
+given, then **73 755 B** of stderr (past one pipe-full of 65 536 B), then sleeps for
+60 s. **0 children before → 1 during (its pid present) → 0 after**, `os.kill(pid, 0)`
+answers `ProcessLookupError`, the call answers `StreamPreviewCancelled` **0.012 s** after
+the Event was set (against the test's 1 s bound, ~40x the measured worst honest path for
+a child that obeys `SIGTERM`), that request's partial file is gone, the sibling file in
+the same directory is byte-identical, no `process-runner-*` thread survives and exactly
+one child was started. The flood regression cannot pass without draining: the fake
+writes its "ready" marker only after its whole stderr flood, which a caller that leaves
+one pipe-full unread can never let happen, and every wait is bounded (20 s readiness,
+30 s join, 1 s cancel), so the old defect answers with a named failure instead of
+hanging the suite.
+
+**Left open, by name.** (1) `ui/viewer.py` still calls `extract_stream_window`
+synchronously on the GUI thread, sized to the whole stream when its end is known, and
+nothing catches `StreamPreviewCancelled` yet: the Event, the worker and the cancellation
+are TASK_19. (2) These previews have no retention policy: with one unique name per
+request, a caller-supplied `out_dir` now accumulates one file per extraction instead of
+reusing one name per stream, and the per-call `tempfile.mkdtemp` directory used when
+`out_dir` is `None` is still never pruned. Defining that policy is out of this task's
+stated boundary (no new preview policy, no cleanup of existing viewer files). (3)
+`media/capability.py` and `diagnostics.py` still own their `subprocess.run` calls
+(TASK_23).
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
@@ -2925,11 +3004,12 @@ request first; the guard is therefore tested through a fake child only.
   `terminate(); wait(timeout=2)` then `kill()` with **no `wait()` after `kill()`**, so the
   child is reaped only when the `Popen` object is collected (TASK_17b2); the identical
   `media/thumbnails.py::_stop` was removed in TASK_17b when that pass moved onto the runner.
-  (2) Three
-  `subprocess.run(..., capture_output=True, timeout=…)` sites — `media/extractor.py:80`,
-  `media/capability.py:293` (the picture-capability preflight a still and an export both go
+  (2) Two
+  `subprocess.run(..., capture_output=True, timeout=…)` sites — `media/capability.py:293`
+  (the picture-capability preflight a still and an export both go
   through, so a cancellation there is still noticed only between steps) and
-  `diagnostics.py:68` — have no cancellation and no size bound (TASK_17c onward).
+  `diagnostics.py:68` — have no cancellation and no size bound; `media/extractor.py` was
+  moved onto the runner in TASK_17c.
 - **Open: the import pool's parked threads break the long-project thread budget.**
   `scripts/long_project_check.py` fails "background work does not grow one thread per clip
   or per track": 18 OS threads against a bound of 16, the extra two named

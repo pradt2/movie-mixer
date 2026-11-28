@@ -1196,9 +1196,12 @@ truncated bytes, and a raw still decode is bounded to exactly `width × height �
 Then the timeline's thumbnail pass (TASK_17b) and its audio envelope pass
 (TASK_17b2), the latter keeping the metadata answer strictly at 512 KiB — over
 five times the largest legal answer — and parsing only after the child has exited
-0.
-Still on their own `subprocess` calls: `media/capability.py`, `media/extractor.py`
-and `diagnostics.py`; moving them is TASK_17c–23. Its binding properties, all
+0; then the source-window extraction the viewer uses for a stream its playback
+backend cannot address (TASK_17c), which discards stdout because its answer is the
+file on disk, keeps only a bounded tail of the log, and claims its output path with an
+exclusive create so one request can no longer overwrite another request's file or a
+file the caller already had.
+Still on their own `subprocess` calls: `media/capability.py` and `diagnostics.py`. Its binding properties, all
 measured (see the TASK_13, TASK_14, TASK_16 and TASK_17 records in
 `docs/progress.md`):
 

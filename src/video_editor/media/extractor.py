@@ -4,18 +4,53 @@ Qt Multimedia plays whole files and chooses elementary streams itself. When
 the user selects a specific stream that the playback backend cannot address
 directly (e.g. a second audio track), we extract a short window of exactly
 that stream instead of silently playing something else.
+
+The extraction is one child, and it belongs to
+:func:`video_editor.media.process.run_process` (TASK_17c), which owns both of
+its pipes: it drains them on their own threads, so a child whose stderr passes
+one pipe-full cannot block, and it terminates and reaps on every early outcome.
+The preview is a file on disk and never a pipe payload, so none of stdout is
+retained (limit 0: it is still drained, so the child cannot block on it) while
+stderr is kept only as one measured pipe-full tail, with what fell out named in
+the log rather than silently cut.  The output path is this request's own,
+claimed by an exclusive create before the child starts: one fixed name inside a
+caller-supplied directory met two requests for one stream with a single file
+and ffmpeg overwrote whatever was already there.  A stopped request answers
+:class:`StreamPreviewCancelled` (TASK_19 catches it); everything else that goes
+wrong answers ``None`` and records the bounded reason in the log.  Only a
+completed preview is ever returned, and a cancelled or failed request removes
+the file it made and nothing else.
 """
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import os
 import shutil
-import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+from .process import (
+    DEFAULT_CAPTURE_LIMIT,
+    CapturePolicy,
+    ProcessCancelled,
+    ProcessError,
+    ProcessLaunchError,
+    ProcessTimeout,
+    run_process,
+)
+
+log = logging.getLogger(__name__)
+
 MAX_WINDOW_SECONDS = 60
+#: one pass's FFmpeg log, kept as the tail where FFmpeg's own error line is: it is
+#: a diagnostic, so one measured pipe-full is kept and nothing larger is ever
+#: held, with what fell out reported rather than silently cut
+DIAGNOSTIC_LIMIT = DEFAULT_CAPTURE_LIMIT
 
 
 @dataclass(frozen=True)
@@ -30,6 +65,15 @@ class StreamPreview:
         return self.window_start <= asset_local_time < self.window_start + self.duration
 
 
+class StreamPreviewCancelled(Exception):
+    """The caller no longer wants this preview, so there is nothing to report.
+
+    Its own outcome and never a ``None`` that would read as "FFmpeg cannot
+    preview this stream": a stopped request says nothing about the stream, and
+    leaves no half-written file behind for someone to play.
+    """
+
+
 def extract_stream_window(
     asset_path: Path,
     stream_index: int,
@@ -38,12 +82,17 @@ def extract_stream_window(
     start: Fraction,
     duration: Fraction,
     out_dir: Path | None = None,
+    cancel: threading.Event | None = None,
     timeout: float = 120,
 ) -> StreamPreview | None:
     """Extract ``[start, start+duration)`` (asset-local) of one stream.
 
     Returns None when ffmpeg cannot produce the preview; callers must then
-    report the limitation instead of substituting different media.
+    report the limitation instead of substituting different media.  A ``cancel``
+    :class:`threading.Event` is read before launching and while waiting,
+    independent of any output, and such a stopped request raises
+    :class:`StreamPreviewCancelled` instead.  Either way the output file this
+    call created is gone again: only a completed preview is returned.
     """
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -53,11 +102,22 @@ def extract_stream_window(
         return None
     directory = out_dir or Path(tempfile.mkdtemp(prefix="ve_preview_"))
     if kind == "audio":
-        out_path = directory / f"stream_{stream_index}_preview.mka"
+        suffix = ".mka"
         codec_args = ["-vn", "-c:a", "pcm_s16le"]
     else:
-        out_path = directory / f"stream_{stream_index}_preview.mp4"
+        suffix = ".mp4"
         codec_args = ["-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+    # This request's own output name, claimed before the child starts.  One fixed
+    # name inside a caller-supplied directory met two requests for the same stream
+    # with the same file, and ffmpeg's `-y` overwrote whatever was already there, so
+    # one pass could destroy a preview another request owned.  An exclusive create
+    # cannot land on an existing file, so `-y` below only ever meets the empty file
+    # this call just made.
+    try:
+        out_path = Path(_claim_output(directory, stream_index, suffix))
+    except OSError as exc:
+        log.warning("cannot claim a preview file in %s: %s", directory, exc)
+        return None
     start_f = float(start)
     cmd = [
         ffmpeg,
@@ -76,12 +136,77 @@ def extract_stream_window(
         *codec_args,
         str(out_path),
     ]
+    # The answer is the file on disk, not this pipe, so none of stdout is kept; it is
+    # still drained, so a child that prints cannot block on it.  The log is only ever
+    # a diagnostic, so it keeps its tail, which is where FFmpeg's own error line is.
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
+        proc = run_process(
+            cmd,
+            timeout=timeout,
+            cancel=cancel,
+            capture=CapturePolicy(stdout_limit=0, stderr_limit=DIAGNOSTIC_LIMIT),
+        )
+    except ProcessCancelled as exc:
+        _discard(out_path)
+        raise StreamPreviewCancelled(
+            f"preview of stream {stream_index} was cancelled: {exc}"
+        ) from exc
+    except (ProcessLaunchError, ProcessTimeout, ProcessError) as exc:
+        _discard(out_path)
+        log.warning(
+            "no preview of stream %s of %s: %s%s",
+            stream_index,
+            asset_path,
+            exc,
+            _stderr_note(exc.stderr, exc.stderr_dropped),
+        )
         return None
     if proc.returncode != 0 or not out_path.is_file():
+        _discard(out_path)
+        log.warning(
+            "no preview of stream %s of %s (ffmpeg exited %s)%s",
+            stream_index,
+            asset_path,
+            proc.returncode,
+            _stderr_note(proc.stderr, proc.stderr_dropped),
+        )
         return None
     return StreamPreview(
         path=out_path, window_start=start, duration=duration, owned=True
     )
+
+
+def _claim_output(directory: Path, stream_index: int, suffix: str) -> str:
+    """An output path this request owns, created exclusively so it is new.
+
+    The suffix stays last, because that is how ffmpeg chooses the container.
+    """
+    handle, name = tempfile.mkstemp(
+        dir=str(directory), prefix=f"stream_{stream_index}_", suffix=suffix
+    )
+    os.close(handle)
+    return name
+
+
+def _discard(out_path: Path) -> None:
+    """Remove this request's own output, and never anything else.
+
+    That path came from this call's own exclusive create, so it is never a file
+    the caller or another request already had, and the directory itself - which
+    this call may not even own - is never touched.
+    """
+    with contextlib.suppress(OSError):
+        out_path.unlink(missing_ok=True)
+
+
+def _stderr_note(stderr: bytes, dropped: int) -> str:
+    """FFmpeg's own last words, bounded, and how much of its log fell out.
+
+    Built from the capture every outcome carries - a result, a timeout or a
+    launch failure - so no path through this function loses the diagnostic.
+    """
+    text = stderr.decode("utf-8", "replace").strip()[-300:]
+    note = f": {text}" if text else ""
+    if dropped:
+        note += f" ({dropped} bytes of its log were dropped)"
+    return note
