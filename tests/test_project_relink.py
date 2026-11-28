@@ -2,12 +2,13 @@
 
 A relink must be explicit, must validate the replacement against the material
 the project already uses, must never retime a clip, and must be undoable. FFmpeg
-probing itself is covered by the media tests; here the replacement is a
-constructed asset record so every case is deterministic.
+probing itself is covered by the media tests; here the replacement is a constructed
+asset record, or the probe is a stub, so every case is deterministic.
 """
 
 from __future__ import annotations
 
+import threading
 from fractions import Fraction
 
 import pytest
@@ -21,7 +22,13 @@ from video_editor.media.assets import (
     StreamKind,
     StreamMetadata,
 )
-from video_editor.media.relink import RelinkError, relink_asset
+from video_editor.media.ffprobe import CANCELLED_MESSAGE, ProbeResult
+from video_editor.media.relink import (
+    RelinkCancelled,
+    RelinkError,
+    probe_replacement,
+    relink_asset,
+)
 
 F = Fraction
 
@@ -242,6 +249,69 @@ def test_a_container_offset_is_reported_without_changing_source_times(tmp_path):
     assert any("presentation timeline starts at 2/5s" in note for note in plan.notes)
     assert all(source.input_start == F(2, 5) for source in plan.sources)
     assert all(source.origin == F(0) for source in plan.sources)
+
+
+# ------------------------------------------------------------ the probe adapter
+
+
+def test_a_cancelled_relink_probe_is_its_own_outcome(tmp_path, monkeypatch):
+    """Being stopped must not look like a file this project refuses."""
+    candidate = tmp_path / "b.mkv"
+    candidate.write_bytes(b"the probe is what is stubbed here")
+    project = a_project()
+    original = an_asset(tmp_path / "a.mkv")
+
+    answers: list[str] = []
+    handed: list[object] = []
+    seen_stopped: list[bool] = []
+
+    def fake_probe(path, *, cancel=None):
+        """Stands in for the name `media.relink` calls, and reads the token it gets."""
+        handed.append(cancel)
+        seen_stopped.append(cancel is not None and cancel.is_set())
+        return ProbeResult(path=path, metadata=None, error=answers.pop(0))
+
+    monkeypatch.setattr("video_editor.media.relink.probe_file", fake_probe)
+
+    # the adapter's own answer: the probe says "cancelled"
+    token = threading.Event()
+    answers.append(CANCELLED_MESSAGE)
+    carrier = None
+    with pytest.raises(RelinkCancelled) as stopped:
+        carrier = probe_replacement(candidate, cancel=token)
+    assert carrier is None  # a stopped probe returns no replacement asset
+    assert len(handed) == 1 and handed[0] is token  # the caller's own Event, passed through
+    assert hasattr(handed[0], "is_set")  # and it is a real token the probe can watch
+    assert seen_stopped == [False]  # the probe saw it live and not yet set
+    assert "cancelled" in str(stopped.value)
+    assert "could not be probed" not in str(stopped.value)  # never dressed as a refusal
+
+    # and the relink path stops with it: no RelinkPlan is built for a stopped request
+    answers.append(CANCELLED_MESSAGE)
+    plan = None
+    with pytest.raises(RelinkCancelled):
+        plan = relink_asset(original, candidate, project.sources, project.clips)
+    assert plan is None
+    assert project.sources == a_project().sources  # nothing was re-pointed
+
+    # a token stopped by the time the probe answered, whatever it printed: the same
+    # outcome, and still no asset
+    token.set()
+    answers.append("ffprobe: invalid data found")
+    with pytest.raises(RelinkCancelled):
+        probe_replacement(candidate, cancel=token)
+    assert handed[-1] is token and seen_stopped[-1] is True
+
+    # an unreadable file with nobody stopping keeps today's answer exactly: a carrier
+    # asset whose probe_error validation then refuses, as plain RelinkError
+    answers.append("ffprobe: invalid data found")
+    broken = probe_replacement(candidate)  # the existing synchronous call form
+    assert handed[-1] is None
+    assert broken.metadata is None and broken.probe_error == "ffprobe: invalid data found"
+    with pytest.raises(RelinkError) as refused:
+        relink_asset(original, candidate, project.sources, project.clips, replacement=broken)
+    assert not isinstance(refused.value, RelinkCancelled)
+    assert "could not be probed" in str(refused.value)
 
 
 # ------------------------------------------------------- the composition update

@@ -23,16 +23,26 @@ the asset exactly as it was.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..core.model import Clip, StreamSource
 from .assets import Asset, AssetMetadata
-from .ffprobe import ProbeResult, probe_file
+from .ffprobe import CANCELLED_MESSAGE, ProbeResult, probe_file
 
 
 class RelinkError(Exception):
     """The relink could not even be attempted (unreadable replacement, ...)."""
+
+
+class RelinkCancelled(RelinkError):
+    """The user stopped asking before the replacement was probed.
+
+    Its own outcome and never an :class:`Asset` carrying an ordinary ``probe_error``:
+    "this file cannot be read" and "nobody wants this answer any more" are different
+    answers, and only the first one is a judgement about the file.
+    """
 
 
 @dataclass(frozen=True)
@@ -178,12 +188,28 @@ def _stream_summary(metadata: AssetMetadata | None) -> str:
     ) or "no streams"
 
 
-def probe_replacement(path: Path) -> Asset:
-    """Probe a candidate file into an asset record (identity from the file)."""
+def probe_replacement(path: Path, *, cancel: threading.Event | None = None) -> Asset:
+    """Probe a candidate file into an asset record (identity from the file).
+
+    ``cancel`` is the caller's job-level token, passed straight to
+    :func:`video_editor.media.ffprobe.probe_file`, which owns the ``ffprobe`` child:
+    setting it ends that child and answers with
+    :data:`video_editor.media.ffprobe.CANCELLED_MESSAGE`, the one error string that
+    means "this probe was cancelled". Such an answer — or a set token with no metadata
+    to show for the work — raises :class:`RelinkCancelled`, so **no asset comes back**
+    for a stopped request. An ordinary probe failure keeps today's answer exactly: an
+    asset carrying ``probe_error``, which validation then refuses as a judgement about
+    the file. A caller that passes an already-probed ``replacement`` to
+    :func:`relink_asset` never reaches this function at all.
+    """
     path = Path(path)
     if not path.is_file():
         raise RelinkError(f"{path} is not a readable file")
-    result: ProbeResult = probe_file(path)
+    result: ProbeResult = probe_file(path, cancel=cancel)
+    if result.error == CANCELLED_MESSAGE or (
+        result.metadata is None and cancel is not None and cancel.is_set()
+    ):
+        raise RelinkCancelled(f"the probe of {path} was cancelled; nothing was probed")
     identity = _stat_identity(path)
     return Asset(
         id="",  # the existing asset keeps its stable id; this is only a carrier

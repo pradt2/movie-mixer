@@ -2969,6 +2969,62 @@ stated boundary (no new preview policy, no cleanup of existing viewer files). (3
 
 ---
 
+## TASK_18 — A cancelled relink probe is its own outcome — DONE
+
+**Single outcome.** `media/relink.py` (`probe_replacement` now takes an optional
+cancellation `threading.Event` and hands it to `probe_file`; new `RelinkCancelled`, a
+`RelinkError` subclass) and `tests/test_project_relink.py` (one adapter test).
+`media/ffprobe.py`, `media/process.py`, `media/extractor.py`, the importer, `ui/`,
+`core/`, `render/` and `project/` are untouched; `relink_asset`'s validation, the
+`RelinkPlan` shape, stream addressing and `RelinkAssetCommand` are unchanged.
+
+**Observation.** `probe_replacement(path)` called `probe_file(path)` with no token, so a
+relink probe could not be stopped at all — an `ffprobe` child started for a relink runs
+to its own `PROBE_TIMEOUT_SECONDS = 120` deadline. And when a probe *did* answer as
+cancelled, the adapter returned an ordinary carrier `Asset` with `metadata=None` and
+`probe_error="cancelled"`, exactly the shape of an unreadable file: `validate_replacement`
+then turns it into "…could not be probed (cancelled); nothing can be verified about it",
+a refusal **of the file**, indistinguishable from "this encode cannot serve these clips".
+A late completion arriving in a later session would therefore read as a validation
+refusal, and the caller cannot tell the user "the file is unreadable" from "you stopped
+asking".
+
+**Change.** `probe_replacement(path, *, cancel=None)` passes the Event straight to
+`probe_file`, which already owns the cancellable child. Cancellation is now its own
+outcome: `RelinkCancelled` is raised when the probe answered with
+`ffprobe.CANCELLED_MESSAGE` (the one string meaning "this probe was cancelled"), or when
+the token is set and the probe brought back no metadata — so a stopped request returns
+**no asset**, and `relink_asset` builds no plan from it. An ordinary probe failure keeps
+today's answer exactly (a carrier asset carrying `probe_error`, which validation then
+refuses in its own words), because "cannot read this file" and "the user stopped asking"
+are different things for a caller to report. Existing synchronous callers are unchanged:
+`cancel` defaults to `None`, which is what `probe_file` already treats as no token, and a
+caller that passes `replacement=` explicitly never reaches this function.
+
+**Checks** (`-p no:randomly`, offscreen, wrapped in `timeout 600`; one run):
+
+- the task's own command — `pytest -q tests/test_project_relink.py` — **11 passed /
+  0 failed / 0 skipped in 0.26 s**, exit 0: the ten existing validation, rejection and
+  undo tests unmodified in expectation, plus one adapter test that installs a fake
+  `probe_file` as `media.relink` sees it, records the object it is handed (identical to
+  the caller's Event, `is_set` present, and its state read at call time: unset on the
+  first call, set on the stopped one) and asserts `RelinkCancelled` for both cancellation
+  paths with no asset and no `RelinkPlan` returned, that the exception is still a
+  `RelinkError` so existing callers catch it, that its message is not dressed as a
+  validation refusal, and that an ordinary bad-file probe still yields a carrier whose
+  `probe_error` validation refuses as plain `RelinkError`, not as `RelinkCancelled`. No
+  subprocess-level test: probe cancellation is covered by the runner/probe tests.
+- `ruff check` clean on the two changed Python files; `git status` limited to them plus
+  this record.
+
+**Left open, by name.** (1) `ui/main_window.py::_probe_asset` (line 840) still probes
+synchronously on the GUI thread with no token, and nothing catches `RelinkCancelled` yet
+— the Event, the worker and the message are TASK_18b. (2) `relink_asset` takes no token
+itself; TASK_18b decides whether it forwards one or probes first and passes
+`replacement=`.
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
