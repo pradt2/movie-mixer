@@ -575,6 +575,7 @@ def test_a_moved_asset_offers_relink_and_rendering_stays_refused_until_it_happen
         asset for asset in second.bin_controller.assets if asset.id == "steps"
     )
     assert second._relink_asset_to(target, media_dir / steps.name)
+    assert second._await_relink_outcome() == main_window.RELINK_APPLIED
     assert {r.asset.id: r.state for r in second._media_records}["steps"] is (
         storage.AssetState.ONLINE
     )
@@ -603,7 +604,10 @@ def test_an_incompatible_replacement_is_refused_with_reasons(
     shutil.copy2(steps, wrong)  # a *video* file where the dub should be
 
     answers = Answerer(monkeypatch, "OK")
-    assert not second._relink_asset_to(target, wrong)
+    assert second._relink_asset_to(target, wrong)
+    # accepted is not applied: this replacement is read on the probe thread and
+    # refused there, and the refusal is the terminal outcome being asserted
+    assert second._await_relink_outcome() == main_window.RELINK_REFUSED
     assert answers.titles == ["Relink refused"]
     assert {r.asset.id: r.state for r in second._media_records}["tone"] is (
         storage.AssetState.MISSING
@@ -633,6 +637,7 @@ def test_a_relink_to_an_identical_file_changes_the_media_not_the_composition(
     undoable = win.session.can_undo
     target = next(a for a in win.bin_controller.assets if a.id == "tone")
     assert win._relink_asset_to(target, media / tone.name)
+    assert win._await_relink_outcome() == main_window.RELINK_APPLIED
 
     assert win.session.project == before, "an identical replacement must not edit the project"
     assert win.session.can_undo == undoable, "a no-op relink must not enter history"

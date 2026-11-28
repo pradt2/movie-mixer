@@ -21,7 +21,7 @@ from video_editor.core.commands import AddClipCommand, RegisterSourceCommand
 from video_editor.core.model import OutputSettings, Project, StreamSource, Track, TrackKind
 from video_editor.media.assets import Asset
 from video_editor.project.document import EditorDocument
-from video_editor.ui.main_window import MainWindow
+from video_editor.ui.main_window import RELINK_APPLIED, MainWindow
 
 F = Fraction
 
@@ -172,6 +172,7 @@ def test_relinking_forgets_the_old_file_s_extractions(window, tmp_path, monkeypa
 
     target = next(asset for asset in second.bin_controller.assets if asset.id == "tone")
     assert second._relink_asset_to(target, media / tone.name)
+    assert second._await_relink_outcome() == RELINK_APPLIED
     assert second.decorations.cached_bytes == 0, "the old file's measurement survived"
     material = second.decoration_material()
     stat = (media / tone.name).stat()

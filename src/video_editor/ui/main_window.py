@@ -23,12 +23,14 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -91,7 +93,7 @@ from ..media.availability import (
 )
 from ..media.framegrab import StillFrame
 from ..media.frameindex import AnswerStatus
-from ..media.relink import RelinkError, relink_asset
+from ..media.relink import RelinkPlan
 from ..project.document import (
     AddAssetCommand,
     DocumentCommand,
@@ -134,6 +136,7 @@ from .export_dialog import ExportDialog
 from .format import format_time, parse_time_text, render_unusable_note
 from .inspector import Inspector
 from .media_bin import ROLE_STREAM_INDEX, MediaBin, MediaBinController
+from .relink_worker import RelinkController, RelinkJob
 from .render_worker import (
     PreviewController,
     RenderController,
@@ -160,6 +163,38 @@ _MEDIA_FILTER = (
     "Media files (*.mp4 *.mkv *.mov *.avi *.ts *.m4a *.mp3 *.wav *.flac *.mxf)"
     ";;All files (*)"
 )
+
+#: the terminal outcome of a relink request, as ``_await_relink_outcome`` reports it
+RELINK_APPLIED = "applied"
+#: the replacement was probed and refused: validation, a stale document, a replaced
+#: file, or the request being refused before it started
+RELINK_REFUSED = "refused"
+#: the worker's own outcome: the probe was stopped before it answered
+RELINK_CANCELLED = "cancelled"
+#: the answer arrived for a session that no longer exists: nothing was touched
+RELINK_DISCARDED = "discarded"
+
+
+@dataclass(frozen=True)
+class _RelinkRequest:
+    """What a relink answer has to match before it may change anything (TASK_18b).
+
+    Captured on the GUI thread at the moment the user chooses the replacement, and
+    compared again when the probe answers. It is a value, never a live reference:
+    ``document`` is the whole document the plan was validated against, so an edit
+    made while the probe ran is visible here as a difference rather than silently
+    re-validated against whatever the window holds by then.
+    """
+
+    request_id: int
+    #: the bin's session epoch that submitted this request (TASK_15's epoch)
+    epoch: int
+    #: the document as it was when the plan was validated against it
+    document: EditorDocument
+    #: the chosen replacement, exactly as it was chosen
+    new_path: Path
+    #: other assets already reading this file — worth saying, not an error
+    sharing: tuple[str, ...]
 
 
 def core_source_for(
@@ -276,6 +311,17 @@ class MainWindow(QMainWindow):
         self._media_records: list[AssetRecord] = []
         self._last_snapshot_document: dict | None = None
         self.render_controller = RenderController(self)
+        # relink probing is background work (TASK_18b): one request at a time, and
+        # the request record is what makes a late answer recognisable as late
+        self.relink_controller = RelinkController(self)
+        self._relink_request: _RelinkRequest | None = None
+        #: counts relink requests, so a completion can be matched to the last one
+        self._relink_submission = 0
+        #: the last request's cancellation token, kept so a probe still running
+        #: after its answer stopped belonging to this session can be stopped
+        self._relink_token: threading.Event | None = None
+        #: (request id, outcome) of the settled request, for test/driver awaiting
+        self._relink_outcome: tuple[int, str] | None = None
 
         self._build_central()
         self._build_docks()
@@ -287,6 +333,10 @@ class MainWindow(QMainWindow):
         self.bin_controller.status_message.connect(self.statusBar().showMessage)
         self.timeline.statusMessage.connect(self.statusBar().showMessage)
         self.source_viewer.statusMessage.connect(self.statusBar().showMessage)
+        # a relink's answer arrives from the probe thread and is judged here (TASK_18b)
+        self.relink_controller.finished.connect(self._on_relink_finished)
+        self.relink_controller.refused.connect(self._on_relink_refused)
+        self.relink_controller.cancelled.connect(self._on_relink_cancelled)
         self.statusBar().showMessage(self.media_status.diagnostic())
         if not self.media_status.available:
             log.warning(self.media_status.diagnostic())
@@ -508,6 +558,9 @@ class MainWindow(QMainWindow):
         **session epoch** moves with the session (TASK_15): an import that the
         replaced project started is cancelled, releases only its own
         placeholders, and its completion — whenever it arrives — is dropped.
+        A relink probe that the replaced session asked for is invalidated the same
+        way (TASK_18b): its token is set, and neither a success nor a failure from
+        it may change or prompt in this session.
         """
         self.session = session
         if not mark_saved:
@@ -517,6 +570,7 @@ class MainWindow(QMainWindow):
         self._media_records = []
         self._last_snapshot_document = None
         self.bin_controller.reset()  # new session epoch: old imports are no longer ours
+        self._invalidate_relink_request()  # ... and neither is an old relink probe
         self._sync_bin()
         self.preview_cache.prune_orphans()
         self._preview = None
@@ -740,6 +794,11 @@ class MainWindow(QMainWindow):
         self._relink_dialog(ids[labels.index(index)])
 
     def _relink_dialog(self, asset_id: str) -> bool:
+        """Choose a replacement and ask for the relink.
+
+        True means the probe was started, not that the relink succeeded: the
+        answer arrives on the event loop and may still be refused (TASK_18b).
+        """
         asset = next(
             (a for a in self.bin_controller.assets if a.id == asset_id), None
         )
@@ -755,45 +814,229 @@ class MainWindow(QMainWindow):
         return self._relink_asset_to(asset, Path(chosen))
 
     def _relink_asset_to(self, asset: Asset, new_path: Path) -> bool:
-        """Probe, validate, then apply — never partially, never silently."""
+        """Ask for a relink. True means the probe **started**, not that it worked.
+
+        Reading the replacement is the slow half, so it goes to this window's
+        relink worker and the window stays usable while it runs (TASK_18b). What is
+        captured here, before anything is asked for, is everything the answer will
+        have to agree with: this session's epoch, the whole document the plan is
+        validated against, the asset record, and the path as it was chosen. The
+        completion is re-checked against all of it on this thread and only then
+        applied, so accepting a request says nothing about the relink's outcome —
+        :meth:`_await_relink_outcome` is how a test or driver waits for that answer
+        at its own boundary instead of in the middle of the window.
+        """
         new_path = Path(new_path)
+        if self._relink_request is not None or self.relink_controller.running:
+            # one relink at a time per window: a second file chosen while the first
+            # is still being read is refused out loud, not queued behind it. This is
+            # decided without taking a submission identity: the request that is
+            # running is still the one an awaiting caller is waiting for, and a
+            # request that never started must not become "the last request".
+            outstanding = (
+                self._relink_request.new_path.name if self._relink_request is not None
+                else "the previous replacement"
+            )
+            self.statusBar().showMessage(
+                f"A relink is still probing {outstanding}: choose the next file once "
+                "that finishes."
+            )
+            return False
+        self._relink_submission += 1
+        request_id = self._relink_submission
         entry = check(new_path, None, new_path.name)
         if not entry.usable:
+            # there is nothing to probe: this is decided now, on this thread, and no
+            # worker starts, so the refusal is already the terminal outcome
             self._ask(
                 "Relink refused",
                 entry.describe(),
                 "Nothing was changed: this asset still points at the file the project "
                 "was saved with.",
             )
+            self._record_relink_outcome(request_id, RELINK_REFUSED)
             return False
-        sharing = [
-            other.display_name()
-            for other in self.bin_controller.assets
-            if other.id != asset.id and same_file(Path(other.path), new_path)
-        ]
+        document = self.session.document
+        request = _RelinkRequest(
+            request_id=request_id,
+            epoch=self.bin_controller.session_epoch,
+            document=document,
+            new_path=new_path,
+            sharing=tuple(
+                other.display_name()
+                for other in document.assets
+                if other.id != asset.id and same_file(Path(other.path), new_path)
+            ),
+        )
+        token = threading.Event()
+        self._relink_token = token
+        # the snapshot's own records: the plan is validated against the document that
+        # was on screen when the file was chosen, and a document that has moved since
+        # is noticed by comparison in _on_relink_finished, never re-validated here
+        job = RelinkJob(
+            request_id=request_id,
+            asset=document.asset(asset.id) or asset,
+            new_path=new_path,
+            sources=tuple(
+                source for source in document.project.sources if source.asset_id == asset.id
+            ),
+            clips=document.project.clips,
+            token=token,
+        )
+        # `running` was just checked on this same thread, so this cannot be refused
+        self.relink_controller.start(job)
+        self._relink_request = request
         self.statusBar().showMessage(f"Probing {new_path.name} …")
-        replacement = self._probe_asset(new_path)
-        try:
-            plan = relink_asset(
-                asset,
-                new_path,
-                tuple(
-                    source
-                    for source in self.session.project.sources
-                    if source.asset_id == asset.id
-                ),
-                self.session.project.clips,
-                replacement=replacement,
+        return True
+
+    def _current_relink(self, request_id: int) -> _RelinkRequest | None:
+        """The registered request this answer belongs to, or None for a stale one.
+
+        Current means the window still holds **this** request and the session epoch
+        that submitted it is still the live one — the rule TASK_15 set for imports,
+        applied to a relink. New, Open and close clear the registration and advance
+        the epoch, so a success, a failure or a cancellation from a replaced session
+        is dropped here: it changes no document, no history and no status bar.
+        """
+        request = self._relink_request
+        if request is None or request.request_id != request_id:
+            return None
+        if request.epoch != self.bin_controller.session_epoch:
+            return None
+        return request
+
+    def _invalidate_relink_request(self) -> None:
+        """New, Open or close: nobody is waiting for this probe's answer any more.
+
+        The registration is cleared first, so a completion that lands later on this
+        thread is already stale when it arrives, and this request's token is set so
+        the ``ffprobe`` child ends instead of running to its deadline for an answer
+        that will be thrown away.
+        """
+        self._relink_request = None
+        self.relink_controller.cancel()
+
+    def _record_relink_outcome(self, request_id: int, outcome: str) -> None:
+        """Say which answer the **last** relink request came to.
+
+        Test/driver bookkeeping only: it is not document state, never touches the
+        project, and exists so a caller can await a terminal outcome instead of
+        treating "the request was accepted" as if it proved the relink happened.
+        """
+        if request_id == self._relink_submission:
+            self._relink_outcome = (request_id, outcome)
+
+    def _await_relink_outcome(self, timeout_ms: int = 30_000) -> str | None:
+        """Wait for the last relink request to settle; returns its outcome.
+
+        One of ``RELINK_APPLIED``, ``RELINK_REFUSED``, ``RELINK_CANCELLED``,
+        ``RELINK_DISCARDED``, or None if nothing settled within *timeout_ms*. Only
+        for tests and the desktop driver: the application's own path never waits for
+        a relink, its event loop delivers the completion whenever it arrives. This
+        pumps that loop — it is not a nested one — and decides nothing about the
+        relink itself; *timeout_ms* is a safety net, not a measured expectation.
+        """
+        submission = self._relink_submission
+        if submission == 0:
+            return None
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            settled = self._relink_outcome is not None and self._relink_outcome[0] == submission
+            if settled and not self.relink_controller.running:
+                break
+            # the same shape the other workers' wait helpers use: pump the loop so
+            # the queued completion is delivered, and do not burn a core while doing it
+            QCoreApplication.processEvents()
+            time.sleep(0.005)
+        if self._relink_outcome is None or self._relink_outcome[0] != submission:
+            return None
+        return self._relink_outcome[1]
+
+    def _on_relink_finished(self, request_id: int, plan: RelinkPlan) -> None:
+        """A probed, validated plan: the only way a relink ever changes anything.
+
+        Runs on the GUI thread. The plan is only published if the request is still
+        current, the document it was validated against is still the one on screen,
+        and the file on disk is still the file the probe read.
+        """
+        request = self._current_relink(request_id)
+        if request is None:
+            self._record_relink_outcome(request_id, RELINK_DISCARDED)
+            return
+        self._relink_request = None
+        if self.session.document != request.document:
+            # The plan answers a question about a document that is gone. Re-checking
+            # it against this one would decide which of the user's edits wins, so the
+            # answer is refused and they are asked to choose the file again: a
+            # conservative retry, and nothing in the meantime was touched.
+            self.statusBar().showMessage(
+                f"Relink refused: the project changed while {request.new_path.name} was "
+                "being probed, so this answer was not applied."
             )
-        except RelinkError as exc:
             self._ask(
                 "Relink refused",
-                str(exc),
+                f"The project changed while {request.new_path.name} was being probed. "
+                "That replacement was checked against the project as it was then, and "
+                "this window holds different work now.",
                 "Nothing was changed: this asset still points at the file the project "
-                "was saved with, and no clip was retimed.",
+                "was saved with, and no clip was retimed. Ask for the relink again to "
+                "check the replacement against the project as it is now.",
             )
-            return False
-        before_project = self.session.project
+            self._record_relink_outcome(request_id, RELINK_REFUSED)
+            return
+        probed = Identity(plan.asset.size_bytes, plan.asset.mtime_ns)
+        entry = check(request.new_path, probed, request.new_path.name)
+        if not entry.usable:
+            # the streams in this plan describe the file as the probe read it; the
+            # bytes on disk are a different file, so the plan must not be used
+            self.statusBar().showMessage(f"Relink refused: {entry.describe()}")
+            self._ask(
+                "Relink refused",
+                entry.describe(),
+                "This file changed while it was being probed, so its streams were "
+                "checked against an earlier version of it. Nothing was changed: this "
+                "asset still points at the file the project was saved with.",
+            )
+            self._record_relink_outcome(request_id, RELINK_REFUSED)
+            return
+        self._apply_relink_plan(request, plan)
+
+    def _on_relink_refused(self, request_id: int, reason: str) -> None:
+        """The replacement was read and cannot serve these clips: nothing changes."""
+        request = self._current_relink(request_id)
+        if request is None:
+            self._record_relink_outcome(request_id, RELINK_DISCARDED)
+            return
+        self._relink_request = None
+        self._ask(
+            "Relink refused",
+            reason,
+            "Nothing was changed: this asset still points at the file the project "
+            "was saved with, and no clip was retimed.",
+        )
+        self._record_relink_outcome(request_id, RELINK_REFUSED)
+
+    def _on_relink_cancelled(self, request_id: int) -> None:
+        """A stopped probe is its own outcome — never a refusal about the file.
+
+        "This file could not be probed" blames a file that was never finished
+        reading (TASK_18), and a dialog for something the user caused is noise: one
+        status line, no prompt, no change.
+        """
+        request = self._current_relink(request_id)
+        if request is None:
+            self._record_relink_outcome(request_id, RELINK_DISCARDED)
+            return
+        name = request.new_path.name
+        self._relink_request = None
+        self.statusBar().showMessage(
+            f"Relink probe for {name} was stopped; nothing was changed."
+        )
+        self._record_relink_outcome(request_id, RELINK_CANCELLED)
+
+    def _apply_relink_plan(self, request: _RelinkRequest, plan: RelinkPlan) -> None:
+        """Publish a plan this window has just re-checked, or say why it was refused."""
+        before_project = request.document.project
         try:
             changed = self.session.apply(RelinkDocumentCommand(plan))
         except (CommandError, HistoryError) as exc:
@@ -805,7 +1048,8 @@ class MainWindow(QMainWindow):
                 "Nothing was changed: this asset still points at the file the project "
                 "was saved with, and no clip was retimed.",
             )
-            return False
+            self._record_relink_outcome(request.request_id, RELINK_REFUSED)
+            return
         # the catalogue row, the clip labels and the media records all follow the
         # document now, so there is nothing separate to patch here
         self._sync_bin()
@@ -814,11 +1058,11 @@ class MainWindow(QMainWindow):
         self.mark_preview_stale("An asset now points at a different file")
         self._invalidate_stills()
         self._forget_decorations()  # the old file's pictures are not this file's
-        note = f"Relinked '{asset.display_name()}' to {new_path.name}."
-        if sharing:
+        note = f"Relinked '{plan.asset.display_name()}' to {request.new_path.name}."
+        if request.sharing:
             # not an error — but two assets reading one file is worth saying,
             # because a later edit of one is visibly an edit of the other
-            note += f" Note: this file is also imported as {', '.join(sharing)}."
+            note += f" Note: this file is also imported as {', '.join(request.sharing)}."
         if changed and self.session.project == before_project:
             # a replacement whose streams match the recorded ones exactly changes
             # the media, not the composition: say which, and be clear that the
@@ -826,18 +1070,12 @@ class MainWindow(QMainWindow):
             note += (" The replacement's streams match what was recorded, so the "
                      "composition is unchanged; the project now points at this file.")
         elif not changed:
-            note = (f"'{new_path.name}' is the file this asset already points at, "
+            note = (f"'{request.new_path.name}' is the file this asset already points at, "
                     "with the same streams: nothing changed.")
         if plan.notes:
             note += " " + plan.notes[0]
         self.statusBar().showMessage(note)
-        return True
-
-    def _probe_asset(self, path: Path) -> Asset:
-        """Probe synchronously for a relink candidate (one file, sub-second)."""
-        from ..media.relink import probe_replacement
-
-        return probe_replacement(path)
+        self._record_relink_outcome(request.request_id, RELINK_APPLIED)
 
     # ---------------------------------------------------------------- recovery
     def _recovery_store(self) -> RecoveryStore:
@@ -2762,13 +3000,17 @@ class MainWindow(QMainWindow):
         The import jobs are closed first and by epoch (TASK_15): once this window
         is going away, no probe may publish an asset into a document any more, so
         the session epoch advances, their placeholders are released and their
-        probes are cancelled. The worker threads' own stop/join contract is
-        TASK_22's; what this guarantees is that whatever they answer afterwards
-        changes nothing.
+        probes are cancelled. A relink probe is invalidated the same way
+        (TASK_18b): its token is set, and no success, failure or cancellation from
+        it may change or prompt in whatever exists after this window. The worker
+        threads' own stop/join contract is TASK_22's; what this guarantees is that
+        whatever they answer afterwards changes nothing.
         """
         if self._media_released:
             return
         self.bin_controller.close_session()
+        self._invalidate_relink_request()
+        self.relink_controller.wait_finished(5_000)  # no probe thread outlives the window
         self._stop_preview_playback()
         self.source_viewer.stop()
         self.preview_controller.stop()  # terminates FFmpeg, removes staging files

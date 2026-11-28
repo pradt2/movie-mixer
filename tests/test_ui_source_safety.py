@@ -267,6 +267,7 @@ def test_relinking_a_changed_asset_brings_it_back(window, qapp_instance):
     assert any("[missing:" in entry for entry in win._missing_asset_names())
     replacement = make_colour_steps(tmp, name="steps-relink.mkv")
     assert win._relink_asset_to(win.bin_controller.assets[0], replacement) is True
+    assert win._await_relink_outcome() == window_module.RELINK_APPLIED
     qapp_instance.processEvents()
     assert win._missing_asset_names() == []
     assert ("steps", 0) in win.decoration_material()
@@ -276,6 +277,8 @@ def test_relinking_a_changed_asset_brings_it_back(window, qapp_instance):
 def test_relink_refuses_a_file_that_cannot_be_read(window, prompts):
     win, tmp, steps, _tone, _unused = window
     assert win._relink_asset_to(win.bin_controller.assets[0], tmp / "nowhere.mkv") is False
+    # nothing was probed, so the refusal is already the terminal outcome
+    assert win._await_relink_outcome() == window_module.RELINK_REFUSED
     assert any("Relink refused" in title for title, _text, _detail in prompts)
     assert "is not there" in prompts[-1][1]
     assert Path(win.bin_controller.assets[0].path) == steps  # nothing changed

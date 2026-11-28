@@ -38,6 +38,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QDialogButtonBox
 
 from video_editor.core.commands import MoveClipCommand
+from video_editor.ui.main_window import RELINK_APPLIED, RELINK_REFUSED
 
 FIX = G.FIXTURES
 TMP = G.WORKDIR / "out"
@@ -529,6 +530,7 @@ def project_checks(win, fixtures: dict, palette: dict, exported: Path, saved):
         target = next(a for a in win.bin_controller.assets if a.id == video_asset_id)
         check("relinking to the moved file rebinds the same asset id and stream",
               win._relink_asset_to(target, relocated)
+              and win._await_relink_outcome() == RELINK_APPLIED
               and all(r.state is AssetState.ONLINE for r in win._media_records)
               and win._preview_state_ok() is None,
               G.status_text()[:120])
@@ -551,7 +553,8 @@ def project_checks(win, fixtures: dict, palette: dict, exported: Path, saved):
         wrong = fixtures["tone"]  # a sound file where the picture should be
         refused_before = len(answerer.project_dialogs.get("Relink refused") or [])
         check("an incompatible replacement is refused, never substituted",
-              not win._relink_asset_to(target, wrong)
+              win._relink_asset_to(target, wrong)
+              and win._await_relink_outcome() == RELINK_REFUSED
               and win.session.project == saved_project
               and len(answerer.project_dialogs.get("Relink refused") or [])
               == refused_before + 1,
@@ -569,6 +572,9 @@ def project_checks(win, fixtures: dict, palette: dict, exported: Path, saved):
 
         # ------------------------------------------------------------------- recovery
         win._relink_asset_to(target, relocated)  # a known-good, dirty composition
+        # a relink is probed off the window thread (TASK_18b): the snapshot checks
+        # below only mean anything once that request has reached its outcome
+        win._await_relink_outcome()
         playhead = win.timeline.playhead
         # what the snapshot must bring back, recorded as it is at capture time:
         # this composition deliberately differs from the saved one (the relink

@@ -3025,6 +3025,143 @@ itself; TASK_18b decides whether it forwards one or probes first and passes
 
 ---
 
+## TASK_18b — A relink is probed off the window thread and cannot land in a stale session — DONE
+
+**Single outcome.** `ui/relink_worker.py` (new: the `RelinkJob` snapshot, a
+`RelinkWorker` that probes and validates, a `RelinkProbeThread`, and a
+`RelinkController` that runs one request at a time for its window), the relink path
+of `ui/main_window.py`, `tests/test_relink_async.py` (new, 5 tests), and the
+terminal-outcome awaits at the existing relink call sites in
+`tests/test_project_save_gui.py`, `tests/test_ui_document_edits.py`,
+`tests/test_ui_decoration_wiring.py`, `tests/test_ui_source_safety.py` and
+`scripts/desktop_checks/export_check.py`. `media/relink.py`, `media/ffprobe.py`,
+`media/process.py`, `media/availability.py`, `core/`, `project/`, `render/`,
+`ui/media_bin.py` and every other controller are untouched: relink validation, the
+`RelinkPlan` shape, `RelinkDocumentCommand`, the availability policy and the refusal
+wording for an incompatible replacement are exactly as before, and no general task
+framework was added. `MainWindow._probe_asset` is gone — the GUI thread no longer
+probes at all.
+
+**Observation (the defect, confirmed by reading `0da2c07`).** `_relink_asset_to`
+probed, validated and applied in one synchronous call: `_probe_asset` →
+`probe_replacement(path)` **on the GUI thread**, so choosing a replacement froze the
+window for the whole `ffprobe` run, and nothing that happened during it — New, Open,
+a close, a timeline edit, the file being rewritten — could be noticed before the
+answer had already been applied. TASK_18's cancellation token existed but no caller
+handed one over, so `RelinkCancelled` had no path to be an outcome at all.
+
+**Change.** The file chooser submits a **request**. Captured at submission: the bin's
+**session epoch** that asked (TASK_15's, read not re-invented), the whole
+`EditorDocument` the plan is validated against, the asset record from that document,
+the chosen path, the sharing note, and a per-request `threading.Event`
+(`_RelinkRequest` on the window, `RelinkJob` for the worker). `RelinkWorker.run`
+does `probe_replacement(new_path, cancel=token)` then
+`relink_asset(..., replacement=candidate)` on a `RelinkProbeThread` — the
+`RenderThread` shape (a `QThread` subclass running in `run()`), so there is no event
+loop on the worker, it touches no widget, and it needs no GUI callback to finish.
+Applying is GUI-thread only: `_on_relink_finished` drops a completion whose request
+is no longer registered **or** whose epoch is not the live one (outcome
+`discarded`, no prompt, no status), refuses one whose captured document is no longer
+the one on screen — conservative retry, outcome `refused` — refuses one whose
+replacement no longer matches its probed identity, using the existing
+`check(new_path, Identity(plan.asset.size_bytes, plan.asset.mtime_ns), name)`, and
+only then runs the existing `RelinkDocumentCommand` and the existing refresh and
+refusal tail. A `RelinkCancelled` from the worker is its own completion: one status
+line, no prompt, and no wording that reads as a judgement about the file.
+`_apply_fresh_session` (New, Open, restore) and `_shutdown_preview` (close) clear
+the registration and set that request's token; close also reaps the thread, so no
+probe thread outlives the window. One request per window: a second choice while one
+is probing is refused in the status bar and **takes no submission identity**, so it
+cannot become "the last request" a driver awaits (see the defect below). The
+contract pair is `_relink_asset_to`
+returning **accepted** plus `_await_relink_outcome()` returning
+`applied`/`refused`/`cancelled`/`discarded`; that helper exists for tests and the
+desktop driver, pumps the window's own loop with the bounded `time.sleep(0.005)`
+shape `RenderController.wait_finished` and `StillController.wait_idle` already use,
+and contains no nested `QEventLoop`.
+
+**Determinism** (`tests/test_relink_async.py`, following
+`tests/test_import_session_isolation.py`): the seam is the one name the worker
+calls — `relink_worker.probe_replacement` — replaced by a `GatedProbe` that still
+runs the **real** probe on real generated media and produces a real `RelinkPlan`,
+wrapped in four `threading.Event`s (`entered`, `gate`, `probed`, `hold`). A test
+releases one gate and waits on the next handshake, so the order of events is written
+in the test rather than inferred from a schedule: **there is no `time.sleep` in that
+file and no assertion depends on a duration** — every `wait(60)` returns the instant
+the other side reaches the point, and the pump-turn cap is a hang guard, never an
+expectation. The heartbeat test pumps the loop until a 5 ms `QTimer` has ticked
+**4** times with the gate still shut and asserts the request is still registered
+with no outcome — the run was green, so 4 ticks were delivered while the probe was
+pending, and the loop stopped at its 4-tick condition rather than at the cap; it
+also asserts the token the probe received *is* the window's request token. The
+session test lets one probe genuinely succeed, then calls `_new_project()` (epoch
++1, token set) and only then releases the answer: a **success** is discarded, and
+the new session's document, `can_undo`/`can_redo`, dirty mark and empty asset
+tuple compare equal to what New left behind, with no prompt. The stale-document
+test moves the clip between submission and completion and asserts the retry
+refusal, the original path still recorded, and the move as the only transaction in
+history. The changed-file test rewrites the replacement after `probed` and asserts
+the identity refusal with nothing applied. The stopped-probe test asserts zero
+prompts and a status line that does not say "refused".
+
+**Defect found while verifying, then fixed (the 6th test).** The first independent
+driver submitted a relink, then tried a second choice while the first was still
+probing — the documented busy refusal. The running request then **never settled**:
+20 000 loop turns and no outcome, while the asset itself had in fact been
+repointed. Cause: the busy path ran after `self._relink_submission += 1`, so a
+request that never started became "the last submission", and
+`_record_relink_outcome` ignores every other id — the running request's real answer
+was recorded under an id nobody was waiting for. The busy refusal now happens
+*before* an identity is taken, so it leaves the running request as the one
+`_await_relink_outcome` watches. Before the fix the same driver printed
+`NEVER SETTLED for the running request` with `outcome=(2, 'refused')`; after it,
+`settled after 3635 turns: (1, 'applied')` and the outcome is `applied`. The
+regression `test_a_declined_second_choice_does_not_hide_the_running_request` pins
+all of it: the second choice is declined, the running request is still registered,
+`_relink_outcome` is still `None`, the answer then lands as `applied`, and undoing
+once returns the original path with nothing left to undo — so the declined choice
+also entered no history.
+
+**Checks** (`-p no:randomly`, offscreen, wrapped in `timeout 900`):
+
+- the task's own command — `pytest -q tests/test_relink_async.py
+  tests/test_project_save_gui.py tests/test_ui_document_edits.py
+  tests/test_ui_decoration_wiring.py tests/test_ui_source_safety.py -k 'relink or
+  incompatible_replacement or saving_after_history_navigation'` — **14 passed /
+  0 failed / 0 skipped, 52 deselected, 15.63 s, exit 0**: the 6 new checks plus the 8
+  existing real-fixture relink, incompatible-replacement refusal, whole-document
+  undo and decoration-invalidation checks, each now awaiting the terminal outcome
+  rather than reading "the request was accepted" as "the relink happened". The first
+  run of this same command, before the regression below existed, was **13 passed in
+  15.32 s**; the only difference is the added test.
+- `ruff check` clean (exit 0) on the seven changed/new Python files.
+- **Coordinator verification, independent of this file** (its own driver,
+  `/tmp/opencode/m18b_verify/independent_relink_window.py`: 7 scenarios, its own
+  counters, real `ffprobe` through the same `probe_replacement` seam): **7 passed in
+  4.65 s**, measuring while a probe was pending a **4-tick 2 ms heartbeat in 239
+  loop turns**; a success delivered after `_apply_fresh_session` answered
+  `discarded` with **0** prompts and the new session's document untouched; a clip
+  added while probing answered `refused` with **1** prompt naming the change; a
+  replacement appended to after `probed` answered `refused` with the original path
+  still recorded; a set token answered `cancelled` with **0** prompts. A separate
+  driver (`twice_in_a_row.py`) measured that the controller is released the moment a
+  completion lands (0 loop turns) and a second relink then applies, with no relink
+  thread left alive at teardown.
+- Not run: the desktop harness (see Left open). No real film was used anywhere.
+
+**Left open, by name.** (1) Worker stop/join generalisation is TASK_22's: this
+thread is per-request and reaped on window close, but there is no "Cancel relink"
+affordance, so the token is set only by New/Open/close and the live-request
+`cancelled` branch is reached today through the worker's own pre-flight check and
+`probe_replacement`; the user-facing cancel and the parked-thread budget belong with
+TASK_22. (2) The desktop harness was **not run** (the task defers it to a
+checkpoint): `scripts/desktop_checks/export_check.py` was only adapted to the new
+contract and lint-checked. (3) `ui/viewer.py` still builds a stream preview with a
+synchronous `extract_stream_window` on the GUI thread — unchanged, and still
+TASK_19's.
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

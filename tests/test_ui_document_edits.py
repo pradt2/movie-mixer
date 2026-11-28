@@ -31,7 +31,7 @@ from video_editor.core.model import Project, StreamSource, TrackKind
 from video_editor.project.recovery import RecoveryStore, session_key
 from video_editor.project.serialize import Navigation
 from video_editor.project.storage import build_document
-from video_editor.ui.main_window import MainWindow
+from video_editor.ui.main_window import RELINK_APPLIED, MainWindow
 from video_editor.ui.media_bin import ROLE_ASSET_ID, ROLE_STREAM_INDEX
 
 F = Fraction
@@ -373,6 +373,9 @@ def test_a_relink_of_identical_streams_is_saved_work_and_undoes_wholly(
     sources_before = win.session.project.sources
     replacement = make_colour_steps(tmp, name="renamed.mkv")
     assert win._relink_asset_to(asset, replacement) is True
+    # the request being accepted only starts the probe: the relink itself is the
+    # outcome, and this test is about the document that outcome leaves behind
+    assert win._await_relink_outcome() == RELINK_APPLIED
 
     assert win.session.is_dirty  # the document now names a different file
     assert win.session.project.clips == clips_before  # composition untouched
@@ -404,6 +407,7 @@ def test_saving_after_history_navigation_writes_what_history_selects(window, qap
     win._place_selected_streams()
     replacement = make_colour_steps(tmp, name="other.mkv")
     win._relink_asset_to(asset, replacement)
+    assert win._await_relink_outcome() == RELINK_APPLIED
     win._undo()  # back to the original file, with the clip still placed
 
     project_file = tmp / "chosen.vep"
