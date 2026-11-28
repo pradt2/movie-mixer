@@ -13,13 +13,24 @@ exactly on the grid; the strip reports the grid, and the timeline is a
 navigation aid, not a frame-accurate viewer (that is what still-frame stepping
 is for). Nothing is drawn for a stream that cannot be decoded, and a strip that
 runs out early says so instead of repeating the last picture.
+
+The decode is one child, and it belongs to
+:func:`video_editor.media.process.run_process` (TASK_17b), which owns both of its
+pipes: it drains them on their own threads, so a child whose stderr passes one
+pipe-full cannot block, and it terminates and reaps on every early outcome.
+stdout is kept **strictly** up to :data:`MAX_BYTES`, so a strip running past its
+size budget is refused by name instead of being decoded further or parsed short,
+and stderr is kept only as a bounded tail because it is a diagnostic and never
+the payload. A caller's ``cancel`` :class:`threading.Event` is read before
+launching and while waiting, independent of any output, and a stopped request
+answers :class:`Cancelled`: no strip, and no failure claimed about media nobody
+wants decoded any more.
 """
 
 from __future__ import annotations
 
-import contextlib
 import shutil
-import subprocess
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -27,7 +38,19 @@ from pathlib import Path
 from ..core.model import StreamSource, TrackKind
 from ..core.timeutils import ZERO
 from .framegrab import decimal
-from .waveform import CancelCheck, Cancelled
+from .process import (
+    DEFAULT_CAPTURE_LIMIT,
+    CapturePolicy,
+    Keep,
+    ProcessCancelled,
+    ProcessError,
+    ProcessLaunchError,
+    ProcessOverflow,
+    ProcessResult,
+    ProcessTimeout,
+    run_process,
+)
+from .waveform import Cancelled
 
 #: a strip is a handful of small pictures, never a frame dump
 MAX_FRAMES = 120
@@ -35,6 +58,10 @@ MAX_BYTES = 6 << 20
 #: thumbnail boxes stay small whatever the timeline is wide
 MAX_WIDTH = 240
 MAX_HEIGHT = 135
+#: one pass's FFmpeg log, kept as the tail where FFmpeg's own error line is: it is
+#: a diagnostic, so one measured pipe-full is kept and nothing larger is ever
+#: held, with what fell out reported rather than silently cut
+DIAGNOSTIC_LIMIT = DEFAULT_CAPTURE_LIMIT
 
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
@@ -92,14 +119,16 @@ def video_strip(
     interval: Fraction,
     width: int,
     height: int,
-    cancel: CancelCheck | None = None,
+    cancel: threading.Event | None = None,
     timeout: float = 120.0,
 ) -> ThumbStrip:
     """Decode thumbnails of ``[start, start + duration)`` on an ``interval`` grid.
 
     Raises :class:`WaveformError`-style :class:`ThumbnailError` when the request
     is outside the stream's known material or FFmpeg cannot decode it, and
-    :class:`Cancelled` when ``cancel`` says the caller no longer wants it.
+    :class:`Cancelled` when ``cancel`` reports that the caller no longer wants the
+    result.  A cancelled or refused pass produces no strip at all: a strip whose
+    picture list was cut short would be drawn as if it covered the whole clip.
     """
     if source.kind is not TrackKind.VIDEO:
         raise ThumbnailError(
@@ -149,61 +178,44 @@ def video_strip(
         "-vf", f"fps={_rate_text(interval)},scale={box_w}:{box_h}",
         "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "-",
     ]
-    frames: list[bytes] = []
-    truncated = False
-    status = 0
-    stderr_text = ""
+    # stdout is bounded by this request's own byte budget, strictly: the frames are
+    # the answer, so half a payload is refused by name rather than kept short.
     try:
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+        proc = run_process(
+            command,
+            timeout=timeout,
+            cancel=cancel,
+            capture=CapturePolicy(
+                stdout_limit=MAX_BYTES,
+                stdout_keep=Keep.STRICT,
+                stderr_limit=DIAGNOSTIC_LIMIT,
+                stderr_keep=Keep.TAIL,
+            ),
         )
-    except OSError as exc:
-        raise ThumbnailError(f"could not start ffmpeg: {exc}") from exc
-    buffer = b""
-    try:
-        while True:
-            if cancel is not None and cancel():
-                _stop(process)
-                raise Cancelled("thumbnail extraction cancelled")
-            chunk = process.stdout.read(1 << 16)
-            if not chunk:
-                break
-            buffer += chunk
-            frames.extend(_complete_jpegs(buffer))
-            buffer = _tail(buffer)
-            if len(frames) >= MAX_FRAMES:
-                truncated = len(frames) > wanted or _has_more(buffer, process)
-                frames = frames[:MAX_FRAMES]
-                _stop(process)
-                break
-            if sum(len(frame) for frame in frames) > MAX_BYTES:
-                truncated = True
-                _stop(process)
-                raise ThumbnailError(
-                    f"thumbnails exceeded {MAX_BYTES} bytes; refusing to keep decoding"
-                )
-        if status == 0:
-            status = process.wait(timeout=10)
-        if process.stderr is not None:
-            stderr_text = process.stderr.read().decode("utf-8", "replace").strip()
-    except subprocess.TimeoutExpired:
-        _stop(process)
-        raise ThumbnailError("ffmpeg did not finish decoding the pictures") from None
-    except (OSError, ValueError) as exc:
-        _stop(process)
-        raise ThumbnailError(f"could not read the decoded pictures: {exc}") from exc
-    finally:
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                stream.close()
+    except ProcessCancelled as exc:
+        # its own answer, never a decode failure: the caller stopped this request, so
+        # there is nothing to report about the stream it no longer wants decoded
+        raise Cancelled(f"thumbnail extraction cancelled: {exc}") from exc
+    except ProcessOverflow as exc:
+        raise ThumbnailError(
+            f"thumbnails exceeded {MAX_BYTES} bytes; refusing to keep decoding"
+        ) from exc
+    except (ProcessLaunchError, ProcessTimeout, ProcessError) as exc:
+        raise ThumbnailError(f"could not decode the pictures: {exc}") from exc
 
-    if status != 0 and not frames:
+    frames = _complete_jpegs(proc.stdout)
+    truncated = False
+    if len(frames) >= MAX_FRAMES:
+        # the grid asked for at most MAX_FRAMES; more than that is the child running on
+        truncated = len(frames) > wanted
+        frames = frames[:MAX_FRAMES]
+    if _tail(proc.stdout).strip():
+        truncated = True  # a partial picture at the limit was dropped
+    if proc.returncode != 0 and not frames:
         raise ThumbnailError(
             f"ffmpeg could not decode stream {source.stream_index} of {source.asset_id}"
-            + (f": {stderr_text[-300:]}" if stderr_text else "")
+            + _stderr_note(proc)
         )
-    if buffer.strip():
-        truncated = True  # a partial picture at the limit was dropped
     if not frames:
         raise ThumbnailError(
             f"no pictures were decoded for [{window_start}, {window_end}) of stream "
@@ -224,6 +236,15 @@ def _rate_text(interval: Fraction) -> str:
     """``fps=`` filter value: one sample per ``interval`` seconds, exactly."""
     rate = Fraction(1) / interval
     return f"{rate.numerator}/{rate.denominator}"
+
+
+def _stderr_note(proc: ProcessResult) -> str:
+    """FFmpeg's own last words, bounded, and how much of its log fell out."""
+    text = proc.stderr_text.strip()[-300:]
+    note = f": {text}" if text else ""
+    if proc.stderr_dropped:
+        note += f" ({proc.stderr_dropped} bytes of its log were dropped)"
+    return note
 
 
 def _complete_jpegs(buffer: bytes) -> list[bytes]:
@@ -250,18 +271,3 @@ def _tail(buffer: bytes) -> bytes:
     if last_start != -1:
         return buffer[last_start:]
     return b""
-
-
-def _has_more(buffer: bytes, process: subprocess.Popen) -> bool:
-    """True when output is still arriving at the moment the limit was hit."""
-    return bool(buffer) or process.poll() is None
-
-
-def _stop(process: subprocess.Popen) -> None:
-    """Stop an extraction nobody wants any more; never leave a process behind."""
-    try:
-        process.terminate()
-        process.wait(timeout=2)
-    except (OSError, subprocess.TimeoutExpired):
-        with contextlib.suppress(OSError):
-            process.kill()

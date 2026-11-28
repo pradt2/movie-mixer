@@ -1193,9 +1193,10 @@ picture path (TASK_17) — still decodes, timing and packet probes, decoded-wind
 tail reads and every frame-index read. An over-long ffprobe answer is refused
 (`Keep.STRICT`, 4 MiB measured against ~1.9 kB per stream) rather than parsed from
 truncated bytes, and a raw still decode is bounded to exactly `width × height × 3`.
+Then the timeline's thumbnail pass (TASK_17b).
 Still on their own `subprocess` calls: `media/capability.py`, `media/extractor.py`,
-`media/thumbnails.py`, `media/waveform.py` and `diagnostics.py`; moving them is
-TASK_17b–23. Its binding properties, all measured (see the TASK_13, TASK_14, TASK_16 and
+`media/waveform.py` and `diagnostics.py`; moving them is
+TASK_17b2–23. Its binding properties, all measured (see the TASK_13, TASK_14, TASK_16 and
 TASK_17 records in `docs/progress.md`):
 
 - argv list only, never a shell string; it owns the process and its two pipes and

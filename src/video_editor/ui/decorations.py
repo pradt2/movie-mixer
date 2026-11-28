@@ -201,7 +201,7 @@ class DecorationWorker(QObject):
                 value = video_strip(
                     job.path, job.source, start=job.start, duration=job.duration,
                     interval=job.step, width=job.width, height=job.height,
-                    cancel=self._stopping.is_set,
+                    cancel=self._stopping,
                 )
         except (MeasurementCancelled, ExtractionCancelled):
             return  # superseded or shutting down: nothing happened, say so by silence

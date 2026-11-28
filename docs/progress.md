@@ -2715,6 +2715,93 @@ keeps `long_project_check.py`'s thread check red.
 
 ---
 
+## TASK_17b — The thumbnail pass belongs to the runner — DONE
+
+**Single outcome.** `media/thumbnails.py` (its own `Popen`/read/`_stop` loop replaced by
+`media.process.run_process`), the thumbnail call site in `ui/decorations.py`,
+`tests/test_media_thumbnails.py` (five new child regressions plus the existing
+immediate-cancellation test moved onto the Event API) and one sentence of
+`docs/architecture.md`. `media/process.py`, `media/waveform.py`, `media/extractor.py`,
+`core/`, `render/`, the decoration cache and the rest of `ui/` untouched, no project
+format change, FFmpeg command / caps / grid logic / result types unchanged.
+
+**Observation.** `video_strip` owned its own child: it read only stdout, so a child that
+wrote more than one pipe-full (65 536 bytes) of stderr while stdout was idle was never
+drained, stayed blocked in `write`, and the cancel check between `stdout.read()` calls
+was never reached. `_stop` did `terminate(); wait(timeout=2)` then `kill()` **with no
+following `wait()`**, so a killed child survived as a zombie until the `Popen` object
+happened to be collected, and stderr was then read in full with no byte bound.
+
+**Change.** The runner owns the child. `cancel` is a `threading.Event` read before launch
+and while waiting, independent of output, and the decoration worker now passes its
+stopping Event instead of its bound `is_set` method; the `CancelCheck` callback type is
+no longer imported here. stdout is `Keep.STRICT` at `MAX_BYTES`, so a strip past its size
+budget is refused with the same message as before and half a JPEG payload is never drawn;
+stderr keeps the tail at one measured pipe-full (`DEFAULT_CAPTURE_LIMIT`) with the dropped
+count named in the message. The `MAX_FRAMES` guard and the SOI/EOI parsing keep their
+meaning: complete pictures are parsed from the capture, the list is cut at `MAX_FRAMES`,
+a partial payload at the end still sets `truncated`, and more pictures than the grid
+asked for still answer `truncated=True`. `ProcessCancelled` → `Cancelled`, its own
+answer and never a `ThumbnailError`; launch/timeout/other runner failures →
+`ThumbnailError`; a non-zero exit with no usable frames still quotes FFmpeg's last line.
+`_stop` and `_has_more` are deleted (nothing else used them).
+
+**Checks** (`-p no:randomly`, offscreen, wrapped in `timeout 600`/`900`; one run each):
+
+- the task's own command — `pytest -q tests/test_media_thumbnails.py
+  tests/test_ui_decorations.py::test_thumbnails_arrive_from_the_background` —
+  **17 passed / 0 failed / 0 skipped in 6.25 s**, exit 0: all ten measured colour, grid,
+  size and bound tests unmodified in expectation, the background-delivery test with the
+  new Event call site, the cancellation test adapted to the Event API, and five new
+  regressions.
+- wider decoration/runner set (`tests/test_media_thumbnails.py`,
+  `tests/test_media_waveform.py`, `tests/test_ui_decorations.py`,
+  `tests/test_ui_decoration_wiring.py`, `tests/test_process_runner.py`):
+  **73 passed / 0 failed / 0 skipped in 19.15 s**; `tests/test_timeline.py
+  tests/test_gui_smoke.py`: **12 passed in 0.85 s**.
+- `ruff check` clean on the three changed Python files; `git diff` limited to them plus
+  the two doc lines.
+
+**Measured process state** (`/tmp/opencode/m17b/measure_children.py`, which drives the
+test module's own fake and helpers and reads the kernel's direct-child list
+`/proc/self/task/*/children`): flood-then-silent child **0 children → 1 during → 0
+after**, its pid answers `ProcessLookupError`, `Cancelled` 0.002 s after the Event was
+set and no `process-runner-*` thread survives; 8 whole JPEGs for a six-point grid →
+`ThumbStrip(count=8, truncated=True)`, 0 children left, 0.022 s; 125 JPEGs → `count=120`
+(`MAX_FRAMES`) with `truncated=True`, 0 left, 0.042 s; 70 × 100 KB (7 MB) →
+`ThumbnailError("thumbnails exceeded 6291456 bytes…")`, child gone, 0 left, 0.047 s;
+failing child → `ThumbnailError` quoting `FAKE-CHILD-FAILURE`, child gone, 0 left. The
+flood regression cannot pass without draining: the fake writes its "ready" marker only
+after 73 728 bytes of stderr, which a caller that leaves one pipe-full unread can never
+let happen, and all its waits are bounded (20 s readiness, 1 s cancel, 30 s join), so the
+old defect answers with a named failure instead of hanging.
+
+**Left open, by name.** (1) `media/waveform.py` still owns its `Popen` with the same
+kill-without-`wait` `_stop` (TASK_17b2). (2) A strip child is no longer interrupted at
+`MAX_FRAMES` mid-decode: the cap is now applied to the captured answer while the run
+itself is bounded by `MAX_BYTES` and the call's deadline — measured above (125 → 120,
+child reaped). (3) `media/thumbnails.py` still stretches anamorphic material with its own
+`scale=w:h`; that logged architecture defect is untouched here.
+
+**Independent verification (coordinator, after the commit).** A second harness written
+without reading `tests/test_media_thumbnails.py`
+(`/tmp/opencode/m17c_verify/independent_thumbnails.py`, 10 checks, children counted from
+`/proc` so the measurement starts no process of its own): **10/10 at `c4e0e4a`**. The
+answer, not only the exit, was re-measured on a real synthetic clip (6 s, 25 fps): six
+pictures at the hand-computed grid times 0…5, `end = 6`, `truncated=False`, six distinct
+payloads, and a 0.4 s window yielding exactly one picture; a child that writes one JPEG,
+then 196 608 bytes of stderr (three pipe-fulls) and sleeps for 120 s answers `Cancelled`
+**0.07 s** after the Event with no strip, and is reaped 0.012 s later; an already-cancelled
+request starts no child; a 130-picture child is cut to `count=120`, `truncated=True`, with
+no child left; a 7 MB payload is refused naming `6291456`. The same harness on the
+pre-task tree `e860494` answers **7/10**, and the three failures are exactly the reported
+defect: an Event raises `TypeError` (the old API wanted a callable), the flood child is
+still alive after 10 s, and an already-cancelled request **leaves a live child behind**
+(pid recorded). An earlier variant of the same harness, driving the old callable API, did
+not return at all within 500 s against a silent child.
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
@@ -2746,13 +2833,15 @@ keeps `long_project_check.py`'s thread check red.
   and `media/framegrab.py`, `media/frameindex.py` and `media/frameprobe.py` (TASK_17),
   which also bounded the rawvideo still decodes to exactly `width × height × 3` and made a
   cancelled picture read an answer of its own.
-  Still standing: (1) `media/thumbnails.py::_stop` and `media/waveform.py::_stop` do
+  Still standing: (1) `media/waveform.py::_stop` does
   `terminate(); wait(timeout=2)` then `kill()` with **no `wait()` after `kill()`**, so the
-  child is reaped only when the `Popen` object is collected (TASK_17b). (2) Three
+  child is reaped only when the `Popen` object is collected (TASK_17b2); the identical
+  `media/thumbnails.py::_stop` was removed in TASK_17b when that pass moved onto the runner.
+  (2) Three
   `subprocess.run(..., capture_output=True, timeout=…)` sites — `media/extractor.py:80`,
   `media/capability.py:293` (the picture-capability preflight a still and an export both go
   through, so a cancellation there is still noticed only between steps) and
-  `diagnostics.py:68` — have no cancellation and no size bound (TASK_17b, TASK_17c).
+  `diagnostics.py:68` — have no cancellation and no size bound (TASK_17c onward).
 - **Open: the import pool's parked threads break the long-project thread budget.**
   `scripts/long_project_check.py` fails "background work does not grow one thread per clip
   or per track": 18 OS threads against a bound of 16, the extra two named
