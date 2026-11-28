@@ -2802,6 +2802,94 @@ not return at all within 500 s against a silent child.
 
 ---
 
+## TASK_17b2 — The envelope pass belongs to the runner — DONE
+
+**Single outcome.** `media/waveform.py` (its own `Popen`/line-read/`_stop` loop
+replaced by `media.process.run_process`), the envelope call site in
+`ui/decorations.py`, `tests/test_media_waveform.py` (both cancellation tests moved
+onto the Event API, one fake-child in-flight regression, two capture-bound
+regressions) and one paragraph of `docs/architecture.md`. `media/process.py`,
+`media/thumbnails.py`, `media/extractor.py`, `core/`, `render/`, the decoration
+cache and the rest of `ui/` untouched; no project format change; the FFmpeg argv,
+filter chain, window/bucket/rate bounds and `Envelope` semantics unchanged.
+
+**Observation.** `audio_envelope` owned its own child and read only stdout. A child
+writing more than one pipe-full (65 536 B) of stderr stayed blocked in `write`
+while the caller blocked on stdout, so the `cancel()` test between stdout reads
+was never reached; `_stop` did `terminate(); wait(timeout=2)` then `kill()` **with
+no following `wait()`**, leaving the child as a zombie until the `Popen` object
+happened to be collected; stderr was then read in full with no byte bound. A
+stronger case than the reported one: a child that neither exits nor prints to
+stdout never reached `wait(timeout=10)` at all — the `for line in process.stdout`
+loop blocks forever, so the old timeout could not fire and `kill()` was never
+reached either.
+
+**Change.** The runner owns the child. `cancel` is a `threading.Event` read before
+launch and while waiting, independent of output; the decoration worker now passes
+its stopping Event instead of its bound `is_set`, and the `CancelCheck` callback
+type is gone (nothing else used it). stdout is `Keep.STRICT` at a new
+`METADATA_LIMIT = 512 << 10`: measured on this very filter chain, one `frame:` line
+is at most 37 B and one `Peak_level` line 43 B, so 80 B per bucket and the largest
+legal answer is `1200 × 80 B = 96 000 B` — over five times headroom, so a legal
+measurement is never cut short. Nothing is parsed until the child has exited 0;
+`_measurement` is the only reader and caps both the frame and peak lists at
+`MAX_BUCKETS`. stderr keeps the tail at one measured pipe-full with the dropped
+byte count named in the message. `ProcessCancelled` → `Cancelled`, its own answer
+and never a `WaveformError`; overflow names the byte budget; launch/timeout/other
+runner failures → `WaveformError`; a non-zero exit still quotes FFmpeg's last line.
+`_stop` is deleted.
+
+**Checks** (`-p no:randomly`, offscreen, wrapped in `timeout 900`; one run each):
+
+- the task's own command — `pytest -q tests/test_media_waveform.py
+  tests/test_ui_decorations.py::test_a_waveform_arrives_from_the_background` —
+  **18 passed / 0 failed / 0 skipped in 4.85 s**, exit 0: the twelve measured
+  stream, silence/peak, bucket, duration and bound tests unmodified in
+  expectation, both cancellation tests on the Event API, the background-delivery
+  test with the new Event call site, and three fake-child regressions.
+- `ruff check` clean on the three changed Python files; `git diff` limited to them
+  plus the two doc paragraphs.
+
+**Independent verification (coordinator, own harness).**
+`/tmp/opencode/m17b2_verify/independent_waveform.py`, 14 checks, written without
+reading the task's test file, its expectations taken from the tool rather than the
+code: peaks must equal FFmpeg's own `Peak_level` converted to linear (this build
+reports `-18.063656 dB` for a full-scale s16 sine, so the old "0 dBFS" assumption
+in this harness was wrong, not the code), the `volume=0.1` stream must measure
+exactly the dB gap FFmpeg prints, and a 1 s window must keep FFmpeg's own bucket
+count (26) and `duration = min(window, last_pts + bucket)`. Children counted from
+`/proc`, so the measurement starts nothing. **14/14 here, 11/14 on the pre-task
+tree `0a39832`**, and the three baseline failures are exactly the defect: an Event
+raises `TypeError` (the old API wanted a callable), the flood-then-silent child is
+**still alive after 10 s**, and an already-cancelled request **leaves a live child
+behind** (pid recorded). After: `Cancelled` **0.06 s** after the Event with no
+envelope, child reaped **0.013 s** later, a 6 000-bucket answer refused naming the
+bucket bound, a late first timestamp refused rather than misplaced, and a
+well-behaved child still yielding 20 buckets at the printed peak (0.7071 for
+-3.0103 dB, measured against the harness's own conversion).
+
+**Process note, recorded because it matters.** Three implementation sessions were
+dispatched for this task before any of them had ended, and all three wrote into
+this working tree at once: one stopped at `OSError: [Errno 28] No space left on
+device` while generating 11 MB fixtures, and two reported commit hashes (`d712a7e`,
+`259a313`) that were never created here — `git cat-file -t` answers "Not a valid
+object name" for both and `HEAD` stayed at `0a39832` throughout. They also observed
+each other's writes in the same files. The tree was left half-migrated and one
+test module had an orphaned fake-child branch. The coordinator stopped all three,
+repaired the test module, removed an unused bound constant, re-ran the acceptance
+and its own harness, wrote this record and made the commit. Consequence for later
+tasks: one implementation session at a time per tree, and a reported hash is only
+evidence once `git log` in the receiving tree shows it.
+
+**Left open, by name.** (1) `media/extractor.py`, `media/capability.py` and
+`diagnostics.py` still own their `subprocess` calls (TASK_17c, TASK_23). (2) The
+decoration worker's stop/join contract is unchanged: its Event now reaches the
+runner, but nothing joins the worker — TASK_22. (3) A `MAX_BUCKETS` overflow cannot
+be produced through real media, because the request-size pre-check rejects such a
+request first; the guard is therefore tested through a fake child only.
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

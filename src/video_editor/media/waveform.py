@@ -20,15 +20,26 @@ envelope records the rate it was measured at, and the timeline says which. If
 the material cannot be decoded at all, extraction raises and the timeline draws
 the clip without a waveform: a waveform is never invented, and measured silence
 is drawn as silence because it was measured.
+
+The measurement is one child, and it belongs to
+:func:`video_editor.media.process.run_process` (TASK_17b2), which owns both of
+its pipes: it drains them on their own threads, so a child whose stderr passes
+one pipe-full cannot block, and it terminates and reaps on every early outcome.
+stdout is kept **strictly** at :data:`METADATA_LIMIT` and is parsed only once the
+child has exited 0, so no pass that was cancelled, failed or printed past its
+bucket cap can hand back a peak list that stops short of the clip it is drawn on.
+A stopped request answers :class:`Cancelled`, which is its own outcome and never
+a claim about the audio; everything else that went wrong answers
+:class:`WaveformError`. A caller's ``cancel`` :class:`threading.Event` is read
+before launching and while waiting, independent of any output, so a child that
+says nothing cannot hide a stop request.
 """
 
 from __future__ import annotations
 
-import contextlib
 import math
 import shutil
-import subprocess
-from collections.abc import Callable
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -36,6 +47,18 @@ from pathlib import Path
 from ..core.model import StreamSource, TrackKind
 from ..core.timeutils import ZERO
 from .framegrab import decimal
+from .process import (
+    DEFAULT_CAPTURE_LIMIT,
+    CapturePolicy,
+    Keep,
+    ProcessCancelled,
+    ProcessError,
+    ProcessLaunchError,
+    ProcessOverflow,
+    ProcessResult,
+    ProcessTimeout,
+    run_process,
+)
 
 #: buckets per request, so a strip stays a picture rather than a dataset
 MAX_BUCKETS = 1200
@@ -43,11 +66,22 @@ MAX_BUCKETS = 1200
 MAX_WINDOW_SECONDS = 30 * 60
 #: linear peaks at or below this count as measured silence
 SILENCE = 1e-4
+#: FFmpeg's metadata answer for one pass, kept strictly. The payload is one
+#: ``frame:`` line plus one ``Peak_level`` line per bucket: measured on this very
+#: filter chain (a 2 s and a 10 s window of a 48 kHz tone) as at most 37 B and 43
+#: B, so 80 B per bucket, and the largest legal answer is
+#: MAX_BUCKETS x 80 B = 1200 x 80 B = 96 000 B. 512 KiB is 524 288 B: over five
+#: times that ceiling, so a legal measurement is never cut short, and only a child
+#: that keeps printing past its bucket cap reaches it — which is refused by name,
+#: never parsed short
+METADATA_LIMIT = 512 << 10
+#: one pass's FFmpeg log, kept as the tail where FFmpeg's own error line is: it is
+#: a diagnostic, so one measured pipe-full is kept and nothing larger is ever
+#: held, with what fell out reported rather than silently cut
+DIAGNOSTIC_LIMIT = DEFAULT_CAPTURE_LIMIT
 
 PEAK_KEY = "lavfi.astats.Overall.Peak_level"
 PTS_KEY = "lavfi.astats.Overall.pts_time"
-
-CancelCheck = Callable[[], bool]
 
 
 class WaveformError(Exception):
@@ -126,14 +160,16 @@ def audio_envelope(
     duration: Fraction,
     bucket: Fraction,
     sample_rate: int | None = None,
-    cancel: CancelCheck | None = None,
+    cancel: threading.Event | None = None,
     timeout: float = 180.0,
 ) -> Envelope:
     """Measure the peak envelope of ``[start, start + duration)`` of a stream.
 
     Raises :class:`WaveformError` when the request lies outside the stream's
     known material, is too large, or cannot be decoded, and :class:`Cancelled`
-    when ``cancel`` reports that the caller no longer wants the result.
+    when the ``cancel`` Event says the caller no longer wants the result.  A
+    cancelled, failed or over-large pass produces no envelope at all: a peak list
+    that stops short would be drawn as if it covered the whole clip.
     """
     if source.kind is not TrackKind.AUDIO:
         raise WaveformError(
@@ -204,52 +240,41 @@ def audio_envelope(
         "-f", "null", "-",
     ]
 
-    peaks: list[float] = []
-    starts: list[Fraction] = []
-    status = 0
-    stderr_text = ""
+    # the metadata answer is the whole payload and it is small, so it is kept
+    # strictly: a pass that prints past its buckets is refused by name rather
+    # than captured short and read as a shorter envelope; the log is only ever a
+    # diagnostic, so it keeps its tail
     try:
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            bufsize=1,
+        proc = run_process(
+            command,
+            timeout=timeout,
+            cancel=cancel,
+            capture=CapturePolicy(
+                stdout_limit=METADATA_LIMIT,
+                stdout_keep=Keep.STRICT,
+                stderr_limit=DIAGNOSTIC_LIMIT,
+                stderr_keep=Keep.TAIL,
+            ),
         )
-    except OSError as exc:
-        raise WaveformError(f"could not start ffmpeg: {exc}") from exc
-    try:
-        assert process.stdout is not None
-        for line in process.stdout:
-            if cancel is not None and cancel():
-                _stop(process)
-                raise Cancelled("envelope extraction cancelled")
-            if line.startswith(PEAK_KEY):
-                peaks.append(_peak(line))
-            elif line.startswith("frame:"):
-                starts.append(_frame_time(line))
-            if len(peaks) > MAX_BUCKETS:
-                _stop(process)
-                raise WaveformError(
-                    f"more than {MAX_BUCKETS} buckets arrived; refusing to keep reading"
-                )
-        status = process.wait(timeout=10)
-        if process.stderr is not None:
-            stderr_text = process.stderr.read().strip()
-    except subprocess.TimeoutExpired:
-        _stop(process)
-        raise WaveformError("ffmpeg did not finish measuring the audio window") from None
-    except (OSError, ValueError) as exc:
-        _stop(process)
-        raise WaveformError(f"could not read the measurement: {exc}") from exc
-    finally:
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
+    except ProcessCancelled as exc:
+        # its own answer, never a decode failure: the caller stopped this request,
+        # so there is nothing to report about the audio it no longer wants measured
+        raise Cancelled(f"envelope extraction cancelled: {exc}") from exc
+    except ProcessOverflow as exc:
+        raise WaveformError(
+            f"the measurement passed its {METADATA_LIMIT} byte budget; refusing to "
+            "keep decoding"
+        ) from exc
+    except (ProcessLaunchError, ProcessTimeout, ProcessError) as exc:
+        raise WaveformError(f"could not measure the audio: {exc}") from exc
 
-    if status != 0:
+    # nothing is parsed until the child is over and known to have succeeded
+    if proc.returncode != 0:
         raise WaveformError(
             f"ffmpeg could not decode stream {source.stream_index} of {source.asset_id}"
-            + (f": {stderr_text[-300:]}" if stderr_text else "")
+            + _stderr_note(proc)
         )
+    starts, peaks = _measurement(proc.stdout)
     if not peaks:
         raise WaveformError(
             f"no audio was measured for [{window_start}, {window_end}) of stream "
@@ -277,6 +302,31 @@ def audio_envelope(
     )
 
 
+def _measurement(stdout: bytes) -> tuple[list[Fraction | None], list[float]]:
+    """The ``frame:`` and peak lines of a pass that exited 0.
+
+    The only reader of the metadata answer, and it is reached only after that
+    exit.  Both lists are capped by :data:`MAX_BUCKETS`: an answer with more
+    buckets than this request was allowed for is refused here and is not parsed
+    any further, which is the reading loop's old mid-stream guard, now applied to
+    a child that is already stopped and reaped.
+    """
+    starts: list[Fraction | None] = []
+    peaks: list[float] = []
+    for line in stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith(PEAK_KEY):
+            peaks.append(_peak(line))
+        elif line.startswith("frame:"):
+            starts.append(_frame_time(line))
+        else:
+            continue
+        if len(peaks) > MAX_BUCKETS or len(starts) > MAX_BUCKETS:
+            raise WaveformError(
+                f"more than {MAX_BUCKETS} buckets arrived; refusing to parse them"
+            )
+    return starts, peaks
+
+
 def _frame_time(line: str) -> Fraction | None:
     """The ``pts_time`` of a printed frame, as an exact rational."""
     for part in line.split():
@@ -301,11 +351,10 @@ def _peak(line: str) -> float:
     return 10.0 ** (decibels / 20.0)
 
 
-def _stop(process: subprocess.Popen) -> None:
-    """Stop an extraction nobody wants any more; never leave a process behind."""
-    try:
-        process.terminate()
-        process.wait(timeout=2)
-    except (OSError, subprocess.TimeoutExpired):
-        with contextlib.suppress(OSError):
-            process.kill()
+def _stderr_note(proc: ProcessResult) -> str:
+    """FFmpeg's own last words, bounded, and how much of its log fell out."""
+    text = proc.stderr_text.strip()[-300:]
+    note = f": {text}" if text else ""
+    if proc.stderr_dropped:
+        note += f" ({proc.stderr_dropped} bytes of its log were dropped)"
+    return note

@@ -195,7 +195,7 @@ class DecorationWorker(QObject):
             if job.kind == "envelope":
                 value = audio_envelope(
                     job.path, job.source, start=job.start, duration=job.duration,
-                    bucket=job.step, cancel=self._stopping.is_set,
+                    bucket=job.step, cancel=self._stopping,
                 )
             else:
                 value = video_strip(
