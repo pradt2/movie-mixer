@@ -1209,9 +1209,11 @@ file the caller already had; then the picture-capability preflight's header and
 picture-window reads (TASK_21c), which now carry the render job's and the still
 request's token, keep their JSON strictly bounded, and leave a stopped read as
 `ProcessCancelled` — never as a format warning, and never cached.
-Still on its own `subprocess` calls: `diagnostics.py`. Its binding properties, all
-measured (see the TASK_13, TASK_14, TASK_16 and TASK_17 records in
-`docs/progress.md`):
+No call site is left on its own `subprocess` call: the last one, the ffmpeg/ffprobe
+`-version` probe in `diagnostics.py`, moved onto the runner in TASK_21d with a stated
+5 s deadline, a stated 256 KiB banner limit and a non-zero exit now reported with the
+tool's own last line. The runner's binding properties, all measured (see the TASK_13,
+TASK_14, TASK_16 and TASK_17 records in `docs/progress.md`):
 
 - argv list only, never a shell string; it owns the process and its two pipes and
   nothing else, so staging files and destinations remain the caller's responsibility.

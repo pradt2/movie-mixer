@@ -4614,6 +4614,119 @@ DONE
 
 ---
 
+## TASK_21d — Bound command-line media diagnostics — DONE
+
+**Single outcome.** `src/video_editor/diagnostics.py::_probe_tool` puts its two `-version`
+children on the TASK_13 runner: it now calls `media/process.py::run_process` (stdout kept
+`Keep.STRICT` up to the new `VERSION_BANNER_LIMIT_BYTES` = 256 KiB because the version is on
+the **first** line, stderr kept as a `DEFAULT_CAPTURE_LIMIT` tail, and the new
+`VERSION_TIMEOUT_SECONDS` = 5.0 deadline in place of the old `subprocess.run(timeout=15)`),
+and every typed runner outcome stays a `ToolStatus.error` in words a user can act on:
+`ProcessLaunchError` → `could not run: …`, `ProcessTimeout` → `timed out: …`,
+`ProcessOverflow` → `answered too much: …`, any other `ProcessError` → `could not be
+checked: …`. A non-zero exit is still returned, not raised, and now carries the tool's own
+last stderr line through the new `_failure` helper (`exited with status 3: <reason>`), while
+still never being parsed for a version. stdout is read through `ProcessResult.stdout_text`,
+so a banner with bytes the locale cannot decode is no longer an exception. No `cancel`
+parameter was added: no existing caller has a token to hand (`cli.py::_doctor`,
+`ui/main_window.py:331`, `app.py` and the startup scripts all call `check_media_tools()` once
+while the command or window is being built), so nothing here is cancellable and no GUI owner
+was touched. Untouched: `ToolStatus`/`MediaToolStatus` fields, `available`, the whole
+`diagnostic()` wording, `check_media_tools()`'s signature and every call site. Tests:
+**new** `tests/test_diagnostics.py` (+7 checks). The diagnostics checks that already existed
+elsewhere were neither run nor rewritten: `tests/test_imports.py::test_diagnostics_never_raises`
+(drives the **real** tools) and the `ToolStatus`/`MediaToolStatus` construction in
+`tests/test_export_gui.py` and `tests/test_gui_smoke.py`, which consume the unchanged dataclass
+shape. `docs/architecture.md`'s "Still on its own `subprocess` calls: `diagnostics.py`" is
+corrected to name no remaining call site (verified: after this change the only
+`subprocess.Popen`/`subprocess.run` left in `src/` is inside `media/process.py`).
+
+**Observation.** Before this change the version probe owned its own
+`subprocess.run(capture_output=True, text=True, timeout=15)` child: no bound at all on what the
+child could answer, a hung tool occupied whoever asked for the whole 15 s, the tool's own
+failure reason on stderr was thrown away, and stdout was decoded strictly — so a banner with
+undecodable bytes raised straight out of `check_media_tools()`, the one call the module
+docstring promises never raises. Measured on the pre-change tree: `the hung probe answered in
+15.042 s`; `the tool's own reason was dropped: exited with status 3`; a fake answering 512 KiB
+was `reported as working` with `available=True, error=None`; and
+`UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 21` escaped the call from
+`subprocess._translate_newlines`.
+
+**Change.** Only `_probe_tool`, two new constants with their measured justification, the
+`_failure` helper, the module docstring and the imports (`subprocess` is gone;
+`media/process.py` supplies everything). The bounds are stated against measurement, as
+elsewhere in this package: `ffmpeg -version` on this machine (ffmpeg/ffprobe 8.1.3) answers in
+**0.096 s** with **3 171 bytes** of stdout, so 5 s is over 50x and 256 KiB over 80x (the same
+ceiling `render/graph.py::ENCODER_LIST_LIMIT_BYTES` states for the encoder list).
+
+**Acceptance and evidence.**
+1. *Missing executable, timeout and non-zero exit each produce an actionable diagnostic,
+   without hanging and without an unreaped child* —
+   `test_a_missing_executable_is_named_and_nothing_is_started` (empty `PATH`: `path is None`,
+   `error == "ffmpeg not found on PATH"` and the ffprobe equivalent, `diagnostic()` says
+   `ffmpeg executable not found` and `ffprobe executable not found` and names how to install,
+   and the answer arrives in under 1 s);
+   `test_a_tool_that_cannot_be_executed_is_a_path_that_failed` (a `#!/nonexistent/interpreter`
+   script that `shutil.which` does find: `path` is that file, its error names the file and
+   `No such file or directory`, and does **not** claim `not found on PATH` — the two facts stay
+   distinguishable);
+   `test_a_hanging_version_probe_answers_at_its_deadline_and_leaves_no_child` (fake `ffmpeg`
+   prints a banner then sleeps 600 s: `check_media_tools()` comes back just after its 5 s
+   deadline — asserted `> VERSION_TIMEOUT_SECONDS - 0.2`, so the deadline and not the child ended
+   it, and `< 7.0`, the derived bound for a SIGTERM-obeying child (5 s + `POLL_INTERVAL` 0.02 s +
+   the measured 1.3 ms to death + millisecond joins), which the old 15.042 s answer fails; the
+   error carries `did not finish within 5 seconds`, the child's recorded pid raises
+   `ProcessLookupError` from `os.kill`, `live_runner_threads() == []`, and the other tool still
+   answers 6.5.5 — one hung probe is not two);
+   `test_a_nonzero_exit_reports_its_status_and_the_tools_own_reason` (banner on stdout **plus**
+   `FAKE-VERSION-FAILURE` on stderr **plus** exit 3, so the check is the error path and not empty
+   stdout: `exited with status 3: FAKE-VERSION-FAILURE`, `version is None` — a plausible banner
+   from a failing probe is never reported as a version — `diagnostic()` carries
+   `ffmpeg: exited with status 3`, child reaped, no drain thread survives).
+   The two other bounded answers the runner makes possible are checked the same way:
+   `test_a_version_banner_past_the_stated_limit_is_refused_and_reaped` (512 KiB of stdout is
+   refused naming `limit of 262144`, answers in under 2 s rather than at the deadline, child
+   reaped) and `test_a_banner_that_is_not_valid_text_is_answered_instead_of_raising` (a banner
+   with `0xff 0xfe 0x80` still gives version 6.5.4 and raises nothing).
+2. *A successful mock version probe keeps the expected version/availability result* —
+   `test_a_successful_version_probe_keeps_its_version_and_availability` (the two fakes bake
+   **different** versions and record their arguments: `-version` asked of each, `available`
+   True, `path` is each fake, `version` is 6.5.4 / 6.5.5 with no cross-talk, and `diagnostic()`
+   is exactly `FFmpeg backend: ffmpeg 6.5.4, ffprobe 6.5.5`; both children reaped, no
+   `process-runner-*` thread survives). This check was **green before the change as well** — it
+   is the contract being preserved, not a new behaviour. Already-green pre-change and asserted
+   again after: the missing-executable and cannot-exec checks, and the reap / no-thread-survives
+   assertions in the timeout case (POSIX `subprocess.run` already killed and waited its own
+   child), so the red part of that check was the 15 s wait, not an orphan.
+
+**Checks.** Red baseline before any source edit:
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_diagnostics.py`
+→ **4 failed / 3 passed in 15.63 s (exit 1)** — those four failures are the measurements quoted
+under *Observation*; a second run with `--tb=line -k "hanging or nonzero"` (**2 failed / 5
+deselected in 15.34 s, exit 1**) was made only because the first run's console output was
+truncated and their exact numbers had to be recorded. After the change, one run of the same
+command → **7 passed / 0 failed / 0 skipped in 5.63 s (exit 0)**, so the file's own elapsed fell
+from 15.63 s to 5.63 s with the stated deadline doing it. No intermediate red run, no rerun of a
+green check, no other test file, no full-suite run, no extra suite and no desktop script.
+`.venv/bin/python -m ruff check src/video_editor/diagnostics.py tests/test_diagnostics.py`
+→ All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 on `PATH` were used only for the one direct
+0.096 s / 3 171 byte measurement that sizes the two constants — every child in the new file is a
+fake script placed in front of `PATH`, so nothing in it depends on real media and nothing was
+skipped. Nothing here is a claim about real-film playback, or about what the status bar says on
+a machine with a broken FFmpeg build.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. `ui/main_window.py:331` still calls `check_media_tools()` synchronously on the UI thread while
+   the window is built, and `check_media_tools()` probes the two tools one after the other, so
+   two hung tools block startup for up to 2 × `VERSION_TIMEOUT_SECONDS` (10 s, was up to 30 s).
+   Not fixed: no acceptance item covers moving the probe off the thread, there is no token to
+   hand it, and `main_window.py` is outside this task's named scope.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
