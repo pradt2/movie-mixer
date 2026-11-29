@@ -38,8 +38,12 @@ FFmpeg read it is refused in the words the viewer already uses and never reaches
 player; and a stopped request is never reported as a problem with the file. TASK_19c adds
 the control itself: the visible Stop button is offered while an extraction is pending or
 the transport is running, ends that work through the viewer's own stop, and is off again
-once nothing is outstanding. These offscreen checks say nothing about how a preview looks
-or sounds when a person watches it.
+once nothing is outstanding. TASK_19e adds the directory: an extraction that was handed no
+directory makes its own unique ``ve_preview_*`` one and states that it owns it, and that
+directory goes with its preview on replacement, on an obsolete answer and when the source
+is released, while the preview the player is showing keeps its file and its directory and
+a directory the caller supplied keeps everything in it. These offscreen checks say nothing
+about how a preview looks or sounds when a person watches it.
 """
 
 from __future__ import annotations
@@ -114,18 +118,27 @@ class GatedExtraction:
     cancellation token each request handed in — that is how a test can see the running
     request was actually told to stop. ``created`` is every file this seam wrote, in
     order, which is what turns "only that request's own output was removed" into a
-    measurable claim.
+    measurable claim. ``owned_dirs`` is the same list seen as directories: with
+    ``owns_dir`` on, each request works in a unique ``ve_preview_*`` directory of its own,
+    exactly as the real extractor does when it is handed no ``out_dir``, and that
+    directory is what its answer reports owning (TASK_19e).
     """
 
     def __init__(self, out_dir: Path, real) -> None:
         self.out_dir = out_dir
         self.real = real  # media.extractor.extract_stream_window, captured before the swap
         self.answer = "file"  # "real" | "file" | "none"
+        #: each fabricated answer claims its own ``ve_preview_*`` directory, as the real
+        #: extractor does when the caller hands it none
+        self.owns_dir = False
         self.entered = threading.Event()
         self.gate = threading.Event()
         self.done = threading.Event()
         self.tokens: list[threading.Event] = []
         self.created: list[Path] = []
+        #: the directory each answer owns, index for index with ``created``: None when the
+        #: answer was made inside the directory the seam was handed
+        self.owned_dirs: list[Path | None] = []
         self.intervals: list[tuple[Fraction, Fraction]] = []
         self.targets: list[tuple[Path, int, str]] = []
 
@@ -156,18 +169,32 @@ class GatedExtraction:
         The name comes from ``mkstemp`` with the production prefix and suffix, exactly as
         ``media.extractor._claim_output`` claims it, so "which file does this request
         own" has the same answer here as in the real path — and a file the viewer fails
-        to remove is a file a test can find.
+        to remove is a file a test can find.  With ``owns_dir`` on, that name is claimed
+        inside a fresh ``ve_preview_*`` directory this seam made — what the real extractor
+        does when it is handed no ``out_dir`` — and the record states that directory as
+        the one the request owns.
         """
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        owned_dir: Path | None = None
+        directory = self.out_dir
+        if self.owns_dir:
+            directory = Path(
+                tempfile.mkdtemp(prefix="ve_preview_", dir=str(self.out_dir))
+            )
+            owned_dir = directory
         handle, name = tempfile.mkstemp(
-            dir=str(self.out_dir), prefix=f"stream_{stream_index}_",
+            dir=str(directory), prefix=f"stream_{stream_index}_",
             suffix=".mka" if kind == "audio" else ".mp4",
         )
         with os.fdopen(handle, "wb") as file:
             file.write(b"a fabricated preview window, not a container\n")
         path = Path(name)
         self.created.append(path)
-        return StreamPreview(path=path, window_start=start, duration=duration, owned=True)
+        self.owned_dirs.append(owned_dir)
+        return StreamPreview(
+            path=path, window_start=start, duration=duration, owned=True,
+            owned_dir=owned_dir,
+        )
 
 
 @pytest.fixture()
@@ -545,6 +572,98 @@ def test_a_replaced_session_drops_the_pending_answer_and_keeps_the_current_previ
     # the new session itself is exactly as New left it
     assert tuple(window.session.document.assets) == () and not window.session.is_dirty
     assert not window.session.can_undo and not window.session.can_redo
+
+
+# ------------------------------------------------ the directory an extraction made itself
+#
+# TASK_19e: a request that is handed no directory makes a unique ``ve_preview_*`` one and
+# states that on its answer, so releasing a preview takes the directory with it once the
+# extraction's own output is gone — and never a directory it was handed, nor one that
+# still holds something. Here every request makes its own directory, and the directory the
+# seam was handed stands in for the supplied kind: its sentinel file surviving, and no
+# ``ve_preview_*`` directory left inside it, is what "only what it owned" measures.
+
+
+def test_a_replacement_and_an_obsolete_answer_release_only_what_they_own(
+    preview_window, qapp_instance
+):
+    """Replacement, obsolete completion and release: owned files *and* directories go."""
+    window, film, seam = preview_window
+    seam.owns_dir = True
+    viewer = window.source_viewer
+    asset = window.session.document.assets[0]
+    viewer.set_source(asset, asset.metadata.stream(1))
+    film_size = film.stat().st_size
+    seam.out_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = seam.out_dir / "caller-file.txt"
+    sentinel.write_text("a file in a directory the caller supplied\n", encoding="utf-8")
+
+    first = attach_one(window, seam, qapp_instance)
+    first_dir = viewer.preview.owned_dir
+    assert first_dir is not None and first_dir.name.startswith("ve_preview_"), (
+        "an extraction that made its own directory does not say that it owns it"
+    )
+    assert first.parent == first_dir, "the answer is not inside the directory it owns"
+    assert first.is_file() and first_dir.is_dir()
+
+    # a successful replacement: the older preview's file and its now-empty directory go,
+    # and the preview the player is showing keeps both of its own
+    seam.gate.set()
+    viewer.preview_button.click()
+    settle(qapp_instance, lambda: len(seam.created) == 2)
+    second, second_dir = seam.created[-1], seam.owned_dirs[-1]
+    assert second_dir is not None and second.parent == second_dir
+    settle(qapp_instance, lambda: viewer.preview is not None
+           and viewer.preview.path == second)
+    assert not first.exists(), (
+        "the replaced preview was dropped from the attribute but left on disk"
+    )
+    assert not first_dir.exists(), (
+        "the replaced preview left its now-empty ve_preview_* directory behind"
+    )
+    assert second.is_file() and second_dir.is_dir(), (
+        "releasing the older preview took something away from the one now playing"
+    )
+    assert viewer.player.source().toLocalFile() == str(second)
+
+    # an obsolete completion: Stop is not a release, so the live preview keeps its file
+    # and its directory while the late answer's own pair goes when it lands late
+    seam.gate.clear()
+    viewer.preview_button.click()
+    settle(qapp_instance, lambda: len(seam.tokens) == 3)
+    viewer.stop()
+    assert seam.tokens[-1].is_set(), "stopping left the extraction running"
+    seam.gate.set()
+    settle(qapp_instance, lambda: len(seam.created) == 3)
+    late, late_dir = seam.created[-1], seam.owned_dirs[-1]
+    assert late_dir is not None and late.parent == late_dir
+    settle(qapp_instance, lambda: not late.exists() and not late_dir.exists())
+    assert second.is_file() and second_dir.is_dir(), (
+        "an obsolete answer removed what the player was still showing"
+    )
+    assert viewer.player.source().toLocalFile() == str(second)
+    assert viewer.preview is not None and viewer.preview.path == second
+
+    # releasing the source: whole-file playback takes the preview it replaces, file and
+    # directory, and reaches nothing else
+    viewer.whole_file_button.click()
+    assert viewer.preview is None
+    assert not second.exists(), (
+        "releasing the source left the preview file it replaced behind"
+    )
+    assert not second_dir.exists(), (
+        "releasing the source left the empty ve_preview_* directory behind"
+    )
+    assert seam.out_dir.is_dir(), "a directory the caller supplied was removed"
+    assert sentinel.read_text(encoding="utf-8") == (
+        "a file in a directory the caller supplied\n"
+    ), "a release changed a file in a directory the caller supplied"
+    assert list(seam.out_dir.glob("ve_preview_*")) == [], (
+        "an owned ve_preview_* directory outlived the preview that made it"
+    )
+    assert film.is_file() and film.stat().st_size == film_size, (
+        "the imported media changed while its previews were released"
+    )
 
 
 # ------------------------------------------------------- the visible Stop control

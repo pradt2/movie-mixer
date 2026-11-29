@@ -1,16 +1,21 @@
 """FFmpeg single-stream preview extraction (used when Qt cannot address a stream).
 
-Two halves.  The real-tool tests below extract real fixtures and check which
+Three halves.  The real-tool tests below extract real fixtures and check which
 stream and which window came back, because those must not move.  The fake-child
-section at the end drives a hand-written child instead, because what is under
-test there is the *handling of a child* (TASK_17c): what answer the caller gets,
-which file it leaves behind and which process survives when the child floods its
-stderr, stalls silently and is then stopped.
+section drives a hand-written child instead, because what is under test there is
+the *handling of a child* (TASK_17c): what answer the caller gets, which file it
+leaves behind and which process survives when the child floods its stderr, stalls
+silently and is then stopped.  The section at the end is about the **directory** a
+request makes when it is handed none: what it owns is stated on the answer, and it
+comes back with the preview when that preview is released, superseded, cancelled
+or failed (TASK_19e) — while a directory somebody supplied, and everything inside
+it, stays.
 """
 
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 from fractions import Fraction
@@ -23,6 +28,7 @@ from video_editor.media.extractor import (
     StreamPreview,
     StreamPreviewCancelled,
     extract_stream_window,
+    release_preview,
 )
 from video_editor.media.ffprobe import probe_file
 
@@ -373,3 +379,185 @@ def test_two_requests_for_one_stream_own_distinct_output_paths(tmp_path):
         result = probe_file(preview.path)
         assert result.ok, result.error
         assert [s.kind.value for s in result.metadata.streams] == ["audio"]
+
+
+# ------------------------------------- the directory a request makes when handed none
+#
+# Handed no ``out_dir``, a request claims a unique ``ve_preview_*`` directory of its own.
+# Removing the **file** used to leave that directory on disk forever, one per request and
+# one per cancelled or failed attempt (the gap TASK_19e closes). Ownership is now stated
+# on the answer — ``StreamPreview.owned_dir`` is the directory this request made, None for
+# a request that worked inside a supplied ``out_dir`` — and release removes the file plus
+# an owned directory that has become empty again.
+#
+# ``tempfile.tempdir`` is the standard library's own knob for where ``mkdtemp`` works, so
+# pointing it at this test's directory puts every directory this tool makes somewhere a
+# test can count. Each check seeds that root with a sentinel file and a directory of
+# someone else's; those surviving is what "only what it owned" means in numbers.
+
+#: a file in the temporary root that is nobody's preview
+TEMP_SENTINEL = "not-a-preview.txt"
+#: a directory, with a file in it, that no extraction here made or was asked to touch
+SOMEONE_ELSES = "someone-elses-previews"
+SOMEONE_ELSES_FILE = "stream_2_previous.mka"
+SOMEONE_ELSES_BYTES = b"a preview another request owns\n"
+
+
+@pytest.fixture()
+def temp_root(tmp_path, monkeypatch) -> Path:
+    """The temporary root this test's extractions make their directories in.
+
+    Seeded with a file and a directory that no request owns, so a cleanup that reaches
+    past what it made is visible as a missing sentinel rather than as a passing test.
+    """
+    root = tmp_path / "temp-root"
+    root.mkdir()
+    (root / TEMP_SENTINEL).write_text("a file that is not a preview\n", encoding="utf-8")
+    someone_elses = root / SOMEONE_ELSES
+    someone_elses.mkdir()
+    (someone_elses / SOMEONE_ELSES_FILE).write_bytes(SOMEONE_ELSES_BYTES)
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    return root
+
+
+def owned_dirs(root: Path) -> list[str]:
+    """The ``ve_preview_*`` directories still under *root*, by name."""
+    return sorted(path.name for path in root.glob("ve_preview_*") if path.is_dir())
+
+
+def assert_temp_root_untouched(root: Path) -> None:
+    """The seeded file and the seeded directory are exactly as they were left."""
+    assert (root / TEMP_SENTINEL).read_text(encoding="utf-8") == (
+        "a file that is not a preview\n"
+    ), "a preview release removed a file in the temporary root that it did not own"
+    kept = root / SOMEONE_ELSES / SOMEONE_ELSES_FILE
+    assert kept.is_file(), "a preview release removed a directory it did not make"
+    assert kept.read_bytes() == SOMEONE_ELSES_BYTES, (
+        "a preview release changed a file inside a directory it did not make"
+    )
+
+
+def test_a_released_preview_takes_its_own_directory_with_it(tmp_path, temp_root):
+    """The replacement that matters: the released preview leaves nothing of its own.
+
+    Real FFmpeg, real fixture, one real preview replaced by another. The released
+    preview's file and the empty directory it made both go; the preview that replaced it
+    keeps its file **and** its directory; the imported film and everything this test
+    seeded are untouched.
+    """
+    source = make_mixed(tmp_path)
+    source_size = source.stat().st_size
+
+    first = extract_stream_window(source, 2, kind="audio", start=F(0), duration=F(3))
+    assert first is not None
+    assert first.owned_dir is not None, "a request that made its own directory claims no ownership"
+    assert first.owned_dir.name.startswith("ve_preview_")
+    assert first.owned_dir.parent == temp_root
+    assert first.path.parent == first.owned_dir, "the answer is not inside the directory it owns"
+
+    second = extract_stream_window(source, 2, kind="audio", start=F(1), duration=F(3))
+    assert second is not None
+    assert second.owned_dir is not None and second.owned_dir != first.owned_dir, (
+        "two requests for one stream were told they share a directory"
+    )
+    assert owned_dirs(temp_root) == sorted([first.owned_dir.name, second.owned_dir.name])
+
+    release_preview(first)  # the replacement: what the first request owned is let go
+    assert not first.path.exists(), "the replaced preview's output survived its release"
+    assert not first.owned_dir.exists(), (
+        "the now-empty ve_preview_* directory this request made survived its release"
+    )
+    assert second.path.is_file() and second.owned_dir.is_dir(), (
+        "releasing one preview took something away from the preview that replaced it"
+    )
+    assert owned_dirs(temp_root) == [second.owned_dir.name]
+    assert source.is_file() and source.stat().st_size == source_size, (
+        "the imported media changed while its previews were managed"
+    )
+    assert_temp_root_untouched(temp_root)
+
+
+def test_a_supplied_directory_and_its_sentinel_survive_everything(tmp_path):
+    """A directory handed to the extractor is never its own to remove.
+
+    Same real extraction, same release: the file this request claimed goes, and the
+    supplied directory, the file inside it and everything else in it stay exactly where
+    they were. A request that was handed a directory also says so — ``owned_dir`` is None
+    — which is what stops any later release from reaching for it.
+    """
+    source = make_mixed(tmp_path)
+    source_size = source.stat().st_size
+    supplied = tmp_path / "supplied-previews"
+    supplied.mkdir()
+    sentinel = supplied / "sentinel.mka"
+    sentinel.write_bytes(b"a file the caller put here\n")
+
+    preview = extract_stream_window(
+        source, 2, kind="audio", start=F(0), duration=F(3), out_dir=supplied
+    )
+    assert preview is not None
+    assert preview.owned_dir is None, "a supplied out_dir was recorded as this request's own"
+    assert preview.path.parent == supplied
+    assert preview.path.is_file()
+
+    release_preview(preview)
+    assert not preview.path.exists(), "the request's own output survived its release"
+    assert supplied.is_dir(), "a caller-supplied directory was removed"
+    assert [path.name for path in supplied.iterdir()] == ["sentinel.mka"], (
+        "a release removed or added something in the supplied directory"
+    )
+    assert sentinel.read_bytes() == b"a file the caller put here\n", (
+        "a release changed a file in the supplied directory"
+    )
+    assert source.is_file() and source.stat().st_size == source_size, (
+        "the imported media changed while its preview was managed"
+    )
+
+
+def test_a_cancelled_extraction_removes_the_directory_it_made(tmp_path, monkeypatch, temp_root):
+    """A stopped request leaves no file and no directory, and nothing else either."""
+    tools = FakeFFmpeg(tmp_path)
+    tools.install(monkeypatch)
+    token = threading.Event()
+    answers: list = []
+    worker = ask_for_a_preview(placeholder(tmp_path), None, token, answers)
+    child, _written, partial = tools.wait_for_ready()
+    made = partial.parent
+    assert made.name.startswith("ve_preview_"), (
+        "a request handed no out_dir did not work in a directory of its own"
+    )
+    assert partial.is_file(), "the stopped child left no partial output to clean up"
+
+    token.set()
+    worker.join(timeout=JOIN_SECONDS)
+    assert not worker.is_alive(), "the extraction request never came back from its child"
+    assert len(answers) == 1, answers
+    assert isinstance(answers[0], StreamPreviewCancelled), (
+        f"a stopped request answered {answers[0]!r}"
+    )
+    assert not partial.exists(), "the cancelled request left its own partial output behind"
+    assert not made.exists(), (
+        "the cancelled request left the empty ve_preview_* directory it made behind"
+    )
+    assert owned_dirs(temp_root) == [], f"{owned_dirs(temp_root)} outlived the cancelled request"
+    assert_temp_root_untouched(temp_root)
+    assert_reaped(child)
+
+
+def test_a_failed_extraction_removes_the_directory_it_made(tmp_path, monkeypatch, temp_root):
+    """``None`` from FFmpeg is still an outcome that cleans up after itself."""
+    tools = FakeFFmpeg(tmp_path)
+    tools.install(monkeypatch, sleep=0.0, status=1, failure="FAKE-CHILD-FAILURE cannot mux")
+    result = extract_stream_window(
+        placeholder(tmp_path), 2, kind="audio", start=F(0), duration=F(4)
+    )
+    assert result is None, "a failed extraction returned a preview"
+    _child, failed_output = tools.calls()[-1]
+    made = failed_output.parent
+    assert made.name.startswith("ve_preview_")
+    assert not failed_output.exists(), "the failed request left its own output behind"
+    assert not made.exists(), (
+        "the failed request left the empty ve_preview_* directory it made behind"
+    )
+    assert owned_dirs(temp_root) == [], f"{owned_dirs(temp_root)} outlived the failed request"
+    assert_temp_root_untouched(temp_root)

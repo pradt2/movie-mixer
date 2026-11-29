@@ -1177,8 +1177,10 @@ centres, tolerance 8 codes against a 51-code step, and cannot detect a systemati
 `ui/viewer.py` submits `extract_stream_window(...)` to `ui/preview_worker.py` — one pass at
 a time, newest request wins, cancelled by a switch/stop/New/close — and attaches the answer
 on the window thread. Unchanged: the interval is still the whole stream when its end is
-known, and the per-request `ve_preview_*` directory that holds the answer has no retention
-policy.
+known. The per-request `ve_preview_*` directory is released with its preview (TASK_19e: the
+answer states the directory it made, and release removes it once its own output is gone; a
+directory the caller supplied is never removed), but there is still no cache retention or
+eviction policy — nothing prunes a preview for being old or numerous.
 (g) `render/plan.ceil_to_time_base` raises `AttributeError` when handed a float instead of
 refusing it by name, even though the domain rule is exact rationals (found by a measurement
 script passing `duration - 4 - 1/25`); validation should say what is wrong.

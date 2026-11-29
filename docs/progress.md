@@ -3545,6 +3545,118 @@ DONE
 
 ---
 
+## TASK_19e — Release owned selected-stream extraction directories — DONE
+
+**Single outcome.** `src/video_editor/media/extractor.py` (ownership stated on the answer,
+one release path, and the directory a request made removed once it is empty again) and
+`src/video_editor/ui/viewer.py` (its two ownership points call that release instead of
+un-linking one path each). `ui/preview_worker.py`'s request, generation and cancellation
+wiring, `ui/main_window.py`, `media/process.py`, the FFmpeg command, the capture policy and
+every other failure and cancellation path in the extractor are untouched.
+`docs/architecture.md`'s "the per-request `ve_preview_*` directory … has no retention
+policy" clause would have read as "nothing cleans it up", so that one clause was corrected;
+README says nothing about this.
+
+**Observation.** A request handed no `out_dir` claimed a unique `ve_preview_*` directory and
+this tool never removed it: every pass, every cancelled or failed attempt, and every preview
+the viewer let go left an empty `ve_preview_*` behind. Measured on the pre-change extractor
+(`94a23d6` in a throw-away `git worktree`: one failed extraction of a missing input,
+`tempfile.tempdir` pointed at a counted root) → `ve_preview_* directories left:
+['ve_preview_v99gc8h_']`, and that directory's `contents: []` — the file was already gone,
+the directory was not. The same measurement against the changed `src/` →
+`ve_preview_* directories left: []`.
+
+**Change.** A request handed no `out_dir` makes its own unique `ve_preview_*` directory and
+states that on its answer (`StreamPreview.owned_dir`); a request working inside a supplied
+`out_dir` states `None`, because that directory is not its own. `release_preview(preview)`
+is the one release — both viewer ownership points now call it in place of their own
+one-path unlink — and it removes the output that request claimed and then, through
+`Path.rmdir`, the directory it made if nothing is left inside: `rmdir`'s own refusal is what
+protects a supplied directory and a directory holding anything else, rather than a listing
+this call could be wrong about. The cancelled, failed and non-zero-exit paths inside
+`extract_stream_window` pass that same owned directory to `_discard`, and a failure to claim
+an output name releases the owned directory this call made and left empty. Nothing counts,
+ages or prunes previews: a preview a player is still showing is left alone until its owner
+releases it.
+
+**Checks** (the task's own command only, offscreen, wrapped in `timeout 900`, output
+captured to a file and the exit status echoed separately; the one defect baseline above, one
+green run after the change):
+
+- after the change: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_extractor.py tests/test_source_preview_async.py` → **22 passed / 0 failed / 0
+  skipped in 10.49 s, exit 0** (11 in `test_extractor.py`, 11 in
+  `test_source_preview_async.py`, the 5 new checks included and none skipped).
+- `.venv/bin/python -m ruff check src/video_editor/media/extractor.py
+  src/video_editor/ui/viewer.py tests/test_extractor.py tests/test_source_preview_async.py`
+  → `All checks passed!`, exit 0.
+- Not run: the full suite, any other test file, the desktop harness, any real film.
+
+**Acceptance → evidence.** (1) *Successful replacement, obsolete completion and
+cancelled/failed extraction remove only owned temporary files **and** now-empty owned
+directories*:
+
+- successful replacement, window level —
+  `tests/test_source_preview_async.py::test_a_replacement_and_an_obsolete_answer_release_only_what_they_own`:
+  once the second preview is attached, `not first.exists()` **and** `not first_dir.exists()`,
+  while `second.is_file() and second_dir.is_dir()` and the player still points at `second`;
+- successful replacement, extractor level, real FFmpeg on real media —
+  `tests/test_extractor.py::test_a_released_preview_takes_its_own_directory_with_it`:
+  `release_preview(first)` then `not first.path.exists()`, `not first.owned_dir.exists()`
+  and `owned_dirs(temp_root) == [second.owned_dir.name]`;
+- obsolete completion — the window test's next step: after `viewer.stop()` the late answer's
+  file and directory are both removed (`settle` on `not late.exists() and not late_dir.exists()`),
+  which is `_discard_answer` → `release_preview`;
+- cancelled extraction — `tests/test_extractor.py::test_a_cancelled_extraction_removes_the_directory_it_made`:
+  the fake child reports its **own** output path, so the directory is named by that child
+  (`made.name.startswith("ve_preview_")`), and after the token is set the answer is
+  `StreamPreviewCancelled` with `not partial.exists()`, `not made.exists()` and
+  `owned_dirs(temp_root) == []`;
+- failed extraction — `tests/test_extractor.py::test_a_failed_extraction_removes_the_directory_it_made`:
+  child exit 1 → `result is None`, `not failed_output.exists()`, `not made.exists()`,
+  `owned_dirs(temp_root) == []`.
+
+(2) *The current player source survives until release; a caller-supplied directory, a
+sentinel file inside it, and imported media all survive*:
+
+- survives until release — the window test asserts `second.is_file() and second_dir.is_dir()`
+  and `viewer.player.source().toLocalFile() == str(second)` **after** Stop and after the
+  obsolete answer lands, and only the release that follows (`whole_file_button.click()`,
+  which is `_release_player_preview`) removes them; the TASK_19 checks that name the same
+  survival pass unchanged beside it
+  (`test_stopping_the_player_cancels_the_pending_request_and_keeps_the_preview`,
+  `test_a_failed_extraction_says_so_and_plays_nothing_in_its_place`,
+  `test_a_replaced_session_drops_the_pending_answer_and_keeps_the_current_preview`);
+- caller-supplied directory and its sentinel —
+  `tests/test_extractor.py::test_a_supplied_directory_and_its_sentinel_survive_everything`:
+  a supplied `out_dir` is recorded as **not** owned (`preview.owned_dir is None`), and after
+  `release_preview` its own output is gone while `supplied.is_dir()`,
+  `[path.name for path in supplied.iterdir()] == ["sentinel.mka"]` and the sentinel's bytes
+  are exactly what was written; at window level `seam.out_dir.is_dir()` with `caller-file.txt`
+  read back unchanged, and `list(seam.out_dir.glob("ve_preview_*")) == []`;
+- things in the temporary root that no request made — `assert_temp_root_untouched`, asserted
+  in the release, cancelled and failed checks: the seeded `not-ours.txt` still reads as
+  written, and `someone-elses-previews/stream_2_previous.mka` still exists with its original
+  bytes (so a cleanup that reached past its own directory fails as a missing sentinel);
+- imported media — `source.stat().st_size == source_size` in both real-media extractor
+  checks and `film.stat().st_size == film_size` in the window check.
+
+**Deferred findings, recorded not fixed.** Window shutdown is not one of this task's three
+paths and releases nothing: the close path (`ui/main_window.py:3019` → `source_viewer.stop()`,
+then `_release_media_playback`) only stops the player and clears its source, never
+`_release_player_preview`, so the extraction that player was showing keeps its file **and**
+its directory — observed in the green run above as exactly one new
+`/tmp/ve_preview_brtsy93c` holding a 530 KB `stream_2_*.mka` (the `answer="real"` heartbeat
+check's preview, still on the player when `preview_window` closes the window); the same file
+leaked at `94a23d6`, so this is not new here. Also open by design: a caller-supplied
+`out_dir` still accumulates one claimed name per request, because this task states no
+retention or eviction policy — the TASK_19 open item (2) is half closed (the empty owned
+directory), half deliberately left.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

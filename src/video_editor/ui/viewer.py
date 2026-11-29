@@ -14,7 +14,6 @@ file cannot be played, the failure is reported and the still frame stays up.
 
 from __future__ import annotations
 
-import contextlib
 import threading
 from fractions import Fraction
 from pathlib import Path
@@ -39,7 +38,7 @@ from ..core.timeutils import ONE, ZERO
 from ..fs.identity import check
 from ..media.assets import Asset, StreamMetadata
 from ..media.availability import check_asset, recorded_identity
-from ..media.extractor import StreamPreview
+from ..media.extractor import StreamPreview, release_preview
 from ..media.framegrab import StillFrame
 from ..render.preview import DEFAULT_PREVIEW_SECONDS
 from .format import format_time, parse_time_text
@@ -415,38 +414,26 @@ class SourceViewer(QWidget):
         Stopping the player and clearing its source comes first: a backend that still
         holds the file is not done with it, and a file the player is pointing at is not
         this viewer's to delete. With no owned preview there is nothing to remove, so
-        this stays the plain stop it has always been.
+        this stays the plain stop it has always been. What removal takes with it is the
+        extractor's decision (TASK_19e): the output that request claimed, plus its
+        directory when the extraction made that directory and it is empty again — never
+        a directory somebody handed in.
         """
         preview = self.preview
         if preview is None:
             self.player.stop()
             return
-        path = preview.path
         self.player.stop()
         self.player.setSource(QUrl())
         self.preview = None
-        if preview.owned:
-            self._remove_owned_output(path)
+        release_preview(preview)
 
     def _discard_answer(self, preview: StreamPreview) -> None:
         """Throw away an answer that is no longer this viewer's, and the file it owns."""
         current = self.preview
         if current is not None and current.path == preview.path:
             return  # never the file the player is showing
-        if preview.owned:
-            self._remove_owned_output(preview.path)
-
-    @staticmethod
-    def _remove_owned_output(path: Path) -> None:
-        """Remove one preview output, and only one.
-
-        That path came from this request's own exclusive create in
-        :mod:`video_editor.media.extractor`, so it is never a file another request or
-        the caller already had, and the directory holding it — which this viewer does
-        not own — is never touched.
-        """
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
+        release_preview(preview)
 
     def _toggle_play(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlayingState:

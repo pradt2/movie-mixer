@@ -20,6 +20,16 @@ and ffmpeg overwrote whatever was already there.  A stopped request answers
 wrong answers ``None`` and records the bounded reason in the log.  Only a
 completed preview is ever returned, and a cancelled or failed request removes
 the file it made and nothing else.
+
+Ownership is stated, not guessed (TASK_19e).  A request that is handed no
+directory makes its own unique ``ve_preview_*`` one and says so on its answer
+(:attr:`~StreamPreview.owned_dir`); a request that works inside a caller-supplied
+``out_dir`` says nothing of the kind, because that directory is not its own.
+:func:`release_preview` is how an answer stops being needed: it removes the
+output this request claimed and, only where this request made the directory
+holding it and nothing is left inside, that directory too.  Nothing is retained
+or pruned by age or count: a preview someone is still playing survives until its
+owner releases it, and a directory this tool was handed is never removed.
 """
 
 from __future__ import annotations
@@ -60,6 +70,9 @@ class StreamPreview:
     window_start: Fraction
     duration: Fraction
     owned: bool = True
+    #: the directory this request created for itself, and the only directory its release
+    #: may remove; None when the caller supplied the directory, which stays put (TASK_19e)
+    owned_dir: Path | None = None
 
     def covers(self, asset_local_time: Fraction) -> bool:
         return self.window_start <= asset_local_time < self.window_start + self.duration
@@ -91,8 +104,9 @@ def extract_stream_window(
     report the limitation instead of substituting different media.  A ``cancel``
     :class:`threading.Event` is read before launching and while waiting,
     independent of any output, and such a stopped request raises
-    :class:`StreamPreviewCancelled` instead.  Either way the output file this
-    call created is gone again: only a completed preview is returned.
+    :class:`StreamPreviewCancelled` instead.  Either way the output this call
+    made is gone again — its file and, when this call made the directory holding
+    it, that directory too: only a completed preview is returned.
     """
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -100,7 +114,18 @@ def extract_stream_window(
     duration = min(duration, Fraction(MAX_WINDOW_SECONDS))
     if duration <= 0:
         return None
-    directory = out_dir or Path(tempfile.mkdtemp(prefix="ve_preview_"))
+    if out_dir is None:
+        # This request's own directory: unique, made here, and therefore this call's to
+        # remove once it holds nothing. Naming it here, rather than recognising it later
+        # by its ``ve_preview_`` prefix, is what keeps a directory handed in by a caller
+        # out of reach of every cleanup path below.
+        directory = Path(tempfile.mkdtemp(prefix="ve_preview_"))
+        owned_dir: Path | None = directory
+    else:
+        # Somebody else's directory: this request may put its own file in it and take
+        # that file away again, and nothing else.
+        directory = out_dir
+        owned_dir = None
     if kind == "audio":
         suffix = ".mka"
         codec_args = ["-vn", "-c:a", "pcm_s16le"]
@@ -117,6 +142,7 @@ def extract_stream_window(
         out_path = Path(_claim_output(directory, stream_index, suffix))
     except OSError as exc:
         log.warning("cannot claim a preview file in %s: %s", directory, exc)
+        _release_directory(owned_dir)
         return None
     start_f = float(start)
     cmd = [
@@ -147,12 +173,12 @@ def extract_stream_window(
             capture=CapturePolicy(stdout_limit=0, stderr_limit=DIAGNOSTIC_LIMIT),
         )
     except ProcessCancelled as exc:
-        _discard(out_path)
+        _discard(out_path, owned_dir)
         raise StreamPreviewCancelled(
             f"preview of stream {stream_index} was cancelled: {exc}"
         ) from exc
     except (ProcessLaunchError, ProcessTimeout, ProcessError) as exc:
-        _discard(out_path)
+        _discard(out_path, owned_dir)
         log.warning(
             "no preview of stream %s of %s: %s%s",
             stream_index,
@@ -162,7 +188,7 @@ def extract_stream_window(
         )
         return None
     if proc.returncode != 0 or not out_path.is_file():
-        _discard(out_path)
+        _discard(out_path, owned_dir)
         log.warning(
             "no preview of stream %s of %s (ffmpeg exited %s)%s",
             stream_index,
@@ -172,7 +198,11 @@ def extract_stream_window(
         )
         return None
     return StreamPreview(
-        path=out_path, window_start=start, duration=duration, owned=True
+        path=out_path,
+        window_start=start,
+        duration=duration,
+        owned=True,
+        owned_dir=owned_dir,
     )
 
 
@@ -188,15 +218,44 @@ def _claim_output(directory: Path, stream_index: int, suffix: str) -> str:
     return name
 
 
-def _discard(out_path: Path) -> None:
-    """Remove this request's own output, and never anything else.
+def release_preview(preview: StreamPreview) -> None:
+    """Stop needing an extraction's answer, and remove what that request owned.
+
+    Its own output file always goes.  Its directory goes only when that request
+    made the directory — ``owned_dir`` says which ones did, and is None for a
+    request that worked inside a caller-supplied ``out_dir`` — and only when it is
+    empty again, which is :meth:`Path.rmdir`'s own answer rather than a listing
+    this call could be wrong about.  So the directory a caller supplied, and
+    anything in it, is never removed here, while the unique ``ve_preview_*`` one
+    this tool made does not sit on disk after its preview has been let go.
+
+    This is a release, not a policy about how many previews to keep: a preview a
+    player is still showing is left exactly as it is until its owner releases it.
+    """
+    if not preview.owned:
+        return
+    _discard(preview.path, preview.owned_dir)
+
+
+def _discard(out_path: Path, owned_dir: Path | None = None) -> None:
+    """Remove this request's own output, and its own directory if it is now empty.
 
     That path came from this call's own exclusive create, so it is never a file
-    the caller or another request already had, and the directory itself - which
-    this call may not even own - is never touched.
+    the caller or another request already had.  ``owned_dir`` is None unless this
+    call created the directory, and ``rmdir`` refuses one that still holds
+    anything, so a directory this call does not own is never touched.
     """
     with contextlib.suppress(OSError):
         out_path.unlink(missing_ok=True)
+    _release_directory(owned_dir)
+
+
+def _release_directory(owned_dir: Path | None) -> None:
+    """Remove a directory only if this call made it and nothing is left inside."""
+    if owned_dir is None:
+        return
+    with contextlib.suppress(OSError):
+        owned_dir.rmdir()
 
 
 def _stderr_note(stderr: bytes, dropped: int) -> str:
