@@ -293,7 +293,17 @@ class SourceViewer(QWidget):
             token=threading.Event(),
         )
         self._preview_request = request
-        self.stream_preview_controller.start(request)
+        if not self.stream_preview_controller.start(request):
+            # The controller refuses only once it has been asked to stop for good, which
+            # is its owner closing this window. Nothing was submitted, so nothing may be
+            # recorded as submitted or offered as stoppable: the request is dropped and
+            # what this viewer says is that no extraction started.
+            self._preview_request = None
+            self.statusMessage.emit(
+                "No stream preview was started: this window's background work has stopped."
+            )
+            self._update_stop_button()  # nothing is in flight: Stop stays as it was
+            return
         self._update_stop_button()  # the extraction is live, so Stop is offered
 
     def invalidate_pending_preview(self) -> None:
@@ -427,6 +437,21 @@ class SourceViewer(QWidget):
         self.player.setSource(QUrl())
         self.preview = None
         release_preview(preview)
+
+    def release_current_preview(self) -> None:
+        """Give up the stream preview this viewer is holding, file and all (TASK_22b).
+
+        Window shutdown is the caller: while the viewer lives, stopping playback keeps the
+        preview file because it is still the thing to play next, and switching sources
+        releases the old one as the new one arrives. When the window itself goes there is
+        no "next" — the extracted window and the ``ve_preview_*`` directory that request
+        claimed are output this application made and nobody owns them, so leaving them
+        means an owned temporary outlives the window that made it.
+
+        Only what this viewer holds is released, through the one TASK_19e release path:
+        never a file another request made, and never a directory somebody handed in.
+        """
+        self._release_player_preview()
 
     def _discard_answer(self, preview: StreamPreview) -> None:
         """Throw away an answer that is no longer this viewer's, and the file it owns."""

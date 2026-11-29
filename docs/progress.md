@@ -6122,6 +6122,172 @@ DONE
 
 ---
 
+## TASK_22b — Assemble the window's close path on the owners' stop/join contract — DONE
+
+**Single outcome.** `MainWindow` now closes through one **order** built on the pair every owner
+already answers, and no longer through a chain of event-pumping waits. The first close request does
+the prompt, the unsaved-work snapshot and the shutdown's first pass only; that pass (a) withdraws
+every request identity this window holds — the composition still, the source step, the composition
+preview, the bin session epoch, the relink probe and the viewer's stream extraction — and stops the
+autosave timer, (b) calls `request_stop()` on **all eight** owners it owns, and only then (c) calls
+`join(SHUTDOWN_JOIN_MS)` on each and reads the answer. A window whose owners have not all joined is
+**not destroyed**: `closeEvent` accepts the close only when that pass returns `True`, otherwise it
+`event.ignore()`s, leaves threads, players and owned cache files exactly where they are, and arms one
+single-shot `QTimer` (`SHUTDOWN_RETRY_MS = 50 ms`) on the window, which re-runs the pass — stops are
+never re-issued, identities are never re-withdrawn — and when it succeeds performs the release and
+grants the deferred close through the ordinary path. Nothing in the close path pumps the event loop;
+the longest wait in it is one owner's own bounded join (`SHUTDOWN_JOIN_MS = 2 000 ms`). Release is
+strictly after the last join and in one order: the two players
+(`_release_media_playback`: `stop()` then `setSource(QUrl())` on `preview_player` and
+`source_viewer.player`), then the viewer's own held stream preview (`SourceViewer.release_current_preview()`,
+the TASK_19e release path for its file *and* its owned `ve_preview_*` directory), then this cache's
+files (`preview_cache.close()` unless `VIDEO_EDITOR_KEEP_PREVIEWS=1`) and its
+`prune_orphans()` leftover sweep. `_shutdown_preview()` keeps the name every driver, the session
+fixture and `tests/test_preview_gui.py` call, and now returns the bool; `run_app` reads it —
+after `app.exec()` it sets `_quit_app_when_released`, and when the first pass says an owner is still
+winding down it re-enters `app.exec()` under a `SHUTDOWN_WATCHDOG_MS = 30 000 ms` one-shot
+`app.quit`, so the release still happens while `QCoreApplication` is in charge of the order, and
+`window.deleteLater()` runs only once `_media_released`.
+
+**The defects this closes** (all recorded as deferred TASK_22a1-a7 owner-side findings): shutdown
+waited owner-by-owner with `wait_finished()`, which pumps the event loop, so a still, a source step,
+a relink, an extraction or a preview answer could be delivered *in the middle of the window's own
+teardown*, and the answer of no wait was read at all (`relink_controller.wait_finished(5_000)`,
+`source_viewer.stream_preview_controller.wait_finished(5_000)`, `preview_controller.stop()`,
+`still_controller.shutdown()`, `source_step_controller.shutdown()`, `decorations.shutdown()` - all
+removed from this path); an export was cancelled and then pumped for 5 s inside `closeEvent`; the
+viewer's current stream preview was never released, so its file and the `ve_preview_*` directory that
+request made outlived the window; the preview cache was closed and pruned whether or not the render
+writing into it had stopped; and an owner's refusal was ignored - a window that had stopped its
+background work still reported a relink as "Probing ..." while recording nothing to await, still
+recorded and offered Stop for an extraction that never started, and still asked a stopped decoration
+layer for work on every repaint.
+
+**Refusal honesty, the three named sites.** `_relink_asset_to` now branches on
+`relink_controller.start(job)`: on refusal it clears `_relink_token`, records the terminal outcome
+`RELINK_REFUSED` for `_await_relink_outcome` (so an awaiting driver cannot wait forever on a probe
+that never existed), says "Relink of *file* was not started: this window's background work has
+stopped." and returns `False` - no `request` recorded and no "Probing ..." claim.
+`SourceViewer._submit_stream_preview` branches on `stream_preview_controller.start(request)`: on
+refusal it drops `_preview_request`, emits "No stream preview was started: this window's background
+work has stopped." and leaves Stop as it was. `Timeline._schedule_decorations` returns before asking
+when `self._decorations.stopping`, so a `0` from a stopped layer is never read as "this view needs
+nothing" and what is already decoded is still drawn from the layer's cache.
+
+**Change.** `ui/main_window.py` (the close state machine: `closeEvent`, `_shutdown_owners`,
+`_begin_window_shutdown`, `_invalidate_shutdown_requests`, `_retry_window_shutdown`,
+`_release_owned_media_and_cache`, `_shutdown_preview`, the `_closing`/`_close_requested`/
+`_media_released`/`_shutdown_outstanding` state and `SHUTDOWN_JOIN_MS`/`SHUTDOWN_RETRY_MS`/
+`SHUTDOWN_WATCHDOG_MS`, the `run_app` quit path, and the relink refusal), `ui/viewer.py` (the
+extraction refusal and the new `release_current_preview()`), `ui/timeline.py` (the `stopping` guard),
+docs. No owner, no core/model rule, no cache or extractor rule and no cancellation-token or
+generation rule was altered; the withdrawal calls are the existing TASK_15/18b/19/20b/20d/21 voiding
+calls, now taken before any stop instead of interleaved with waits. `docs/architecture.md:292` was
+corrected where it would otherwise have become wrong: `wait_finished()` pumps the event loop for
+**test/driver use only - a window's close path never calls it**. The "A window owns its background
+work" and "Closing a window is not finished until it is destroyed" invariants stand as written.
+
+**Acceptance and evidence** (`tests/test_window_shutdown.py`, **new**, 10 checks; its eight owners are
+barrier stand-ins that record `request_stop`/`join` and the withdrawal calls into one trace and answer
+`join` like the real contract - waiting the caller's own timeout on a gate only the test opens and
+answering `False` while it is closed - and every `join` records, at the moment of that join, whether
+the cache entry, the staging leftover and the stream-preview file still exist):
+
+1. *Identities withdrawn and every owner signalled before any join; a repeated close stops nothing
+   twice; the window is not destroyed while an owner runs* -
+   `test_closing_signals_every_owner_before_it_waits_for_any_of_them` (all eight `request_stop()`
+   calls, one per owner, `stopping` true for each; `min(join index) > max(stop index)`; the five
+   withdrawal calls - `cancel_all` on imports and on the stream-preview controller, `invalidate` on
+   the still and source-step controllers, `cancel` on relink - all before the first stop; the autosave
+   `recovery_timer` stopped; joins, then players, then `cache close`, then `cache prune` in that
+   order);
+   `test_the_close_is_refused_until_a_slow_owner_joins_and_a_timer_grants_it` (one owner gated at
+   `SHUTDOWN_JOIN_MS = 200`: `win.close()` is **`False`**, that join answered `False`, no player was
+   released and no cache call was made, all four owned files still on disk, the window's
+   `_shutdown_retry_timer` armed; opening the gate lets the **timer** finish the release with no
+   second `close()` - one `request_stop()` per owner across both passes, the slow owner re-joined with
+   `True`, and the cache entry, the `.partial.` leftover, the preview file and its `ve_preview_*`
+   directory all really deleted);
+   `test_repeated_close_requests_stop_nothing_and_release_nothing_twice` (three refused closes: one
+   stop per owner, each withdrawal exactly once, no release; after the gate opens exactly one
+   `cache close` and one `cache prune`; a further close after release appends **nothing** to the
+   trace).
+2. *Nothing this window owns is released before the owner that made it has joined; no late answer
+   reaches the viewer; New/Open does not stop a reusable owner* -
+   `test_nothing_owned_is_removed_before_the_owner_that_made_it_has_joined` (every one of the eight
+   `join` traces carries `cache entry=True, leftover=True, preview=True`, then the completed close
+   deletes all four);
+   `test_a_still_that_arrives_after_the_close_never_reaches_the_viewer` (a real outstanding still
+   generation, close, then the answer delivered anyway: `_still_request` `None`, `_source_shown`
+   `None`, `output_viewer.shown_source_pts()` `None`);
+   `test_a_decoration_decode_still_running_keeps_the_window_alive` - **real** `ClipDecorations` and
+   its **real** `QThread`, parked inside a decode by `gui_helpers.parked_decoration_decoding` with
+   `honours_token=False`: `close()` is `False`, `thread.isRunning()` still true (nothing destroyed
+   it), and after the decode is released the retry timer completes the release with the thread
+   finished and `cached_bytes == 0`;
+   `test_new_and_open_invalidate_the_old_requests_without_stopping_the_owners` (against the **real**
+   controllers: still/preview/relink/source-step identities all cleared, the bin epoch advanced,
+   `_closing`/`_media_released` still false, `stopping is False` on the six owners that report it and
+   `render_controller.running` false with `importer.pending_count() == 0`, and the new session's
+   fresh still request is accepted with a higher generation).
+3. *A refused submission is reported as not started* -
+   `test_a_refused_relink_is_reported_as_not_started` (`_relink_asset_to` returns `False`, the status
+   line contains "was not started" and not "Probing", `_relink_request` and `_relink_token` are
+   `None`, `_relink_outcome == (submission, RELINK_REFUSED)`),
+   `test_a_refused_stream_preview_starts_nothing_and_offers_no_stop` (`_preview_request` `None`,
+   `stop_button` disabled, the honest `statusMessage` emitted),
+   `test_the_timeline_stops_asking_a_decoration_layer_that_has_stopped` (the live view does reach
+   `request()` once; after `request_stop()` neither `_schedule_decorations()` nor a `set_view()`
+   repaint calls it again, `pending == 0`).
+
+**Checks.** Red baseline before any source edit, the named command →
+**9 failed / 20 passed / 0 skipped in 0.85 s (exit 1)** - nine of the ten new checks red, and honestly
+**one new check already green**: `test_a_still_that_arrives_after_the_close_never_reaches_the_viewer`,
+because TASK_20b/20d/21 already voided that identity *before* the pumping waits, which is exactly the
+half the old path got right. The new file alone with `--tb=line`, to capture the quoted forms →
+**9 failed / 1 passed in 0.69 s**: six red at the first call into the window seam that did not exist -
+`AttributeError: 'MainWindow' object has no attribute '_shutdown_owners'` (the owner set the fixture
+swaps its barriers into), `AttributeError: <class '…MainWindow'> has no attribute 'SHUTDOWN_JOIN_MS'`
+and `AttributeError: 'MainWindow' object has no attribute '_closing'` - and three red at the behaviour
+itself, which is the part that matters: `_relink_asset_to` answered **`True`** for a probe that a
+stopped controller had refused (`assert True is False`, with "Probing replacement.mkv …" on the status
+line), `viewer._preview_request` still held the submitted `StreamPreviewJob` after its controller had
+been stopped, and `a repaint asked a stopped layer for work: [0, 0, 0]`.
+`tests/test_document_session.py`'s 19 checks
+passed on both trees and needed no adapting (the named pure-model half; no window code involved).
+After the change, the same command → **29 passed / 0 failed / 0 skipped in 1.96 s (exit 0)**. No other
+test file, no full suite, no extra suite, no desktop script, no repeated green runs, no mutation
+experiments. `.venv/bin/python -m ruff check src/video_editor/ui/main_window.py
+src/video_editor/ui/viewer.py src/video_editor/ui/timeline.py tests/test_window_shutdown.py` →
+All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; these windows are built with `MediaToolStatus` reporting ffmpeg/ffprobe
+absent on purpose - the shutdown **order** is what is measured, and a window that could reach a
+renderer would start one on every document change, so no check here waits on or cleans up a child
+process and nothing was skipped. Test-mechanics observation worth recording for the next GUI task:
+the decoration barrier must be installed **before** the document is installed, because a decoration
+plan attempted against a non-media stub file is answered once by the real extractor, fails, and leaves
+the plan abandoned (`request()` then queues nothing). The 18-vs-16 `scripts/long_project_check.py`
+thread budget was not run (TASK_22c), and nothing here is a claim about real-film playback or about a
+real process quitting cleanly.
+
+**Deferred findings (recorded, not investigated or fixed).**
+
+1. Two of the eight owners report no public `stopping` property: `RenderController`
+   (`ui/render_worker.py:109`, which has `_stopping` internally but exposes only `running`) and
+   `ImportController` (`media/importer.py:114`). The window does not need it - it calls
+   `request_stop()`/`join()` and reads the join - but the New/Open check above had to measure those
+   two with `running`/`pending_count()` instead, so the owner contract the seven TASK_22a* tasks
+   recorded is not quite uniform. Observed while writing that check; not fixed, as this task changes
+   no owner.
+2. `tests/conftest.py:73-75` calls `_shutdown_preview()` and **ignores its new bool**, then closes and
+   `deleteLater()`s the widget. Under the new contract that means a test widget whose owner had not
+   joined would still be deleted; no current check blocks an owner at that teardown (the new file's
+   own fixture stops and joins the owners it replaced, asserting `join(10_000) is True`), so this is a
+   latent harness gap rather than an observed failure. Left visible for TASK_22c, which owns the
+   process-level teardown proof.
+
+DONE
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

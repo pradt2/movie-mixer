@@ -289,7 +289,8 @@ task that first needs them (no elaborate stubs).
   exporter in a `QThread` subclass whose `run()` renders directly (a plain
   `QThread` + `started` → moved-in worker would sit in an event loop this job
   does not need — measured behaviour of PySide6). Signals are queued to the GUI
-  thread; `wait_finished()` pumps the event loop for shutdown/test use. The
+  thread; `wait_finished()` pumps the event loop for **test/driver use only** — a
+  window's close path never calls it (TASK_22b). The
   request carries the immutable `Project` snapshot, so editing during an export
   cannot change what is being rendered (asserted in tests).
 

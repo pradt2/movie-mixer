@@ -151,6 +151,13 @@ class Timeline(QAbstractScrollArea):
         """Ask for what is on screen now. Cheap when the cache already has it."""
         if self._decorations is None:
             return
+        if self._decorations.stopping:
+            # This layer has been asked to stop for good: its owner is closing the window.
+            # Asking it again would be refused, and a refusal is indistinguishable here
+            # from "this view needs nothing" — so nothing is asked for, and nothing about
+            # the decorations this view shows is claimed. What is already decoded is still
+            # drawn from the layer's cache.
+            return
         if not self._deco_material:
             # nothing on screen can be decoded any more: what is still owed for the
             # material that is gone is cancelled, not left to land on this timeline

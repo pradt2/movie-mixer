@@ -315,6 +315,23 @@ class MainWindow(QMainWindow):
     #: class default; the application start-up path turns this on
     quit_confirm_required = False
 
+    #: How long one shutdown pass waits for an owner that has not stopped (TASK_22b).
+    #: Every owner has **already** been asked to stop, and that request reaches its child
+    #: through the child's own cancellation token, so this bounds only a wind-down already
+    #: under way — and the wait is a plain thread join, never a pumped event loop.
+    SHUTDOWN_JOIN_MS = 2_000
+    #: How long to wait before trying the joins again when an owner is still winding down.
+    #: The retry is a timer, so a window whose work has not finished is neither destroyed
+    #: nor left holding the UI thread while it finishes.
+    SHUTDOWN_RETRY_MS = 50
+    #: How long a quitting application keeps its event loop alive for a release that the
+    #: shutdown wait could not complete. Bounded deliberately: waiting forever for a wedged
+    #: child would be its own way of never quitting.
+    SHUTDOWN_WATCHDOG_MS = 30_000
+    #: set by ``run_app`` only: this process is quitting and is waiting on the window's
+    #: release before it destroys anything, so completing that release ends the loop
+    _quit_app_when_released = False
+
     def __init__(
         self,
         media_status: MediaToolStatus | None = None,
@@ -922,8 +939,19 @@ class MainWindow(QMainWindow):
             clips=document.project.clips,
             token=token,
         )
-        # `running` was just checked on this same thread, so this cannot be refused
-        self.relink_controller.start(job)
+        # `running` was checked on this same thread above, so the only way this is
+        # refused now is the controller having been stopped for good — a window that is
+        # closing. Nothing was probed, so nothing may be reported as probing: the request
+        # is dropped, its token is let go, and the refusal is already the terminal outcome
+        # an awaiting driver would otherwise wait forever for.
+        if not self.relink_controller.start(job):
+            self._relink_token = None
+            self._record_relink_outcome(request_id, RELINK_REFUSED)
+            self.statusBar().showMessage(
+                f"Relink of {new_path.name} was not started: this window's background "
+                "work has stopped."
+            )
+            return False
         self._relink_request = request
         self.statusBar().showMessage(f"Probing {new_path.name} …")
         return True
@@ -2381,6 +2409,19 @@ class MainWindow(QMainWindow):
         self._preview_request: _PreviewRequest | None = None
 
         self._media_released = False  # shutdown must be safe to attempt twice
+        #: set by the first close request: this window is going away, so its owners are
+        #: already stopped and a repeated request must not stop or prompt twice (TASK_22b)
+        self._closing = False
+        #: True while a close request is waiting for the last owner to join. The retry
+        #: timer completes that close; a driver-driven shutdown has no close to complete.
+        self._close_requested = False
+        #: retries the owner joins when an owner had not stopped, so the close path never
+        #: pumps the event loop and never destroys a Qt object whose worker still runs
+        self._shutdown_retry_timer = QTimer(self)
+        self._shutdown_retry_timer.setSingleShot(True)
+        self._shutdown_retry_timer.timeout.connect(self._retry_window_shutdown)
+        #: owners that had not joined on the last shutdown pass, for the report only
+        self._shutdown_outstanding: list[str] = []
         self.preview_player = QMediaPlayer(self)
         self.preview_audio = QAudioOutput(self)
         self.preview_player.setAudioOutput(self.preview_audio)
@@ -3222,6 +3263,27 @@ class MainWindow(QMainWindow):
         self.output_viewer.set_playing(state == QMediaPlayer.PlayingState)
 
     def closeEvent(self, event) -> None:
+        """Close this window — but only once every owner it owns has stopped (TASK_22b).
+
+        The prompt, the unsaved-work snapshot and the shutdown's **first** pass happen on
+        the first request only. A repeated request (close, then quit; a driver closing a
+        window whose close was refused) asks again whether the teardown may go ahead and
+        does nothing else: no second prompt, no second snapshot, no second stop.
+
+        A window whose owners have not all joined is **not** destroyed. Its threads, its
+        players and its owned cache files still belong to it, and a ``QThread`` destroyed
+        while it runs aborts the process, so this close is refused here and granted later
+        by the window's own retry timer — see :meth:`_begin_window_shutdown`. Nothing in
+        this path pumps the event loop, and no wait here is longer than one owner's own
+        bounded join.
+        """
+        if self._closing:
+            if self._begin_window_shutdown():
+                super().closeEvent(event)
+            else:
+                log.info("close refused: still winding down %s", self._shutdown_outstanding)
+                event.ignore()
+            return
         if not self._confirm_quit():
             event.ignore()
             return
@@ -3236,63 +3298,157 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.render_controller.cancel()
-            self.render_controller.wait_finished(5000)
+            # The export itself is stopped below along with every other owner, through
+            # its own cancellation token: no cancel-and-pump-wait in the close path.
         if self.session.is_dirty:
             # last safety net: a window closed with unsaved work leaves a snapshot
             self._take_recovery_snapshot(reason="closed with unsaved work")
-        self._shutdown_preview()
-        super().closeEvent(event)
+        self._close_requested = True
+        if self._begin_window_shutdown():
+            self._close_requested = False
+            super().closeEvent(event)
+        else:
+            log.info("close deferred: still winding down %s", self._shutdown_outstanding)
+            event.ignore()
 
-    def _shutdown_preview(self) -> None:
-        """Cancel background work and release owned cache files.
+    def _shutdown_owners(self) -> list[tuple[str, object]]:
+        """Every background owner this window must stop, join and be released after.
 
-        Idempotent: a window can legitimately be closed twice (close, then quit),
-        and the test harness may reach a window that already closed itself. The
-        second pass must do nothing rather than touch objects the first pass
-        released.
+        Read on the close path, so it names the objects this window currently owns rather
+        than a snapshot taken when it was built. Each one answers the TASK_22 pair —
+        ``request_stop()`` (idempotent, nonblocking, one-way) and ``join(timeout_ms)``
+        (implies that stop, plain wait, ``True`` only when it owns no thread and no child
+        any more) — which is why the window needs no waiting loop of its own and no
+        ``wait_finished()`` event pumping.
+        """
+        return [
+            ("imports", self.bin_controller.importer),
+            ("export", self.render_controller),
+            ("composition preview", self.preview_controller),
+            ("composition still", self.still_controller),
+            ("source step", self.source_step_controller),
+            ("relink", self.relink_controller),
+            ("stream preview", self.source_viewer.stream_preview_controller),
+            ("decorations", self.decorations),
+        ]
 
-        The import jobs are closed first and by epoch (TASK_15): once this window
-        is going away, no probe may publish an asset into a document any more, so
-        the session epoch advances, their placeholders are released and their
-        probes are cancelled. A relink probe is invalidated the same way
-        (TASK_18b): its token is set, and no success, failure or cancellation from
-        it may change or prompt in whatever exists after this window. The worker
-        threads' own stop/join contract is TASK_22's; what this guarantees is that
-        whatever they answer afterwards changes nothing.
+    def _begin_window_shutdown(self) -> bool:
+        """Stop everything this window owns; ``True`` when it is now safe to tear down.
+
+        The order is the contract:
+
+        1. once only — timers stopped, this window's request identities and the session
+           epoch invalidated so nothing any owner answers afterwards can reach a viewer,
+           a document or a status line, and the work in flight withdrawn through its own
+           token;
+        2. once only — **every** owner is asked to stop before a single one is waited on,
+           so a worker that cannot be interrupted until its child answers is already on
+           its way out while the window looks at the others;
+        3. then the joins, each bounded by ``SHUTDOWN_JOIN_MS``;
+        4. only when every one has answered ``True`` — the players are released, and then
+           the files this window owns.
+
+        Anything that has not joined leaves this method ``False`` and re-arms the retry
+        timer, which calls it again. The window is destroyed by whoever asked, after it
+        returns ``True``; nothing here pumps events and nothing here is destroyed.
         """
         if self._media_released:
-            return
-        # Withdraw the composition still and the source step this window is waiting for
-        # **first**, before anything below pumps the event loop: the relink and
-        # stream-preview waits spin the loop, so an answer that is on its way can be
-        # delivered during them. Once this window is going away, no picture, failure or
-        # measured source position is anybody's to show (TASK_20b, TASK_20d). The workers'
-        # own stop/join is the last line.
+            return True  # already released: a second pass touches nothing that is gone
+        if not self._closing:
+            self._closing = True
+            self.recovery_timer.stop()  # no snapshot for a window that is going away
+            self._invalidate_shutdown_requests()
+            for _name, owner in self._shutdown_owners():
+                owner.request_stop()  # every owner first: not one join before this ends
+        outstanding: list[str] = []
+        for name, owner in self._shutdown_owners():
+            if not owner.join(self.SHUTDOWN_JOIN_MS):
+                outstanding.append(name)
+        self._shutdown_outstanding = outstanding
+        if outstanding:
+            if not self._shutdown_retry_timer.isActive():
+                self._shutdown_retry_timer.start(self.SHUTDOWN_RETRY_MS)
+            return False
+        self._release_owned_media_and_cache()
+        self._media_released = True
+        return True
+
+    def _invalidate_shutdown_requests(self) -> None:
+        """Withdraw, once, everything this window is still waiting for or asking for.
+
+        The import jobs are closed first and by epoch (TASK_15): once this window is
+        going away, no probe may publish an asset into a document any more, so the
+        session epoch advances, their placeholders are released and their probes are
+        cancelled. A relink probe is invalidated the same way (TASK_18b): its token is
+        set, and no success, failure or cancellation from it may change or prompt in
+        whatever exists after this window. The composition still, the source step and the
+        composition preview are withdrawn the same way (TASK_20b, TASK_20d, TASK_21), and
+        so is the stream extraction this viewer asked for (TASK_19).
+
+        This happens **before** any owner is stopped or waited on, because an answer that
+        was already on its way must be stale the moment it arrives: the stop is what ends
+        the worker, and this is what makes its late answer belong to nobody.
+        """
         self._void_still_request()
         self._void_source_step()
-        # ... and the composition preview render this window asked for is withdrawn with
-        # them, so nothing it answers — a rendered file, a failure, a progress line — can
-        # land during the shutdown waits below, which pump the event loop (TASK_21)
         self._void_preview_request()
         self.bin_controller.close_session()
         self._invalidate_relink_request()
-        self.relink_controller.wait_finished(5_000)  # no probe thread outlives the window
-        self._stop_preview_playback()
+        self._stop_preview_playback()  # playback stops; the player is released after joins
         self.source_viewer.stop()  # drops the viewer's preview request and cancels its token
-        # ... and no stream-preview extraction thread outlives the window (TASK_19).
-        # Its answer, if it is still coming, is already nobody's; this only makes sure
-        # the thread and its FFmpeg child are gone before the window is.
-        self.source_viewer.stream_preview_controller.wait_finished(5_000)
-        self.preview_controller.stop()  # terminates FFmpeg, removes staging files
-        self.still_controller.shutdown()  # no decoder thread outlives the window
-        self.source_step_controller.shutdown()
-        self.decorations.shutdown()  # ... and no thumbnail or waveform worker either
+
+    def _retry_window_shutdown(self) -> None:
+        """The timer's second look at owners that had not stopped (TASK_22b)."""
+        if not self._begin_window_shutdown():
+            log.info("still winding down: %s", self._shutdown_outstanding)
+            return  # the pass re-armed the timer
+        if self._close_requested:
+            # the close that was refused is granted now that nothing this window owned
+            # is still running; it runs the ordinary close path, which accepts it
+            self._close_requested = False
+            self.close()
+
+    def _release_owned_media_and_cache(self) -> None:
+        """Release the players first, then the files this window owns (TASK_22b).
+
+        Players before files because a backend that still holds a file is not done with
+        it: the source viewer's stream preview file, and the ``ve_preview_*`` directory
+        that extraction made for it, are the viewer's to release only once nothing is
+        playing them — and only once the extraction that wrote them has joined, which is
+        what the caller has just established. What is released is only ever output this
+        application made for this window: this cache's own files and that one request's
+        own preview. Imported media is never in their number.
+        """
         self._release_media_playback()
-        self._media_released = True
+        self.source_viewer.release_current_preview()
         if os.environ.get("VIDEO_EDITOR_KEEP_PREVIEWS") != "1":
             self.preview_cache.close()  # only files this cache created
         self.preview_cache.prune_orphans()
+        if self._quit_app_when_released:
+            # ``run_app`` is keeping the event loop alive for exactly this moment, so
+            # that the window is destroyed while Qt is still in charge of the order
+            self._quit_app_when_released = False
+            app = QCoreApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def _shutdown_preview(self) -> bool:
+        """Run this window's shutdown path; ``True`` when everything it owned is released.
+
+        Kept as the name every driver, the test-session fixture and a quitting
+        ``run_app`` call, because it is the window's shutdown entry point whichever of
+        them reaches it. It is idempotent — a window can legitimately be closed twice
+        (close, then quit), and the harness may reach a window that already closed
+        itself — and the second pass does nothing rather than touch objects the first
+        pass released.
+
+        The answer is the point for a driver: ``True`` means no owner of this window is
+        still running and its players and owned files are released, so the window may now
+        be deleted. ``False`` means one is still winding down and the window's retry timer
+        is completing the release on the event loop; deleting the window now would destroy
+        Qt objects while their worker still runs.
+        """
+        return self._begin_window_shutdown()
 
     def _release_media_playback(self) -> None:
         """Let the multimedia backends release their files while the window lives.
@@ -3334,8 +3490,16 @@ def run_app(argv: list[str] | None = None) -> int:
     # destroyed while Qt is already tearing itself down, and the process aborts
     # after the session ended: an editor that crashes on quitting has lost work the
     # user believes is saved.
-    window._shutdown_preview()
-    window.deleteLater()
+    window._quit_app_when_released = True
+    if not window._shutdown_preview():
+        # An owner is still winding down past its bounded join. The window's retry timer
+        # completes the release and ends this loop (``_release_owned_media_and_cache``),
+        # because deleting the window now would destroy Qt objects while their worker
+        # still runs. Bounded by a watchdog so a wedged child cannot wedge the quit.
+        QTimer.singleShot(MainWindow.SHUTDOWN_WATCHDOG_MS, app.quit)
+        app.exec()
+    if window._media_released:
+        window.deleteLater()
     for _ in range(5):
         app.processEvents()
     return code
