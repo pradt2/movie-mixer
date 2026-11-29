@@ -5709,6 +5709,223 @@ DONE
 
 ---
 
+## TASK_22a6 — Give StreamPreviewController an explicit stop/join contract — DONE
+
+**Single outcome.** `ui/preview_worker.py::StreamPreviewController` now answers the same
+shutdown pair its owner was given for imports (TASK_22), exports (TASK_22a1), composition
+previews (TASK_22a2), still frames (TASK_22a3), source steps (TASK_22a4) and relink probes
+(TASK_22a5), and it still never destroys a running `QThread`. `request_stop() -> None` is
+idempotent, never waits, and is one-way: from that instant `start()` refuses every request
+**before** anything is queued or started (no worker, no thread, no signal) and answers `False`,
+the request waiting its turn is dropped — it had not begun, so it owns nothing and owes no
+notification — and the pass in flight is asked to stop through the very `threading.Event` its
+`StreamPreviewJob` token already is: `extract_stream_window` hands that token to the
+TASK_13/TASK_17c runner, which checks it before launching a child and again while waiting, so
+setting it ends the `ffmpeg` child instead of merely ignoring it, and `StreamPreviewCancelled`
+stays that pass's own outcome — no outcome kind is invented. Flag, waiting slot, live worker and
+the thread being started change in one critical section (one `threading.Lock` now guards them
+together, the refusal in `start()`, `_begin` and `_start_waiting`), so a stop can never be raced
+by a submission that starts a thread anyway. `join(timeout_ms: int) -> bool` validates first (a
+non-integer, boolean or negative `timeout_ms` is refused with `ValueError` before anything is
+asked to stop, as in `ImportController.join`), implies that request, then plain-`QThread.wait`s
+the thread on the calling thread — no `processEvents` loop, no Qt object destroyed, nothing
+dependent on GUI event delivery — and answers `True` only once that thread has exited, which is
+also the child half of the contract: the runner terminates and reaps every child **before** the
+extraction returns, so a thread that has ended owns no `ffmpeg` process; only then does the
+controller let go of thread and worker. A timeout answers `False` and keeps thread, worker, child
+and whatever output it may still produce exactly as they were, so the owner may ask again; a
+running `QThread` is never let go of. A controller that was never given a request owns nothing and
+joins immediately.
+
+This is the one member of that family whose answer **is a file**, so the stop also settles what
+happens to it, and that decision is made on the extraction thread rather than at delivery: the
+worker's `finished` is connected to `_hand_over` with `Qt.ConnectionType.DirectConnection`, so
+before that thread may end the controller either relays the answer (controller open — the ordinary
+handover, delivered to the viewer's slot exactly as the plain signal relay delivered it) or, once
+stopping, refuses it and releases through the established TASK_19e path
+`media.extractor.release_preview` — the output this request claimed and, when this request made
+the directory holding it and it is empty again, that directory too. Nothing else is in its reach:
+never a directory the extractor was handed, and never another request's file — each request
+claims its own exclusively-created name, so the answer refused here is never the preview a player
+is showing. The notification that refused job then gets is `cancelled`, the one terminal
+notification the public API already gives a request its owner stopped, so an accepted job is
+announced at most once and never twice.
+
+**Owner API recorded for TASK_22b** (no owner was changed here): `request_stop()`,
+`join(timeout_ms)`, the `stopping` property, and `start(job)`, which now answers `True`/`False`
+(`False` = refused before anything was built; `True` = accepted, either started or taking the one
+waiting slot). `join` proves the work stopped; it does **not** deliver the request's queued answer
+and never waits for that delivery — an owner that wants the answer still needs its event loop.
+Notification contract: a pass stopped through its token gets exactly one `cancelled` (its single
+existing emission point), a pass whose late answer the stop refused gets exactly one `cancelled`
+from the handover gate, a request dropped from the waiting slot and a submission refused after
+the stop get none, and an answer handed over while the controller was open gets exactly one
+`finished` and keeps its file, which is that owner's to release. Untouched and still used by the
+existing callers: `start` (still newest-request-wins supersede into the one waiting slot,
+`ui/viewer.py:296`), `cancel`/`cancel_all` (the viewer's withdrawal, `ui/viewer.py:310`, which
+stays open for the next request), `running` (only in-tree read is
+`tests/test_source_preview_async.py:746`), `wait_finished(5_000)` (`ui/main_window.py:3286` — still
+an event-pumping wait that leaves the controller open; its docstring's claim that "the token is
+set first" is corrected to say the **caller** sets it, which is what that call site does), the
+three signals and the `__del__` guard. `StreamPreviewJob`, `StreamPreviewWorker` and
+`StreamPreviewThread` are unchanged apart from that one connection: the contract needed nothing in
+them, only the existing token. `SourceViewer`, `MainWindow` and every other owner are untouched.
+
+**Observation.** Before the change an owner had no way to stop this controller for good:
+`cancel()`/`cancel_all()` set one request's token and cleared the waiting slot but left `start()`
+accepting another, `start()` answered `None` so a refusal was not even observable, and the only
+wait, `wait_finished()`, is an event-pumping loop whose answer says nothing about the child or the
+output file that pass still owns. Red baseline for the new file, measured on the pre-change tree:
+**10 failed / 11 passed / 0 skipped / 0 errors in 10.68 s (exit 1)** — all ten new checks were red
+at their first call into the new contract and **none was already green**: four at
+`AttributeError: 'StreamPreviewController' object has no attribute 'request_stop'`, two at
+`... has no attribute 'join'`, and four at `start()`'s old `None` (`assert None is True`, plus one
+"the follow-up request was refused"). (The first two baseline runs of the new file were invalid and
+are not counted: a fixture that starts a thread raised at setup, so the cleanup fixtures named
+later in the signature were never set up, a pass stayed parked at a closed gate, and Qt aborted the
+process (`qFatal` in `QObject`'s destructor → `QThread` destructor) after printing results instead
+of reporting failures; the fixtures were restated — `at_gate` depends on the stop-and-wait cleanup
+fixture, and `preview_gate` opens its own gate as a last resort — and the red baseline was
+re-measured.) `tests/test_source_preview_async.py`'s 11 checks passed there and none of its
+expectations needed adapting: the change touches no submission, supersede, generation, attachment
+or viewer-side release rule.
+
+**Change.** `StreamPreviewController` in `ui/preview_worker.py` only: the `_guard` lock, the
+`_stopping` flag and the `stopping` property, the refusal in `start()` (now answering `True`/`False`),
+`request_stop()`, `join()`, the `_hand_over` gate and its direct connection, the guard in
+`start`/`cancel`/`cancel_all`/`_start_waiting`/`running`/`wait_finished`, and the docstrings. No
+cancellation token, generation rule, outcome kind, viewer-side ownership rule or delivery rule was
+altered — the stop reuses the request's own token, so TASK_17c's "a stopped pass terminates its
+child and leaves no half-written file" and TASK_19/19e's "only that request's own output, and never
+the file the player is showing" stay exactly where they were, now asserted from the controller. No
+child registry and no second release path were added: the runner owns each child and
+`release_preview` is the one release. `docs/architecture.md` needed no correction (its
+`request_stop`/`join` paragraph is about `media/importer.py`, and its TASK_19/19e statement about
+the source preview stays true as written). Tests: **new** `tests/test_stream_preview_stop.py`
+(+10 checks), reusing `tests/test_source_preview_async.py`'s `GatedExtraction`, `composition`,
+`probed_asset`, `attach_one`, `settle` and `preview_files` and
+`tests/test_picture_cancellation.py`'s `FakeTools`, `pid_alive`, `wait_until_gone`, `assert_reaped`,
+`live_children` and `live_runner_threads` rather than adding a second harness.
+
+**Acceptance and evidence.**
+1. *Barrier-controlled blocked worker: `request_stop()` returns without waiting, a new submission
+   is rejected, active cancellation is observed, a short `join()` reports `False` and the worker
+   remains owned* —
+   `test_request_stop_never_waits_and_a_short_join_reports_false`: one extraction held inside the
+   TASK_19 seam at a gate only this file opens; `request_stop()` returned in **0.0 ms** (measured;
+   the bound is 1 s and that gate is held for as long as this file likes, up to 60 s, so no waiting
+   implementation can pass it) with `seam.gate.is_set()` false and `QThread.isRunning()` still true;
+   the token the seam was handed **is** the request's own and it was set
+   (`seam.tokens == [job.token]`, `token.is_set()`), and `stopping` was true; `start(second)` then
+   returned `False` with `seam.tokens` still one entry, `controller._waiting is None` and
+   `controller._thread is owned` (nothing queued, no second thread); `join(200)` returned `False`
+   with `running` still `True`, the owned thread still running, `seam.created == []` and nothing
+   delivered.
+   `test_a_join_implies_the_stop_and_delivers_nothing`: the same blocked pass with no explicit stop
+   first — `join(200)` is `False`, that join set the request's own token, the pass is still owned,
+   and it delivered nothing itself.
+   `test_join_refuses_an_unusable_timeout_before_it_stops_anything`: `-1`, `True`, `False`, `1.5`,
+   `"1000"` and `None` each raise `ValueError` and leave `stopping` false, `running` false and no
+   extraction started, so the next `start()` is accepted and a following `request_stop()` sets that
+   pass's own token, ending with exactly one `cancelled`.
+   `test_a_controller_that_never_extracted_joins_at_once_and_stays_shut`: two `request_stop()` calls
+   are idempotent, `join(0) is True` with nothing ever started, a later `start()` is refused with no
+   call into the extractor, `join(0)` is `True` again, `live_runner_threads() == []`,
+   `live_children() == set()` and no name appears in `threading.enumerate()`.
+2. *Release the barrier: `join()` returns `True`, no owned child/thread remains, repeated stop/join
+   is safe; accepted active/pending jobs get at most one terminal notification, with exactly one
+   where the public API promises it* —
+   `test_join_after_the_barrier_is_true_and_the_late_answer_releases_what_it_owns`: `join(200)` is
+   `False` while the barrier holds the pass, the gate opens, `join(30_000) is True`, then
+   `request_stop()` twice and `join(0) is True` twice; `owned.isRunning()` is false and
+   `isFinished()` true on the retained `QThread`, `live_runner_threads() == []` and
+   `live_children() == set()`; that pass answered **successfully after** the stop, so its answer was
+   refused on its own thread and **both** its file and its `ve_preview_*` directory are gone with no
+   event loop pumped since the stop; `join` delivered nothing, and after 5 `processEvents()` pumps
+   exactly `["cancelled:1"]` — one terminal notification, no `finished`, no second `cancelled`.
+   `test_a_stopped_controller_terminates_and_reaps_the_real_child_it_owns` measures the same against
+   the **real** extractor over a real fixture with the hanging fake `ffmpeg` of
+   `tests/test_picture_cancellation.py` on `PATH` (role `ffmpeg_other`): the child's own reported
+   pid answers `os.kill` while the pass runs, `request_stop()` returned in **< 1 s** with the thread
+   still running, that pid was gone **15.5 ms** after the stop (`wait_until_gone`, bound 1 s),
+   `join(30_000) is True` and the pid then answers `ProcessLookupError` (`assert_reaped`: terminated
+   **and** reaped, not a zombie) with `/proc/self/task/*/children` empty and no `process-runner-*`
+   thread left; exactly one child for the one accepted request, the one `ve_preview_*` directory
+   that existed while the child ran is **gone** after the join, the film's SHA-256 is unchanged, and
+   pumping delivers exactly one `cancelled`.
+   `test_a_dropped_pending_request_and_a_refusal_answer_nothing` pins the "at most one" half: the
+   request that had taken the waiting slot is cleared by the stop (`_waiting is None`) and never
+   starts — not while the pass runs, not after the barrier opens, not after the thread ended and 5
+   pumps (`seam.tokens` still the single entry, one output file ever produced); the submission made
+   after the stop is refused with `False` and reaches no extractor; after `join(30_000) is True` the
+   one accepted live request has answered exactly once, `["cancelled:1"]`.
+   `test_the_preview_the_player_is_showing_survives_the_stop` is the filesystem invariant through a
+   real window, a real `QMediaPlayer` and a real three-stream fixture: the stale owned `ve_preview_*`
+   file **and** its owned directory are gone after the `True` join, while the preview the player is
+   still showing keeps its file **and** its directory and is still the player's source; the
+   caller-supplied `out_dir` survives with its sentinel file byte-identical, exactly one `stream_*`
+   file remains anywhere under that directory (the one being played), no other `ve_preview_*`
+   directory is left, and the imported film keeps its size and SHA-256; the stopped request still
+   reaches the viewer's own handling of a stopped request once, and a later `start()` is refused with
+   no third call into the extractor.
+   `test_an_answer_handed_over_before_the_stop_is_delivered_exactly_once_and_keeps_its_file` is the
+   "exactly one where the public API promises it" case: an extraction that answered while the
+   controller was open delivers exactly `["finished:1"]`, and after `request_stop()`,
+   `join(30_000) is True`, another `request_stop()` and `join(0) is True`, its file and directory are
+   still there — the stop never releases output its owner has already been handed.
+   `test_the_ordinary_cancel_and_cancel_all_still_leave_the_controller_open` keeps the old callers'
+   meaning: `cancel()` + `cancel_all()` set that request's token, clear the waiting slot and leave
+   `stopping` false, so the next two requests are accepted and each is delivered exactly once
+   (`["finished:1", "finished:2"]`, two extractions ever run); only `request_stop()` is one-way, and
+   the request after it is refused without reaching the extractor.
+
+**Checks.** Red baseline before any source edit —
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_stream_preview_stop.py tests/test_source_preview_async.py`
+→ **10 failed / 11 passed / 0 skipped / 0 errors in 10.68 s (exit 1)**; the new file alone with
+`--tb=line`, to capture the quoted error forms → **10 failed in 3.26 s (exit 1)**. After the change
+the command exactly as named in the task → **1 failed / 20 passed / 0 skipped in 11.50 s (exit 1)**,
+the one failure being this new file's own expectation `preview_files(seam.out_dir) == [...]`, which
+was wrong rather than the code: with `owns_dir` on the surviving preview lives *inside* its owned
+`ve_preview_*` directory and that helper globs one level, so the check was restated as
+`preview_files(shown_dir) == [shown.name]` plus a recursive listing of the caller-supplied
+directory, and the pair rerun → **21 passed / 0 failed / 0 skipped in 11.46 s (exit 0)**. The two
+measuring checks were run once more with `-s` solely to write down the quoted timings →
+**2 passed in 1.09 s**. No other test file, no full suite, no extra suite, no desktop script, no
+mutation runs, no further repeated green runs.
+`.venv/bin/python -m ruff check src/video_editor/ui/preview_worker.py tests/test_stream_preview_stop.py`
+→ All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 on `PATH` **were** used — every check builds a
+real 6 s three-stream fixture, the real-child check drives the real extractor against the hanging
+fake `ffmpeg`, and the window check plays a real preview file through the real multimedia backend,
+so nothing was skipped. A `QThread`'s thread is a native Qt thread, so thread liveness is asserted
+with `isRunning()`/`isFinished()` on the object the fixtures keep, while `threading.enumerate()` and
+`/proc/self/task/*/children` carry the runner-thread and child claims. The known
+`tests/test_still_mailbox.py:205` take-pause shape did not appear (neither named file contains it).
+The 18-vs-16 `scripts/long_project_check.py` thread budget was **not** run (TASK_22c), and none of
+this is a claim about a real window closing.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. No owner calls the new pair yet: `ui/main_window.py:3282-3286` still shuts the source preview
+   down with `source_viewer.stop()` (which deliberately keeps the current preview) followed by
+   `stream_preview_controller.wait_finished(5_000)`, whose answer nobody reads, and nothing in
+   `src/` calls `StreamPreviewController.request_stop`/`join` — so a preview handed over before a
+   stop keeps its owned file and `ve_preview_*` directory across window close. That is the
+   close-path item already recorded for TASK_19e/22a5 and belongs to TASK_22b/22c; this task's
+   brief forbids touching owners.
+2. `SourceViewer._submit_stream_preview` ignores `start()`'s new answer (`ui/viewer.py:296`), so
+   after an owner has stopped this controller a preview click still records
+   `viewer._preview_request` and enables Stop although the refusal means nothing was submitted — the
+   same shape as the deferred `MainWindow._relink_asset_to` item; the owner-side decision is
+   TASK_22b's. Reading of the sequence, not reproduced.
+3. `StreamPreviewController.__del__` waits 10 s and then lets the `StreamPreviewThread` go whether
+   or not that wait ended it — the shape already deferred for `StillController`,
+   `SourceStepController` (`ui/render_worker.py`) and `RelinkController` at TASK_22a4/22a5. Reading
+   of the sequence, not reproduced; no `__del__` path was changed here.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

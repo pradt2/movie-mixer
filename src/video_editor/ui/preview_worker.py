@@ -27,6 +27,22 @@ too late to be used, and the viewer releases the player from the preview it is s
 (stops it, clears its source) before that file goes. The file a viewer is currently
 showing is never the one removed.
 
+Shutdown is the controller's own answer, not an event-loop trick (TASK_22a6).
+:meth:`StreamPreviewController.request_stop` is one-way and never waits: from that
+instant a submission is refused before anything is queued or started, the waiting slot
+is cleared, and the pass in flight is asked to stop through the very token it already
+carries. :meth:`StreamPreviewController.join` implies that request, waits with a plain
+``QThread.wait`` — no ``processEvents`` loop, no Qt object destroyed — and answers
+``True`` only once that thread has exited, which is also the child half of the contract
+because the TASK_13 runner terminates and reaps before the extraction returns. What makes
+this worker different from the rest of that family is that its answer **is a file**, so
+the stop also has to say what happens to it: a pass that honours its token already
+removes its own output itself, and a pass that answers anyway has its answer refused and
+its own output released — decided on the extraction thread, before that thread ends, so
+that a ``True`` join leaves no owned file behind even if the GUI loop never turns again.
+A preview that was handed over before the stop belongs to its owner by then and is never
+touched by any of this.
+
 """
 
 from __future__ import annotations
@@ -39,10 +55,15 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QObject, QThread, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, Signal
 
 from ..fs.identity import Identity
-from ..media.extractor import StreamPreviewCancelled, extract_stream_window
+from ..media.extractor import (
+    StreamPreview,
+    StreamPreviewCancelled,
+    extract_stream_window,
+    release_preview,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -148,6 +169,11 @@ class StreamPreviewController(QObject):
     stopped. When that pass's thread has actually ended, the waiting request starts.
     Every outcome carries the generation it belongs to, because discarding an obsolete
     answer is the viewer's decision and it needs to know which request this was.
+
+    An owner that is going away uses the same shutdown pair the other media workers were
+    given (TASK_22 to TASK_22a5): :meth:`request_stop`, which is one-way and never waits,
+    and :meth:`join`, which says whether the extraction thread, the ``ffmpeg`` child
+    inside it and the output that pass claimed are really gone.
     """
 
     finished = Signal(int, object)
@@ -156,11 +182,18 @@ class StreamPreviewController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        #: guards which extraction is live, the one waiting request and the one-way
+        #: shutdown flag, so a stop can never be raced by a submission that starts a
+        #: thread anyway: the thread is started inside the same critical section that
+        #: records it
+        self._guard = threading.Lock()
         self._thread: StreamPreviewThread | None = None
         self._worker: StreamPreviewWorker | None = None
         #: the newest request that has not started yet; replaced, never appended to,
         #: so rapid clicking leaves one extraction and not one per click
         self._waiting: StreamPreviewJob | None = None
+        #: set once by :meth:`request_stop`: nothing further is accepted and no thread starts
+        self._stopping = False
 
     def __del__(self) -> None:  # pragma: no cover - interpreter teardown guard
         """Never destroy a running QThread (Qt aborts the process otherwise)."""
@@ -177,25 +210,49 @@ class StreamPreviewController(QObject):
 
     @property
     def running(self) -> bool:
-        return self._thread is not None
+        with self._guard:
+            return self._thread is not None
 
-    def start(self, job: StreamPreviewJob) -> None:
-        """Ask for one extraction; the newest request is the one that runs."""
-        if self._thread is not None:
-            # superseded: the waiting slot is replaced, and the pass in flight is
-            # stopped. Its thread still has to end before the next one starts, so two
-            # FFmpeg passes for one viewer never compete — and the answer it brings is
-            # already obsolete, which is the viewer's to notice and clean up.
-            self._waiting = job
-            self.cancel()
-            return
-        self._begin(job)
+    @property
+    def stopping(self) -> bool:
+        """True once this controller has been asked to stop for good (TASK_22a6)."""
+        with self._guard:
+            return self._stopping
+
+    def start(self, job: StreamPreviewJob) -> bool:
+        """Ask for one extraction; the newest request is the one that runs.
+
+        ``False`` is a refusal, and nothing was built to be refused: a controller that
+        has been asked to stop rejects the request **before** anything is queued or
+        started — no worker, no thread and no signal (TASK_22a6).
+        """
+        with self._guard:
+            if self._stopping:
+                return False
+            if self._thread is not None:
+                # superseded: the waiting slot is replaced, and the pass in flight is
+                # stopped. Its thread still has to end before the next one starts, so two
+                # FFmpeg passes for one viewer never compete — and the answer it brings is
+                # already obsolete, which is the viewer's to notice and clean up.
+                self._waiting = job
+                worker = self._worker
+                if worker is not None:
+                    worker.cancel()
+                return True
+            self._begin(job)
+            return True
 
     def _begin(self, job: StreamPreviewJob) -> None:
+        """Start the pass for *job* and record it as the live one.  Call with the guard held."""
         worker = StreamPreviewWorker(job)
         thread = StreamPreviewThread(worker, self)
         thread.setObjectName("stream-preview")
-        worker.finished.connect(self.finished)
+        # Only the success is decided here rather than relayed. A failure and a cancellation
+        # hand over nothing, so the plain relay is still right for them; a success names a
+        # file, and whether that file may still be handed to anyone has to be settled on the
+        # extraction thread, before that thread is allowed to end — not left to a GUI event
+        # that a shutting-down owner may never deliver (see ``_hand_over``).
+        worker.finished.connect(self._hand_over, Qt.ConnectionType.DirectConnection)
         worker.failed.connect(self.failed)
         worker.cancelled.connect(self.cancelled)
         thread.finished.connect(worker.deleteLater)
@@ -206,36 +263,152 @@ class StreamPreviewController(QObject):
         self._worker = worker
         thread.start()
 
+    def _hand_over(self, generation: int, result: object) -> None:
+        """The extraction thread's answer, decided before that thread may end.
+
+        While this controller is open that is the ordinary handover: the answer is passed on
+        exactly as the plain relay did, and the file it names becomes the viewer's to keep or
+        to release (TASK_19). Once the controller has been asked to stop, no answer is wanted
+        any more — and a file must not be handed to an owner that is winding down, because a
+        preview nobody is going to release is a leaked file. So the answer is refused and what
+        **that request** owns is released through the extractor's own
+        :func:`~video_editor.media.extractor.release_preview`: the output this request claimed
+        and, when this request made the directory holding it and that directory is empty
+        again, the directory too (TASK_19e). Nothing else is ever in its reach: each request
+        claims its own exclusively-created name, so the answer refused here is never a preview
+        a player is showing, and ``release_preview`` refuses a directory it did not make.
+
+        What this job then says is ``cancelled`` — the one terminal notification the public
+        API already gives a request its owner stopped, and never a verdict on the stream —
+        so an accepted request is announced at most once, on this thread or that one.
+        """
+        with self._guard:
+            stopping = self._stopping
+        if not stopping:
+            self.finished.emit(generation, result)
+            return
+        if isinstance(result, StreamPreview):
+            release_preview(result)
+        LOG.info(
+            "preview answer for request %s arrived after its owner stopped; its own output "
+            "was released",
+            generation,
+        )
+        self.cancelled.emit(generation)
+
     def cancel(self) -> None:
-        """Stop the extraction in flight, if there is one."""
-        if self._worker is not None:
-            self._worker.cancel()
+        """Stop the extraction in flight, if there is one.
+
+        This is the user's "stop asking for that preview": the controller stays open for the
+        next one. An owner that is going away wants :meth:`request_stop` and :meth:`join`.
+        """
+        with self._guard:
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
 
     def cancel_all(self) -> None:
         """Drop the waiting request too: nobody wants any answer of this viewer's.
 
         A source switch, whole-file playback, stop, New/Open or a close calls this, so
-        a request that has not started never starts for a source that has been left.
+        a request that has not started never starts for a source that has been left. Like
+        :meth:`cancel`, this withdraws requests rather than shutting the controller: the
+        next request is still accepted. Only :meth:`request_stop` is one-way.
         """
-        self._waiting = None
-        self.cancel()
+        with self._guard:
+            self._waiting = None
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
 
     def _start_waiting(self) -> None:
         """The pass in flight has ended; the newest waiting request takes its place."""
-        self._thread = None
-        self._worker = None
-        waiting, self._waiting = self._waiting, None
-        if waiting is not None:
-            self._begin(waiting)
+        with self._guard:
+            self._thread = None
+            self._worker = None
+            waiting, self._waiting = self._waiting, None
+            if waiting is not None and not self._stopping:
+                self._begin(waiting)
+
+    def request_stop(self) -> None:
+        """Ask this controller to stop for good. Idempotent, and it never waits.
+
+        From this instant :meth:`start` refuses every request before anything is queued or
+        started, the request waiting its turn is dropped — it had not begun, so it owns
+        nothing and owes no notification — and the pass in flight is asked to stop through
+        the very ``threading.Event`` its cancellation already is. That token is the one
+        :func:`~video_editor.media.extractor.extract_stream_window` hands to the TASK_13
+        runner, which checks it before launching a child and again while waiting, so setting
+        it ends the ``ffmpeg`` child and, on the way out, that pass's own output and directory
+        (TASK_17c/TASK_19e); a pass that answers anyway is refused and released by
+        :meth:`_hand_over`. No outcome kind is invented here: a stopped pass keeps answering
+        :class:`~video_editor.media.extractor.StreamPreviewCancelled`, its own outcome.
+
+        It deliberately does not wait for a pass that is still winding down — :meth:`join` is
+        how an owner waits, and how it learns whether the wait succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            self._waiting = None
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the extraction thread. True only when this controller owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a controller that is
+        shutting down. The wait is a plain ``QThread.wait`` on the calling thread: no
+        ``processEvents`` loop, no Qt object destroyed, nothing dependent on GUI event
+        delivery.
+
+        ``True`` means the extraction thread this controller started has exited, and that is
+        also the child half of the contract: the runner terminates and reaps every child
+        **before** the extraction call returns (TASK_13/TASK_17c), and any output that pass
+        made has either been handed over or released by :meth:`_hand_over` before the thread
+        ended — so a thread that has gone owns no ``ffmpeg`` process and no preview file.
+        Only then does this controller let go of thread and worker. ``False`` means
+        *timeout_ms* passed with a pass still running: the thread, the worker, the child it
+        owns and the output it may yet produce are kept exactly as they were, so the owner
+        may ask again — a running ``QThread`` is never simply let go of. A controller that was
+        never given a request owns nothing and joins immediately.
+
+        A queued answer is not delivered by joining: ``join`` proves the work stopped, and an
+        owner that wants the answer still needs its event loop. A ``timeout_ms`` that is not a
+        non-negative ``int`` is refused with ``ValueError`` before anything is asked to stop.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        with self._guard:
+            thread = self._thread
+        if thread is None:
+            return True  # nothing was ever owned, or an earlier join already waited for it
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while thread.isRunning():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False  # still extracting: thread, worker, child and file are kept
+            if not thread.wait(max(1, int(remaining * 1000))):
+                continue  # re-read the clock and whether the thread is still there
+        with self._guard:
+            if self._thread is thread:
+                self._thread = None
+                self._worker = None
+        return True
 
     def wait_finished(self, timeout_ms: int = 5_000) -> bool:
         """Wait for the extraction thread and let its queued signals land.
 
         Window shutdown and test drivers only — the application's own path never waits
-        for an extraction. The token is set first, so an ``ffmpeg`` child is terminated
-        rather than waited out, and no thread outlives the window.
+        for an extraction. The caller has stopped the pass first (``cancel``/``cancel_all``,
+        or a source switch), so an ``ffmpeg`` child is terminated rather than waited out, and
+        no thread outlives the window. Unlike :meth:`join`, this pumps the event loop, leaves
+        the controller open and its answer says nothing about what is still owned.
         """
-        thread = self._thread
+        with self._guard:
+            thread = self._thread
         if thread is None:
             return True
         app = QCoreApplication.instance()
