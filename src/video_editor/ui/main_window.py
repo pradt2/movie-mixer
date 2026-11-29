@@ -280,6 +280,35 @@ class _SourceStepRequest:
     identity: Identity | None
 
 
+@dataclass(frozen=True)
+class _PreviewRequest:
+    """The composition preview this window is waiting for, and what its answer must match.
+
+    ``PreviewController`` can only say which *generation* is newest.  A window stops waiting
+    for a preview without asking for a new one — a composition edit, a relink, a replaced
+    document, a viewer mode switch, a range answered from the cache — and then the newest
+    generation is still the render in flight, so generation equality cannot tell this window
+    that the answer arriving is stale.  This record is the identity it checks instead,
+    captured before the render was submitted: the generation, the session epoch that
+    submitted it (TASK_15's, so an answer belonging to a replaced document is refused), and
+    the range and key the answer has to be for.  ``destination`` is the cache-owned file
+    that render was told to write, so the output of an answer this window refuses can be
+    removed while the file it is actually showing is left alone.
+    """
+
+    #: the generation ``PreviewController`` gave this request
+    generation: int
+    #: the window's session epoch when the request was submitted (TASK_15's epoch)
+    epoch: int
+    #: the cache key: which media this render was asked to produce
+    key: str
+    start: Fraction
+    end: Fraction
+    scale: Fraction
+    #: the file this render was told to write, as chosen before it was submitted
+    destination: Path
+
+
 class MainWindow(QMainWindow):
     """Top level editor window."""
 
@@ -575,10 +604,16 @@ class MainWindow(QMainWindow):
         # (TASK_19): its token is set, and its answer — success, failure or a stop —
         # changes nothing here and leaves no preview file of its own behind
         self.source_viewer.invalidate_pending_preview()
+        # ... nor is a composition preview render the replaced session asked for
+        # (TASK_21): its token is set, the request waiting behind it is refused, and neither
+        # a success, a failure nor a progress line from it may present itself in this
+        # session or leave its output in this session's cache
+        self._void_preview_request()
         self._sync_bin()
         self.preview_cache.prune_orphans()
         self._preview = None
         self._preview_fingerprint = None
+        self._preview_request = None
         self._stop_preview_playback()
         self.output_viewer.clear_preview_state()
         self.timeline.set_playhead(ZERO)
@@ -1720,9 +1755,13 @@ class MainWindow(QMainWindow):
             # rather than left to arrive at a viewer nobody is looking at (TASK_20b). A
             # source step asked for that viewer is withdrawn the same way, and its decode
             # stopped: the frame it was heading for is not one anybody will look at, and
-            # its measured PTS is what the cut buttons act on when they come back (TASK_20d)
+            # its measured PTS is what the cut buttons act on when they come back (TASK_20d).
+            # A preview render in flight belongs to the viewer that has just left the
+            # screen too, so it is stopped rather than left to write a range nobody will
+            # play (TASK_21).
             self._void_still_request()
             self._void_source_step()
+            self._void_preview_request()
             self.viewer_stack.setCurrentIndex(0)
         else:
             self.viewer_stack.setCurrentIndex(1)
@@ -2333,6 +2372,13 @@ class MainWindow(QMainWindow):
         # (cache key, range start, range end, scale, file or None, generation)
         self._preview: tuple | None = None
         self._preview_fingerprint: str | None = None
+        #: the preview render this window is waiting for, or None when nothing is
+        #: outstanding.  Every request path moves this — including the ones that ask for no
+        #: render at all (a range answered from the cache, a composition that cannot be
+        #: previewed) — because the controller's generation only counts renders that were
+        #: asked for, and the one in flight is still the newest of those however long this
+        #: window has since stopped wanting its output (TASK_21).
+        self._preview_request: _PreviewRequest | None = None
 
         self._media_released = False  # shutdown must be safe to attempt twice
         self.preview_player = QMediaPlayer(self)
@@ -2383,6 +2429,10 @@ class MainWindow(QMainWindow):
     def _on_preview_requested(self, start, end, scale) -> None:
         problem = self._preview_state_ok()
         if problem:
+            # Nothing can be previewed here at all — no clips, no usable source, no
+            # FFmpeg — so a render already in flight was planned from a state that no
+            # longer holds, and is withdrawn through its token rather than left to publish.
+            self._void_preview_request()
             self.output_viewer.preview_failed(problem)
             self.statusBar().showMessage(problem)
             return
@@ -2408,10 +2458,16 @@ class MainWindow(QMainWindow):
                 guard=self._write_guard(),
             )
         except (PreviewError, RenderPlanError) as exc:
+            # a refusal about *this* range says nothing about a render in flight for a
+            # range that is still perfectly renderable: that request stands
             self.output_viewer.preview_failed(str(exc))
             self.statusBar().showMessage(f"Preview refused: {exc}")
             return
         if job.reused:
+            # The cache answers this request, so nothing is outstanding after it: a render
+            # still running belongs to a request this window no longer has, and is stopped
+            # rather than left to write a second file nobody asked for.
+            self._void_preview_request()
             self._accept_preview(job.key, start, end, scale, job.request.destination)
             self.output_viewer.preview_reused(
                 job.request.destination, start, end, scale
@@ -2422,6 +2478,19 @@ class MainWindow(QMainWindow):
             return
         self.output_viewer.preview_started(start, end, scale)
         generation = self.preview_controller.start(job)
+        # what the answer has to match, captured now, before the render is submitted:
+        # this request's generation, the session that submitted it, and the range and key
+        # it was asked for.  A refused answer's file is named here too, so the obsolete
+        # output can be removed while the file this window is showing is left alone.
+        self._preview_request = _PreviewRequest(
+            generation=generation,
+            epoch=self.bin_controller.session_epoch,
+            key=job.key,
+            start=start,
+            end=end,
+            scale=scale,
+            destination=Path(job.request.destination),
+        )
         self._preview = (job.key, start, end, scale, None, generation)
         self.cancel_preview_action.setEnabled(True)
         self.preview_progress.setVisible(True)
@@ -2430,23 +2499,97 @@ class MainWindow(QMainWindow):
             f"Rendering preview {format_time(start)}-{format_time(end)} …"
         )
 
+    def _current_preview_request(self, generation: int) -> _PreviewRequest | None:
+        """The preview render whose answer this window may still apply; None if not it.
+
+        Current means this window still holds the request, the answer carries its
+        generation, and the session that submitted it is still the live one — the rule
+        TASK_15 and TASK_18b set for an import and a relink, applied to a composition
+        preview.  The check is deliberately an identity and not a comparison: an answer is
+        refused even when the composition it was planned from would render the same media,
+        because this window stopped asking for that render.
+        """
+        request = self._preview_request
+        if request is None or request.generation != generation:
+            return None
+        if request.epoch != self.bin_controller.session_epoch:
+            return None  # a replaced session asked for it: nothing here is its answer
+        return request
+
+    def _void_preview_request(self) -> None:
+        """Stop waiting for the preview render in flight, and stop asking for it.
+
+        Nothing outstanding means no answer is acceptable, whatever it carries: a late
+        success may not become this window's preview or be registered as its cache entry, a
+        late failure may not be reported as this composition's, and a late progress line may
+        not move the bar or the state line.  The worker half goes through the controller —
+        the request that has not started is refused and the render in flight is stopped
+        through its own token — so an obsolete FFmpeg pass ends instead of publishing a
+        picture of a composition that no longer exists.
+
+        The viewer is told what is true afterwards: with nothing rendered, the stopped render
+        is said so; with an earlier preview still current, that preview is re-stated rather
+        than left looking like it is still being rendered.  Every caller that replaces or
+        voids the composition uses this (an accepted edit, a relink, New, Open, a restore,
+        freeing the cache, leaving the composition viewer, a composition with no usable
+        source, a range answered from the cache, and window shutdown).
+        """
+        if getattr(self, "_preview_request", None) is None:
+            return  # nothing in flight and nothing waited for
+        self._preview_request = None
+        if not hasattr(self, "preview_controller"):
+            return  # preview panel not built yet: nothing was ever asked for
+        self.preview_controller.invalidate()
+        self.cancel_preview_action.setEnabled(False)
+        self.preview_progress.setVisible(False)
+        if self._preview is not None and self._preview[4] is not None:
+            _key, start, end, scale, path, _gen = self._preview
+            self.output_viewer.preview_ready(path, start, end, scale)
+        else:
+            self.output_viewer.preview_cancelled()
+
+    def _discard_obsolete_output(self, path: object) -> None:
+        """Remove a rendered preview this window refused, if this cache owns it.
+
+        An answer that is not this window's is not going to be played, and its file is
+        output this application made in its own cache directory, so leaving it there means
+        a stale render of a gone composition sits in the cache as if it were current.  What
+        is never removed is the file this window holds as its current preview, and nothing
+        this cache did not create: :meth:`PreviewCache.discard` refuses a path outside its
+        own naming scheme, so a user's export beside it is untouched.
+        """
+        if not isinstance(path, Path):
+            return
+        shown = self._preview[4] if self._preview is not None else None
+        if shown is not None and Path(shown) == path:
+            return  # never the file this window is showing or would play
+        self.preview_cache.discard(path)
+
     def _on_preview_progress(self, generation: int, fraction: float) -> None:
-        if self._preview is None or generation != self._preview[5]:
-            return  # obsolete render: not what the viewer is showing
+        if self._current_preview_request(generation) is None:
+            return  # this window is waiting for no such render: the bar is not its business
         self.preview_progress.setValue(int(fraction * 1000))
         self.output_viewer.preview_progress(fraction)
 
     def _on_preview_finished(self, generation: int, result) -> None:
-        if self._preview is None or generation != self._preview[5]:
+        request = self._current_preview_request(generation)
+        if request is None:
+            # Nothing was asked for this answer: this window stopped waiting (an edit, a
+            # relink, a replaced document, a mode switch, a range served from the cache),
+            # or a newer request overtook it.  It is not attached, not recorded and not
+            # reported; the file it published is obsolete output, so it goes.
+            self._discard_obsolete_output(getattr(result, "path", None))
             return
+        self._preview_request = None  # this request is answered: nothing is outstanding
         self.cancel_preview_action.setEnabled(False)
-        key, start, end, scale, _path, _gen = self._preview
-        self._accept_preview(key, start, end, scale, result.path)
+        self._accept_preview(request.key, request.start, request.end, request.scale,
+                              result.path)
         self.preview_progress.setVisible(False)
-        self.output_viewer.preview_ready(result.path, start, end, scale)
+        self.output_viewer.preview_ready(result.path, request.start, request.end,
+                                        request.scale)
         message = (
             f"Preview ready: {result.path.name} "
-            f"({format_time(start)}-{format_time(end)}, "
+            f"({format_time(request.start)}-{format_time(request.end)}, "
             f"{result.path.stat().st_size // 1024} KiB)"
         )
         if result.warnings:
@@ -2454,20 +2597,25 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message)
 
     def _on_preview_failed(self, generation: int, message: str) -> None:
-        if generation != self.preview_controller.generation:
-            return  # a superseded render's failure is not the user's problem
+        if self._current_preview_request(generation) is None:
+            # not the render this window is waiting for: its failure says nothing about
+            # the composition now on screen, so no state line and no status message
+            return
+        self._preview_request = None
         self.cancel_preview_action.setEnabled(False)
         self.preview_progress.setVisible(False)
         self.output_viewer.preview_failed(message)
         self.statusBar().showMessage(f"Preview failed: {message}")
 
     def _on_preview_cancelled(self, generation: int) -> None:
+        if self._current_preview_request(generation) is None:
+            return  # superseded or withdrawn: whoever replaced it has already said what is up
+        self._preview_request = None
+        self._preview = None
         self.cancel_preview_action.setEnabled(False)
         self.preview_progress.setVisible(False)
-        if self._preview is not None and generation == self._preview[5]:
-            self._preview = None
-            self.output_viewer.preview_cancelled()
-            self.statusBar().showMessage("Preview cancelled.")
+        self.output_viewer.preview_cancelled()
+        self.statusBar().showMessage("Preview cancelled.")
 
     def _accept_preview(self, key: str, start: Fraction, end: Fraction, scale: Fraction,
                         path: Path) -> None:
@@ -2483,6 +2631,10 @@ class MainWindow(QMainWindow):
 
     def mark_preview_stale(self, reason: str) -> None:
         """The composition changed: never present the old render as current."""
+        # A render that is still in flight was planned from the document that has just been
+        # replaced, so it is withdrawn here whatever else changes: this window waits for no
+        # answer of its own, and its output is not this composition's.
+        self._void_preview_request()
         if self._preview is None or self._preview[4] is None:
             return  # nothing rendered to become stale
         key, start, end, scale, _path, _gen = self._preview
@@ -2500,6 +2652,10 @@ class MainWindow(QMainWindow):
         self._preview = (key, start, end, scale, None, -1)
 
     def _free_preview_cache(self) -> None:
+        # withdraw any render in flight before its files go: the request is this window's
+        # to give up, and a pass still encoding would otherwise publish into a cache that
+        # has just been emptied
+        self._void_preview_request()
         removed = self.preview_cache.close()
         self.preview_cache.prune_orphans()
         self._stills.clear()
@@ -3115,6 +3271,10 @@ class MainWindow(QMainWindow):
         # own stop/join is the last line.
         self._void_still_request()
         self._void_source_step()
+        # ... and the composition preview render this window asked for is withdrawn with
+        # them, so nothing it answers — a rendered file, a failure, a progress line — can
+        # land during the shutdown waits below, which pump the event loop (TASK_21)
+        self._void_preview_request()
         self.bin_controller.close_session()
         self._invalidate_relink_request()
         self.relink_controller.wait_finished(5_000)  # no probe thread outlives the window

@@ -4222,6 +4222,163 @@ DONE
 
 ---
 
+## TASK_21 — Make composition-preview completion session-safe — DONE
+
+**Single outcome.** `src/video_editor/ui/render_worker.py` (`PreviewController` now keeps
+**one active render and one latest request** — a request made while a render is running takes
+a waiting slot instead of blocking the window thread in `start()` — plus `invalidate()`,
+`pending`, and a re-check of the request's identity in `_start_waiting` **before any FFmpeg is
+started for it**) and `src/video_editor/ui/main_window.py` (a frozen `_PreviewRequest` record
+holding the request's generation **and the session epoch that submitted it**, gating progress,
+success, failure and cancellation; `_void_preview_request()` wired into every path that stops
+waiting; `_discard_obsolete_output()` for the output of an answer that is refused) and
+`tests/test_preview_generation.py` (new: 23 checks, of which 18 are the late-answer ×
+invalidation matrix). Untouched: `render/exporter.py`, `render/preview.py`, `render/cache.py`
+(`PreviewCache.discard` already existed and is ownership-checked; this task gives it its first
+application caller), the viewers' own preview hooks (`preview_started`/`progress`/`ready`/
+`reused`/`cancelled`/`failed`, no new viewer methods), `StillWorker`/`StillController`,
+`SourceStepWorker`/`SourceStepController`, and the `_preview` 6-tuple shape
+`tests/test_preview_gui.py` unpacks.
+
+**Observation.** The controller could only ever answer "which generation is newest", and a
+window stops waiting for a preview **without** asking for a new one: an accepted edit, a
+relink, New or Open, a viewer mode switch out of the composition viewer, a composition with
+no usable source, and a range answered from the cache. In each of those states the render in
+flight still carries the newest generation, so the old gates (`generation != self._preview[5]`
+for progress and success, `preview_controller.generation` for failure, no gate at all for
+cancellation) accepted its answer, and `mark_preview_stale` returned early while a render was
+in flight (`self._preview[4] is None`). Measured on the pre-change tree: all 18 matrix cases
+red as `AssertionError: _edit left the render in flight: its cancellation token was never set`
+(and the same for `_relink`, `_new_project`, `_open_saved`, `_mode_switch` and
+`_empty_composition`) — none of those triggers set the render's token, and none of them left
+this window with no request outstanding, which is the next assertion in the same check. The
+three other product checks were red the same way (`an accepted edit left the render in flight
+running`, `a cached answer left the superseded render running`, and — from one isolated run of
+that single real-media check on the unchanged tree, 1 failed in 2.65 s — `the edit left the
+published render's token unset`). The consequence those assertions describe — a late success,
+failure or progress report replacing the viewer's state line, the status message, the progress
+bar and the file the player is pointed at, and an obsolete file staying registered in the
+preview cache — was **not** reached by the baseline run, because it fails earlier; it is stated
+here as the reason for the rule, and after the change it is the behaviour the 18 cases and the
+real-media check assert directly. Red baseline for the task's own command, before any source
+edit: **23 failed / 19 passed / 0 skipped in 67.36 s, exit 1** (all 23 of the new file; the 19
+passes are `tests/test_render_preview.py`, which does not exercise this path).
+
+Two failures in that baseline were defects of the **new checks**, not of the product, and are
+reported as they were seen: `test_an_invalidated_pending_render_never_starts` and
+`test_a_superseding_request_keeps_one_active_render_and_only_the_newest_lands` failed as
+`AttributeError: 'PreviewController' object has no attribute 'pending'` — a request to a record
+the pre-change controller did not keep — and the real-media check failed as
+`FileNotFoundError: …/previews/video-editor-previews/my-export.mp4`, its own precondition
+(a foreign file beside the cache's) not yet creatable because nothing had made that directory.
+They were rewritten to read defensively, so a product gap names the difference it describes
+rather than raising; the 18 matrix cases and the other four standalone checks all failed on
+their product assertions in the run above, so no claim here depends on those three.
+
+The other half of the boundary is the controller's queue, and it was also missing: the
+pre-change `start()` ran `cancel(); _settle(10_000)` **on the window's own thread**, so a
+request made while a render was inside `render()` had to wait out that settle before its job
+could be planned, and there was no waiting slot for it — which is why two of the new checks
+could not even state their expectation until `pending` existed. The task names the required
+shape (one active render, one latest pending request); the mailbox implements it.
+
+**Change.** `PreviewController.start()` no longer calls `cancel(); _settle(10_000)` on the
+window thread: the superseded pass is stopped through its token and the new job takes
+`self._waiting`, and `_start_waiting()` (on the render thread's `finished`) re-checks
+`waiting[0] == self._generation` before `_begin()` — so a withdrawn range is never decoded, a
+superseded middle request never renders at all, and two FFmpeg passes never compete, without
+the window ever waiting on a render it has given up on. `invalidate()` empties the waiting
+slot and sets the running worker's token: it is the half a caller asks for when it has
+**stopped** wanting an answer, as opposed to `start()`'s "want a different one". A dropped
+answer also loses its file: `_deliver_finished` calls `_discard_output()` for a superseded
+generation, which refuses the newest request's own destination and otherwise goes through
+`PreviewCache.discard()`. On the window side, `_current_preview_request(generation)` requires
+this window to still hold the request, its generation to match, **and** its epoch to equal
+`bin_controller.session_epoch` — TASK_15's identity rule, so an answer submitted by a replaced
+document can no longer attach. `_void_preview_request()` drops the record, calls
+`preview_controller.invalidate()`, re-disables the cancel action, hides the progress bar and
+re-states what is true in the viewer (`preview_ready` for an attached preview still current,
+otherwise `preview_cancelled`); it runs at the top of `mark_preview_stale` (so every accepted
+edit, undo/redo, relink and Open path), in `_apply_fresh_session` **before**
+`preview_cache.prune_orphans()`, in `_free_preview_cache`, when leaving the composition
+viewer, in `_shutdown_preview` before its loop-pumping waits, and on both non-rendering
+request paths — a cache hit and a composition with no usable source. A refusal about *this*
+range (a bad range) deliberately does **not** void a request that is still renderable.
+`_on_preview_finished` clears the record when it accepts, and on a refused success removes the
+published file through `_discard_obsolete_output`, which never touches the file this window
+holds as current and cannot reach a path this cache did not create.
+
+**Acceptance and evidence.**
+1. *Stale success, failure and progress cannot attach, pollute the cache or change status;
+   the superseded token is set* — the 18 cases of
+   `test_a_stale_preview_answer_cannot_attach_a_status_or_the_cache`
+   (`{success, failure, progress} × {edit, relink, new, open, mode, no-source}`): after the
+   trigger, `call.token.is_set()` and no request is outstanding; then after
+   `preview_controller.wait_finished`, the nine-field `_preview_shown()` snapshot (the
+   window's `_preview` and request record, the viewer state line and play button, the status
+   bar, the progress bar's value **and** visibility, the cancel action, and the file the player
+   is pointed at) is identical field for field, and for a published stale success its
+   destination is gone, absent from `preview_cache.entries()` and the entry set unchanged. All 18 pass;
+   `prompts == []` in every one, so withdrawal is never done by asking the user. The
+   identity-not-key rule is separated out by
+   `test_a_media_neutral_edit_still_withdraws_the_render_in_flight` (a rename that leaves an
+   attached preview current still withdraws an in-flight render), the cache-hit case by
+   `test_a_preview_served_from_the_cache_withdraws_the_render_in_flight`, and the
+   one-active/one-latest-pending rule by
+   `test_a_superseding_request_keeps_one_active_render_and_only_the_newest_lands` (three
+   clicks: the middle request never reaches the renderer — `renderer.names()` stays
+   `['preview-…a']` until A's thread ends — and only C lands) and at controller level by
+   `test_an_invalidated_pending_render_never_starts`.
+2. *The correct latest result plays; the obsolete owned output is removed and the current
+   output survives* — `test_the_newest_preview_is_the_one_that_plays_and_the_obsolete_output_is_gone`
+   uses the product's own exporter through `_RealRender`, parked after publication so the
+   refused render really wrote and committed a real file first: after an edit invalidates it,
+   that output is gone and unregistered, nothing is attached, a foreign `my-export.mp4` beside
+   it still reads `b"precious"` and both imported sources keep their sizes; the next request
+   renders, is attached, is presented as "Preview is current", is probed with `ffprobe` to
+   `2 s ± (1 frame + 2048 samples + 10 ms)` for the 1–3 s range, and
+   `output_viewer.play_button.click()` points `preview_player` at exactly that file.
+   `test_a_superseding_request_…` and the cache-hit case repeat the "obsolete gone / current
+   survives" pair with the newest request's own destination and a pre-seeded cached file.
+
+**Checks.** `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+tests/test_preview_generation.py tests/test_render_preview.py` — red baseline 23 failed / 19
+passed in 67.36 s (exit 1), then **42 passed / 0 failed / 0 skipped in 52.48 s** (exit 0) after
+the change. One intermediate run of the same command was 41 passed / 1 failed in 110.97 s, the
+failure being a defect of the new real-media check (it never released the second render's gate,
+so the render was never started); fixed before the green run above. The real-media case alone
+was also run once in isolation (1 passed in 4.18 s) to confirm that fix.
+`.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py
+src/video_editor/ui/main_window.py tests/test_preview_generation.py` → All checks passed
+(exit 0). No other suite, no desktop scripts. Nothing here is a claim about real-film
+playback: the media is synthetic (colour-step video + 660 Hz tone), and preview watching by
+eye remains the outstanding desktop check.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. `render/cache.py::PreviewCache.discard` ends with two consecutive `return True` statements
+   (lines 248–249), so the second is unreachable; behaviour is unaffected and no existing task
+   names it. Now observable because this task gives `discard` its first application caller
+   (`_discard_obsolete_output`, `_deliver_finished`), exercised by
+   `test_the_newest_preview_is_the_one_that_plays_and_the_obsolete_output_is_gone`.
+2. `MainWindow._preview_fingerprint` is written (by `_accept_preview`, `_apply_fresh_session`)
+   and never read, so it cannot participate in the acceptance rule; left as it is, since no
+   named task asks for it.
+3. `_apply_fresh_session` calls `preview_cache.prune_orphans()` while a render from the
+   previous session may still be encoding (this task withdraws that render first, so the new
+   checks never reach it); whether such a pass then fails or reports oddly was not observed.
+   Related to TASK_21's mailbox, not closed by it.
+4. The TASK_20c finding that `docs/architecture.md:378` still says "A decode already in flight
+   cannot be interrupted" (explicitly not this task's to fix) is now also understated for
+   preview renders, which are cancellable through their token and are stopped by
+   `invalidate()`.
+5. Range-local reuse — taking a still-useful part of an earlier render when the composition
+   changed — is not attempted here: an answer is refused or accepted whole, by the request's
+   identity. That is TASK_32c's scope, not this task's, and nothing here precludes it.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

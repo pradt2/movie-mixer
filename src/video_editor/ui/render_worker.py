@@ -191,10 +191,25 @@ def _pump_events() -> None:
 class PreviewController(QObject):
     """Runs preview renders, one at a time, and tags every result.
 
-    A preview request supersedes the one before it: the running render is
-    cancelled and its result dropped, so rapid scrubbing cannot pile up renders or
-    land an obsolete picture in the viewer. Results carry the *generation* they
-    belong to; the viewer ignores any result whose generation is no longer current.
+    A preview request supersedes the one before it, and the controller keeps **one active
+    render and one latest request**: a request made while a render is running takes the
+    waiting slot instead of queueing behind it or starting a second FFmpeg beside it, and the
+    pass in flight is stopped.  The waiting request starts when that render's thread has
+    actually ended, so rapid scrubbing costs one render per range the user stops on, two
+    FFmpeg renders never compete, and the window thread never waits for a render that is
+    winding down.
+
+    Results carry the *generation* they belong to and are dropped unless it is the current
+    one, so an obsolete picture can never land in the viewer.  Dropping a **superseded**
+    answer is this controller's decision; refusing an answer for a request the window has
+    given up on — an edit, a relink, a replaced document, a mode switch, a range answered
+    from the cache — is the window's, because only the window knows which request it is
+    waiting for (TASK_21).  :meth:`invalidate` is the half the window asks for in that case:
+    the waiting request is refused and the render in flight is stopped through its own token.
+
+    What a dropped render wrote is removed with it, and only that: ``PreviewCache.discard``
+    refuses a path this cache did not create, and the newest request's own destination is
+    never touched.
     """
 
     progress = Signal(int, float)  # generation, 0.0..1.0
@@ -206,6 +221,9 @@ class PreviewController(QObject):
         super().__init__(parent)
         self._thread: RenderThread | None = None
         self._worker: RenderWorker | None = None
+        #: the newest request that has not started yet; replaced, never appended to, so
+        #: rapid requesting leaves one render and not one per click
+        self._waiting: tuple[int, PreviewJob] | None = None
         self._generation = 0
 
     def __del__(self) -> None:  # pragma: no cover - shutdown guard
@@ -222,52 +240,107 @@ class PreviewController(QObject):
         return self._thread is not None
 
     @property
+    def pending(self) -> bool:
+        """True while a request is waiting for the render in flight to end."""
+        return self._waiting is not None
+
+    @property
     def generation(self) -> int:
         """Identifies the request the viewer should accept results for."""
         return self._generation
 
     def start(self, job: PreviewJob) -> int:
-        """Cancel anything running and render *job*; returns its generation."""
-        self.cancel()
-        self._settle(10_000)
-        generation = self._generation + 1
-        self._generation = generation
+        """Render *job*: anything running is stopped, anything waiting is replaced."""
+        self._generation += 1
+        generation = self._generation
+        if self._thread is not None:
+            # superseded: this job takes the waiting slot and the pass in flight is
+            # stopped.  Its thread has to end before this one starts, so a second FFmpeg
+            # never joins the first, and the window thread does not wait for the render
+            # that is being given up on.
+            self._waiting = (generation, job)
+            self.cancel()
+            return generation
+        self._begin(generation, job)
+        return generation
+
+    def _begin(self, generation: int, job: PreviewJob) -> None:
         worker = RenderWorker(job.request)
         thread = RenderThread(worker, self)
-        # explicit lambdas: PySide loses the argument tuple when a signal object is
-        # passed through a generic helper, so each signal is emitted directly
+        # explicit lambdas: PySide loses the argument tuple when a signal object is passed
+        # through a generic helper, so each outcome is routed by hand to its own gate
         worker.progress.connect(
-            lambda value, gen=generation: None if gen != self._generation
-            else self.progress.emit(gen, value)
+            lambda value, gen=generation: self._deliver_progress(gen, value)
         )
         worker.finished.connect(
-            lambda result, gen=generation: None if gen != self._generation
-            else self.finished.emit(gen, result)
+            lambda result, gen=generation, job=job: self._deliver_finished(gen, job, result)
         )
         worker.failed.connect(
-            lambda message, gen=generation: None if gen != self._generation
-            else self.failed.emit(gen, message)
+            lambda message, gen=generation: self._deliver_failed(gen, message)
         )
-        worker.cancelled.connect(
-            lambda gen=generation: None if gen != self._generation else self.cancelled.emit(gen)
-        )
+        worker.cancelled.connect(lambda gen=generation: self._deliver_cancelled(gen))
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda gen=generation: self._cleared(gen))
+        thread.finished.connect(self._start_waiting)
         # explicit references, and the thread is parented to this controller: a
         # superseded render's objects must not be collected while its thread is
         # still winding down, or its signals would be lost
         self._thread = thread
         self._worker = worker
         thread.start()
-        return generation
+
+    def _deliver_progress(self, generation: int, value: float) -> None:
+        if generation == self._generation:
+            self.progress.emit(generation, value)
+
+    def _deliver_finished(self, generation: int, job: PreviewJob, result: object) -> None:
+        if generation != self._generation:
+            # superseded: this answer will never be taken, so neither should the file it
+            # published be left in the cache looking like a preview of this composition
+            self._discard_output(job, getattr(result, "path", None))
+            return
+        self.finished.emit(generation, result)
+
+    def _deliver_failed(self, generation: int, message: str) -> None:
+        if generation == self._generation:
+            self.failed.emit(generation, message)
+
+    def _deliver_cancelled(self, generation: int) -> None:
+        if generation == self._generation:
+            self.cancelled.emit(generation)
+
+    def _discard_output(self, job: PreviewJob, path: object) -> None:
+        """Remove the output of a render nobody will take, if this cache owns it."""
+        cache = job.request.cache
+        if cache is None or not isinstance(path, Path):
+            return
+        waiting = self._waiting[1] if self._waiting is not None else None
+        if waiting is not None and Path(waiting.request.destination) == Path(path):
+            return  # the newest request's own output: it is still wanted
+        cache.discard(Path(path))
 
     def cancel(self) -> None:
         """Ask the running preview to stop (obsolete request, or window closing)."""
         if self._worker is not None:
             self._worker.cancel()
 
+    def invalidate(self) -> None:
+        """Refuse the waiting request and stop the render in flight; nothing more is wanted.
+
+        This is what a caller that has **stopped waiting** asks for, without asking for
+        another render: a composition edit, a relink, a replaced document, a viewer mode
+        switch, a composition with no usable source, or a range answered from the cache.
+        The request that has not started never starts, and the token of the render that has
+        is set, so its FFmpeg child ends instead of publishing a picture of a composition
+        that no longer exists.  What the window still accepts is the window's own decision:
+        this generation is still the current one, so the window refuses that answer by
+        identity (TASK_21), and a stopped render publishes nothing in the first place.
+        """
+        self._waiting = None
+        self.cancel()
+
     def stop(self) -> None:
         """Cancel and wait, so no FFmpeg process outlives the window."""
+        self._waiting = None
         self.cancel()
         self._settle(10_000)
 
@@ -282,11 +355,10 @@ class PreviewController(QObject):
         return not self.running
 
     def _settle(self, timeout_ms: int) -> None:
-        """Wait for a superseded render to actually stop (blocks briefly by design).
+        """Wait for a cancelled render to actually stop (blocks briefly by design).
 
-        Only on supersede or shutdown: two FFmpeg renders at once would compete for
-        CPU and could interleave writes, and the point of generation tags is that an
-        obsolete render must not reach the viewer afterwards.
+        Only on shutdown: two FFmpeg renders at once would compete for CPU and could
+        interleave writes, and nothing may still be encoding when the window goes away.
         """
         thread = self._thread
         if thread is not None and thread.isRunning():
@@ -294,11 +366,19 @@ class PreviewController(QObject):
         self._thread = None
         self._worker = None
 
-    def _cleared(self, generation: int) -> None:
-        """Forget a finished render only if it is still the current one."""
-        if generation == self._generation:
-            self._thread = None
-            self._worker = None
+    def _start_waiting(self) -> None:
+        """The render in flight has ended; the newest waiting request takes its place.
+
+        The request's identity is checked **again here**, before anything is decoded: a
+        request that stopped belonging while it sat in the slot — dropped by
+        :meth:`invalidate`, or overtaken by a newer one that replaced the slot — is never
+        started, so nobody's abandoned range is ever rendered.
+        """
+        self._thread = None
+        self._worker = None
+        waiting, self._waiting = self._waiting, None
+        if waiting is not None and waiting[0] == self._generation:
+            self._begin(*waiting)
 
 
 # ------------------------------------------------------- still-frame inspection
