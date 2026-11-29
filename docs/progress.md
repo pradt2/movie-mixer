@@ -6851,6 +6851,134 @@ pytest run**, the word "skipped" appears nowhere in the logs):
 the import pool now releases both of its threads at the measurement point; the long-project thread
 budget still fails at 18 against 16 for threads this boundary does not own.
 
+### TASK_22c re-verification after fix1 + fix2 — BLOCKED
+
+**Boundary.** Verification-only closure pass of the TASK_22c lifecycle checkpoint, run by a separate
+worker at HEAD `56d49fdaecb179651d1c2565eb8e867f447ea484` (branch `master`, worktree clean before the
+first command and after the last). **No file under `src/`, `tests/` or `scripts/` was changed**, no
+bound or measurement point was moved, no expectation was edited, and each of the four named commands
+was run **once**. Logs, exit statuses and wall-clock timings are saved under `/tmp/opencode/m22e/`.
+Nothing here is a fix, a root cause or a restatement of any acceptance line as passed; the one red
+check is recorded as red.
+
+**Environment.** `.venv/bin/python` 3.14.10, PySide6 6.12.0, pytest 9.2.0, ruff 0.17.6, system
+`ffmpeg`/`ffprobe` 8.1.3 on `PATH` (Qt multimedia's own backend reports FFmpeg 9.0.1 in the scripts'
+banner), Linux 7.3.6-200.fc44.x86_64, `QT_QPA_PLATFORM=offscreen` for all four commands. Each command
+was run exactly as named, so `VIDEO_EDITOR_CHECK_DIR` was **not** set and scripts 1 and 2 used their
+own default scratch, `/tmp/video_editor_desktop_check/` — different from the TASK_22c checkpoint,
+which redirected it to `/tmp/opencode/m22c/accept`. Nothing was written inside the repository and no
+imported media was modified.
+
+**1 — `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/shutdown_check.py` → exit 0**,
+wall clock 158.89 s (2 m 38.885 s; log `/tmp/opencode/m22e/01_shutdown_check.log`, scratch
+`/tmp/video_editor_desktop_check/shutdown_run`, machine-readable
+`…/shutdown_run/summary.json`). Default 24 independent worker processes, cycling the nine scenarios
+and both teardowns, offscreen, parent per-process timeout 150 s, worker Qt deadline 90 s. Banner
+verbatim: `python: 3.14.10  platform: offscreen` and `media tools: FFmpeg backend: ffmpeg 8.1.3,
+ffprobe 8.1.3`.
+
+1. *Every subprocess exit code* (`SUMMARY.exit_codes`, in iteration order 00–23): `0, 0, 0, 0, 0, 0, 0,
+   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0` — 24 zeros, with `nonzero_exits: 0`,
+   `signals: []`, `timeouts: 0`, `failed_iterations: []`. Each per-run line names its own exit code,
+   e.g. `run-05 [export/exit] exit 0 in 6.1 s; live at close: ['export']; problems: none`. Per-run
+   elapsed 6.08–7.48 s. Scenario mix: bare 3, import 3, preview 3, still 3, step 3, export 3, relink 2,
+   extract 2, decorations 2; teardown `delete` 12 / `exit` 12.
+2. *What was in flight at each close:* `live_at_close_by_iteration` cycles `[]`, `[imports]`,
+   `[composition preview]`, `[composition still]`, `[source step]`, `[export]`, `[relink]`,
+   `[stream preview]`, `[decorations]`, so all eight owners were live at a close at least twice
+   (`bare` starts none by design).
+3. *Counts alongside the exit codes:* `qthread_reports: 0`, `crash_text_hits: 0` (parent's scan of all
+   24 logs for `Segmentation fault`, `bus error`, `core dumped`, `terminate called`, `double free`,
+   `pure virtual method`, `QThread: Destroyed while thread`), `orphans: 0`, `children_at_exit: 0`,
+   `ffmpeg_processes_alive_now: 0`.
+4. *Limitation carried forward unchanged:* `close_first_pass_by_iteration` is `true` in all 24, so
+   every owner joined inside its own bounded `SHUTDOWN_JOIN_MS` wait and the **deferred** close via the
+   window's retry timer is still not exercised at process level by this script.
+
+**2 — `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/long_project_check.py` →
+exit 1**, wall clock 10.291 s (log `/tmp/opencode/m22e/02_long_project.log`, scratch
+`/tmp/video_editor_desktop_check/long_run`). Reported checks: **21 pass, 1 fail** (`FAILED: 1 failed
+check(s)`), 843 clips / 3 tracks / 7206 s. The thread-budget line, verbatim and unchanged from
+TASK_22c-fix2:
+
+```
+  FAIL  background work does not grow one thread per clip or per track  [18 OS threads in this
+  process (4 of them Python threads: ['Dummy-1', 'Dummy-2', 'process-runner-stdout',
+  'process-runner-stderr'])]
+```
+
+**This is the checkpoint's red: 18 OS threads against the unchanged bound of 16.** `import-worker-*`
+remains absent from the list, consistent with fix2's idle-exit. It is recorded, not investigated and
+not fixed: the remaining threads belong to owners this pass does not own, and the reviewer decision
+about releasing them earlier or restating the measurement point is still open. The script's
+process-count checks passed in this run (`background children stay bounded however long the timeline
+is` → `peak 2 child process(es): ['ffmpeg', 'ffmpeg']`; `background FFmpeg work stays a small
+constant` → `1 child process(es): ['ffmpeg']`) — the recorded scheduling-luck item for those bounds
+is unchanged.
+
+**3 — `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q` → exit 0**, wrapper
+wall clock 674.89 s (11 m 14.886 s), pytest's own timing in the summary line below (log
+`/tmp/opencode/m22e/03_pytest.log`, exit status `/tmp/opencode/m22e/03_pytest.exit`). Summary line,
+verbatim:
+
+```
+1223 passed in 673.54s (0:11:13)
+```
+
+0 failed, 0 errors, **0 skipped** — the words `skipped`, `failed` and `error`/`ERROR` appear 0 times in
+the log, so no dependency-sensitive case was excused and `ffmpeg`/`ffprobe` 8.1.3 were used for real.
+The 15 teardown errors and 2 failures recorded at TASK_22c item 2b (`FakeImportController` missing the
+owner pair) are not present in this run's log, which is what follow-up 1 predicted; that is an
+observation about this run, not a re-audit of what those tests assert.
+
+*The process survived its own exit this time.* Exit status **0**, and the crash-text scan of the log
+finds 0 hits for `Segmentation fault`, `core dumped`, `bus error`, `terminate called`, `double free`,
+`pure virtual method` and `QThread: Destroyed while thread`. So the exit-time abort **did not
+reproduce in this run** — one observation, and per the open item it is still not proven gone. Nothing
+was run to establish why it did not reproduce, and no second suite run was done. The exit-status
+plumbing was checked separately against a stub that exits 139 through the same redirect-plus-`time`
+wrapper (it recorded 139), so the recorded 0 is the process's own status and not an artifact of the
+redirect.
+
+The known flake `tests/test_still_mailbox.py::test_a_replacement_offered_during_a_take_survives_it_and_stops_the_superseded_decode`
+**did not fire**. No rerun of the suite was performed: there was no red to separate from that timing
+trap, so a second run would have distinguished nothing.
+
+**4 — `.venv/bin/python -m ruff check .` → exit 0**, `All checks passed!`, 0.036 s (log
+`/tmp/opencode/m22e/04_ruff.log`). Repository-wide, not limited to changed files.
+
+**Checkpoint state after this pass.** Commands 1, 3 and 4 completed with exit 0 as recorded above;
+command 2 is **red at 18 against the unchanged 16**, so the lifecycle checkpoint does not close green
+and the batch remains gated on the reviewer decision already recorded under TASK_22/22c/22c-fix2. The
+exit-time abort remains open as a reviewer-deferred item: this run did not show it, and this pass does
+not claim it is fixed.
+
+**What this does NOT verify.**
+
+- It does not make the thread budget pass, explain it or settle it. The 18-versus-16 reading is taken
+  in `check_caches_and_footprint`, before `G.close_window()`, at the unchanged measurement point
+  recorded under TASK_22c and TASK_22c-fix2; which facilities own the 13 native/Qt threads invisible
+  to `threading.enumerate()` was not investigated, and the reading is scheduling-dependent (the
+  `process-runner-*` pair exists only while a decoration child is alive), so it is not a steady-state
+  thread count for a real editing session.
+- The 24 `shutdown_check` processes are synthetic-fixture, offscreen, single-window runs on two small
+  generated files. Not verified: real films, real playback judged by eye or ear, long or interactive
+  sessions, multi-window sessions at process level, a real desktop quit through `run_app`'s own tail
+  (`_quit_app_when_released` and its second `app.exec()`), crash-and-restart of a real process, and
+  anything on Windows or macOS. With `close_first_pass` true in all 24, the deferred/retry-timer close
+  is still unexercised at process level.
+- One green full-suite exit at 0 is not evidence that the exit-time abort is gone; the open item says
+  it has never been proven gone, and this pass neither reproduced nor retired it. A rerun was not done,
+  so nothing here measures how often the abort occurs.
+- Nothing was verified about media or perceptual quality beyond what these scripts already measure on
+  synthetic fixtures, and nothing here touches assisted alignment, real-film correspondence or the
+  human readiness gates (TASK_37c/37d).
+- This pass re-ran the checkpoint's commands only. It did not re-audit existing tests for whether they
+  assert the right behaviour, and it changes no claim made by the TASK_22c, follow-up 1 or
+  TASK_22c-fix2 records except that the suite and shutdown checks were measured again at this HEAD.
+
+BLOCKED
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
