@@ -365,6 +365,20 @@ class StillWorker(QObject):
             self._pending = None
             self._supersede()
 
+    def invalidate(self) -> None:
+        """Refuse the queued request and stop the running one; the thread keeps serving.
+
+        This is what a caller that has **stopped waiting** asks for — no new request, just
+        no more interest in the one in flight. Same mailbox, same one step as every other
+        change to it: the queued request is dropped and the token of the decode that is
+        running is set, so the obsolete child is terminated rather than finishing for a
+        picture nobody will show. :meth:`stop` additionally closes the worker down, which
+        this is not: the next request is still wanted.
+        """
+        with self._mailbox:
+            self._pending = None
+            self._supersede()
+
     def _supersede(self) -> None:
         """Tell a decode that is already running that it is no longer wanted.
 
@@ -442,7 +456,10 @@ class StillController(QObject):
 
     Each request gets a generation number and only the newest one is delivered, so
     a rapidly scrubbing user gets the frame they stopped on rather than whichever
-    decode happened to finish first.
+    decode happened to finish first. That is the newest *decode*, which is not the same
+    as the answer a window still wants: a caller can stop waiting without asking for a
+    decode at all, and :meth:`invalidate` is the worker half of that. Which request
+    identity an answer has to belong to is decided by the window (TASK_20b).
     """
 
     finished = Signal(int, object)
@@ -503,6 +520,22 @@ class StillController(QObject):
             self._worker, "process_request", Qt.ConnectionType.QueuedConnection
         )
         return self._generation
+
+    def invalidate(self) -> None:
+        """Nobody is waiting for what this worker was asked for any more.
+
+        :attr:`generation` counts the decodes that were **asked for**, and a caller can
+        stop waiting without asking for one: a playhead answered from its own frame cache,
+        a composition with no usable source, a viewer mode switch, a closing window. There
+        the newest generation is still the decode that is running, so generation equality
+        cannot tell that its answer is stale — the window keeps the identity of the request
+        it is waiting for and refuses the answer there (TASK_20b). What belongs here is the
+        worker half of the same decision: the mailbox is emptied and a running decode is
+        stopped through TASK_20's lock, and :attr:`busy` is cleared again because nothing is
+        coming to clear it — a stopped decode answers nothing.
+        """
+        self._settled = True
+        self._worker.invalidate()
 
     def _deliver(self, generation: int, payload: object) -> None:
         if generation != self._generation:

@@ -3750,6 +3750,127 @@ DONE
 
 ---
 
+## TASK_20b — Gate composition stills by the current request — DONE
+
+**Single outcome.** `src/video_editor/ui/main_window.py` now keeps the identity of the
+composition still it is waiting for (`_still_request`, `_void_still_request`,
+`_accept_still_delivery`, applied in `_request_still`, `_invalidate_stills`,
+`_on_still_finished`, `_on_still_failed`, `_on_viewer_mode` and `_shutdown_preview`), the
+worker half of the same decision in `src/video_editor/ui/render_worker.py`
+(`StillWorker.invalidate`, `StillController.invalidate`), and `tests/test_still_generation.py`
+(new: nine checks on a real window with `extract_composition_still` replaced by a decode
+that reports on itself). Untouched: TASK_20's mailbox locking,
+`StillController.generation`'s meaning, `SourceStepWorker`/`SourceStepController`
+(TASK_20c), `media/framegrab.py`. No second scheduler, thread, timer or harness — every
+invalidation goes through the same `_mailbox` lock TASK_20 introduced.
+
+**Observation.** `still_controller.generation` counts the decodes that were **asked for**,
+and this window stops wanting a picture without asking for a decode: a playhead landing on
+a frame already in `_stills`, a composition `_preview_state_ok` refuses for want of a usable
+source, a viewer mode switch, a replaced document, a closing window. In every one of those
+the decode already running still holds the newest generation, so the old
+`if generation != self.still_controller.generation: return` let its answer through — the
+picture, the failure, and the measured source position a cut is taken from. Measured on the
+pre-change source, new file only, before any source edit → 6 of 9 checks failed. In the
+cached-frame case the viewer went from `Frame 50 · output 0:00:02.000 · …` to A's picture of
+frame 25, or to `Still frame failed: no picture could be decoded for the output frame at
+1s` with `_source_shown` cleared to `None` and `_source_block` set; the New / mode /
+empty-selection / close cases shared the symptom
+`the ignored answer's frame was cached under 25 as if it had been the one asked for`.
+
+**Change.** `MainWindow._still_request` is the generation of the request this window is
+waiting for, `None` when nothing is outstanding, and `_request_still` moves it on **every**
+path: voided when `_preview_state_ok()` refuses the composition (no request exists to answer),
+voided on a cache hit (the answer came from `_stills`, not from a decode), and set to what
+`still_controller.request` returns on the request path. `_accept_still_delivery(generation)`
+admits an answer only when it carries *this* request's identity **and** the controller still
+regards it as the newest decode; it is deliberately an identity, not a comparison, so an
+answer is refused even when the project snapshot it was planned from compares equal to the
+one on screen — the cached-frame check is exactly that state. Both result hooks use it, and a
+refused success is not cached under the frame index it names either, because that entry would
+be handed to the next playhead as this one's frame; both clear `_still_request` once they
+accept. `_void_still_request()` is the withdrawal: `_invalidate_stills` (timeline edits,
+relink applied, New/Open, media and document changes), leaving output mode, and the first act
+of `_shutdown_preview` — before the relink and stream-preview waits that pump the event loop.
+`StillWorker.invalidate()` performs the same one-step mailbox change as `request`/`stop`
+(drop the queued request, set the running decode's token) without `_stopping`, so the next
+request is still served and an obsolete FFmpeg child is terminated rather than finishing;
+`StillController.invalidate()` pairs it with `_settled = True`, since a stopped decode answers
+nothing and nothing else would clear `busy`. `generation` is **not** bumped: it stays the
+count of decodes asked for, which is what
+`tests/test_preview_gui.py::test_inspecting_the_same_playhead_twice_reuses_the_decoded_frame`
+asserts on a cache hit. Entering output mode asks for the frame under its playhead, so the
+current decode lands.
+
+**Checks** (the task's own command, offscreen, wrapped in `timeout`, output captured to a
+file with the exit status echoed separately; one red baseline, one green run):
+
+- red baseline — the new file against the pre-change source
+  (`.venv/bin/python -m pytest -q tests/test_still_generation.py`,
+  `/tmp/opencode/still_red3.txt`) → **6 failed / 3 passed / 0 skipped in 4.36 s, exit 1**:
+  both `[frame]` and `[fail]`, plus `[new]`, `[mode]`, `[empty-selection]` and `[close]`.
+  The three that were already green — `[edit]`, `[relink]`, `[open]` — are the
+  invalidations that issue a *newer* request, where TASK_20-era generation gating already
+  dropped the stale answer; they are kept as the acceptance-mandated coverage that the
+  current decode is accepted, and are green before and after, not red demonstrations.
+- after the change, the task's own command —
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_still_generation.py tests/test_framegrab.py` → **55 passed / 0 failed /
+  0 skipped in 49.43 s, exit 0** (9 new checks + 46 in `tests/test_framegrab.py`; no skips,
+  ffmpeg 8.1.3 and ffprobe present).
+- `.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py
+  src/video_editor/ui/main_window.py tests/test_still_generation.py` → `All checks passed!`,
+  exit 0.
+- one affected check outside the task's list, run once to establish the change did not alter
+  the window's still behaviour elsewhere (that file asserts the cache hit leaves
+  `still_controller.generation` alone and drives mode switching and shutdown):
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_preview_gui.py` → **31 passed / 0 failed / 0 skipped in 43.47 s, exit 0**.
+- Not run: the full suite, any other suite, the desktop harness, any real film.
+
+**Acceptance → evidence.**
+
+1. *Delayed A then cached B: late success and failure from A do not replace B or its status* —
+   `test_a_late_answer_does_not_replace_the_frame_the_cache_already_answered[frame]` and
+   `[fail]`. `_GatedDecode` answers **whether or not its cancellation token is set**, so what
+   is tested is an answer already on its way when the window stopped waiting (a cancelled
+   decode delivering nothing is TASK_20's behaviour, measured in
+   `tests/test_still_mailbox.py`). A is the 1 s decode, still inside the extractor; the
+   playhead then moves to 2 s, which this window answers from its own `_stills`, and the
+   check asserts `still_controller.generation == generation_a` — A is still the newest decode,
+   which is exactly what generation gating cannot see — and no edit happens, so A's snapshot
+   compares equal to the one on screen. When A answers late, with a `StillFrame` or with a
+   `StillError`, the five things this window presents are asserted unchanged (the viewer's
+   frame line, its state line, the status bar, `_source_shown`, `_source_block`),
+   `_source_shown is frame_b` keeps B's verified metadata under the cut buttons, and nothing
+   is cached under A's key `(25, 0)`. Both parameters red pre-fix.
+2. *Parameterized invalidation for edit/relink, New/Open, mode/empty selection and close:
+   old result ignored, current decode accepted* —
+   `test_an_invalidation_drops_the_outstanding_answer_and_accepts_the_current_decode` with
+   `edit` (`MoveClipCommand`), `relink` (`_relink_asset_to` driven to `RELINK_APPLIED`),
+   `new` (`_new_project`), `open` (`_save_project(path=…)` then `_open_project`), `mode`
+   (output mode, then out of it), `empty-selection` (`RemoveClipsCommand` over every clip)
+   and `close` (release A, then `window.close()` with nothing pumping the loop in between, so
+   the answer is demonstrably still queued to this window's thread). Each asserts
+   `not call_a.returned.is_set()` — the invalidation refused the answer instead of waiting for
+   the decode — that A's frame is not cached under its index, that what is presented is
+   exactly what the invalidation left behind, and `prompts == []`: none of this is done by
+   asking the user. Then the current request: for `edit`/`relink`/`open`/`mode` a 2 s decode
+   lands and is both the picture and the label (`_source_shown is call_b.frame`,
+   `Frame 50 …`); for `new`/`empty-selection` no picture is claimed for a composition that has
+   none and moving the playhead asks for no decode; for `close`
+   `still_controller._thread.isRunning()` is false.
+
+**Deferred findings, recorded not fixed.** Nothing new was observed while making this
+change. Already recorded and deliberately untouched: the no-parameter `errorChanged`
+connection for the window's own preview player (`src/video_editor/ui/main_window.py:2330`
+at this HEAD, raised in TASK_19d), `ui/viewer.py` still building a stream preview on the GUI
+thread (TASK_19), and `SourceStepWorker`'s unsynchronised mailbox (TASK_20c).
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

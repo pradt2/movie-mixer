@@ -1708,10 +1708,16 @@ class MainWindow(QMainWindow):
         self._stop_preview_playback()
         self.source_viewer.stop()
         if mode == "source":
+            # the composition viewer is off the screen: nothing is waiting for its
+            # picture any more, so an answer still being decoded for it is refused
+            # rather than left to arrive at a viewer nobody is looking at (TASK_20b)
+            self._void_still_request()
             self.viewer_stack.setCurrentIndex(0)
         else:
             self.viewer_stack.setCurrentIndex(1)
             self.output_viewer.set_playhead(self.timeline.playhead)
+            # and the viewer that is now up asks for the frame under its playhead
+            self._request_still(self.timeline.playhead)
 
     def _on_playhead(self, t: Fraction) -> None:
         self.output_viewer.set_playhead(t)
@@ -2294,6 +2300,13 @@ class MainWindow(QMainWindow):
         self.still_controller = StillController(self)
         self.source_step_controller = SourceStepController(self)
         self._stills = FrameCache()  # decoded stills, bounded by picture bytes
+        #: the composition still this window is waiting for: the generation its answer
+        # must carry, or None when nothing is outstanding. Every request path moves this —
+        # including the two that ask for no decode (a cached frame, no usable source) —
+        # because the controller's generation only counts decodes, and a decode that is
+        # already running is still the newest one of those however long this window has
+        # since stopped wanting its picture (TASK_20b).
+        self._still_request: int | None = None
         self.decorations = ClipDecorations(self)  # timeline thumbnails and waveforms
         self._decoration_warnings: tuple[str, ...] = ()  # said once per change, not per paint
         self.decorations.complained.connect(self._on_decoration_failure)
@@ -2502,18 +2515,38 @@ class MainWindow(QMainWindow):
         produces, so decoded frames are dropped and the frame under the playhead is
         decoded again (one asynchronous decode, superseded if the user moves on).
 
-        A source step that is still in flight belongs to a composition that no
-        longer exists — the picture being decoded is one this project would not
-        show — so the window stops waiting for it. The decode itself is left to
-        finish (its subprocess is cancelled in TASK_13/17); what makes this safe is
-        that its result can no longer pass ``_accept_source_delivery``.
+        The request this window is waiting for moves with them: the decode that was
+        running was planned against a composition that no longer exists, so its answer
+        — picture, failure or the source position either one carries — is refused by
+        ``_accept_still_delivery`` whenever it arrives, and the worker is told through
+        TASK_20's mailbox to stop producing it. The cache is cleared before the
+        re-request, so that request cannot be answered by a frame of the old
+        composition either.
+
+        A source step that is still in flight belongs to the same gone composition, so
+        the window stops waiting for it the same way (``_void_source_step``).
         """
         if not hasattr(self, "still_controller"):
             return  # preview panel not built yet: nothing decoded to invalidate
+        self._void_still_request()
         self._stills.clear()
         self._source_shown = None
         self._void_source_step()
         self._request_still(self.timeline.playhead)
+
+    def _void_still_request(self) -> None:
+        """Stop waiting for the composition still in flight, and stop asking for it.
+
+        Nothing outstanding means no answer is acceptable, whatever it carries: the
+        window is waiting for no picture, so neither a late decode of one nor a late
+        failure of one may replace what is on screen or what the cut buttons act on.
+        The worker half goes through TASK_20's mailbox — the queued request is dropped
+        and a running decode is cancelled — rather than through a second scheduler.
+        """
+        if not hasattr(self, "still_controller"):
+            return  # preview panel not built yet: nothing was asked for
+        self._still_request = None
+        self.still_controller.invalidate()
 
     def _void_source_step(self) -> None:
         """Forget the source step being waited for; nothing may replace the picture.
@@ -2546,19 +2579,54 @@ class MainWindow(QMainWindow):
         )
 
     def _request_still(self, output_time: Fraction) -> None:
+        """Ask for the composition still at *output_time*.
+
+        The request identity moves on **every** path through here, including the two
+        that ask for no decode at all. Both of them leave a decode that was already
+        running holding the controller's newest generation, so a window that only
+        compares generations would let that answer land as the answer to the question
+        just asked (or just refused):
+
+        * no usable source — nothing will ever answer this, and whatever is in flight
+          is an answer to a question that is now withdrawn;
+        * a frame already decoded — the cache answers immediately, so the window is
+          waiting for no decode, and the one still running belongs to a playhead the
+          user has left.
+        """
         if self._preview_state_ok():
+            self._void_still_request()  # no request outstanding: nothing is acceptable
             return
         cached = self._stills.get((self._still_cache_index(output_time), 0))
         if cached is not None:
+            self._void_still_request()  # this answer came from the cache, not a decode
             self._show_still(cached.payload)
             return
         self.output_viewer.still_pending(output_time)
-        self.still_controller.request(
+        self._still_request = self.still_controller.request(
             self.session.project,
             self._asset_paths(),
             output_time,
             self._recorded_identities(),
         )
+
+    def _accept_still_delivery(self, generation: int) -> bool:
+        """May this answer from the still worker reach the viewer?
+
+        Both halves have to hold, and they say different things:
+
+        * this window must still be waiting for **this** request. Nothing outstanding
+          (a cached frame answered, the composition has no usable source, the document
+          or viewer mode changed, the window closed) means no answer is acceptable, and
+          an answer for an earlier playhead is not the one being asked for now. This is
+          deliberately an identity, not a comparison: an answer is refused even when the
+          project snapshot it was planned from still compares equal to the one on
+          screen, because the question it answers is not the question being asked;
+        * the controller must still regard it as the newest decode it was asked for.
+        """
+        request = self._still_request
+        if request is None or generation != request:
+            return False
+        return generation == self.still_controller.generation
 
     def _show_still(self, frame: StillFrame) -> None:
         """Present one decoded picture, saying what is known about where it came from.
@@ -2602,8 +2670,15 @@ class MainWindow(QMainWindow):
         self.output_viewer.show_still(frame, note)
 
     def _on_still_finished(self, generation: int, frame) -> None:
-        if generation != self.still_controller.generation:
-            return  # superseded while decoding
+        if not self._accept_still_delivery(generation):
+            # Not the answer this window is waiting for: superseded while decoding, or
+            # the question was answered from the cache, refused for want of a usable
+            # source, or withdrawn by a new document, a mode switch or a close. Nothing
+            # is kept and nothing is shown — the frame's measured source position is
+            # what a cut would be taken from, so a refused answer must not be cached
+            # under the frame index it names any more than it may be displayed.
+            return
+        self._still_request = None  # this request is answered: nothing is outstanding
         self._stills.put(
             CachedFrame(
                 key=(frame.frame_index, 0),
@@ -2616,8 +2691,9 @@ class MainWindow(QMainWindow):
         self._show_still(frame)
 
     def _on_still_failed(self, generation: int, message: str) -> None:
-        if generation != self.still_controller.generation:
-            return
+        if not self._accept_still_delivery(generation):
+            return  # this window is not waiting for this answer: it changes nothing
+        self._still_request = None
         # Nothing was decoded for the place being looked at, so the window is not
         # showing any source frame: the image that was up belongs to somewhere else.
         # Stepping or cutting from it would act on a picture the playhead left.
@@ -3012,6 +3088,12 @@ class MainWindow(QMainWindow):
         """
         if self._media_released:
             return
+        # Withdraw the composition still this window is waiting for **first**, before
+        # anything below pumps the event loop: the relink and stream-preview waits spin
+        # the loop, so an answer that is on its way can be delivered during them. Once
+        # this window is going away, no picture, failure or measured source position is
+        # anybody's to show (TASK_20b). The worker's own stop/join is the last line.
+        self._void_still_request()
         self.bin_controller.close_session()
         self._invalidate_relink_request()
         self.relink_controller.wait_finished(5_000)  # no probe thread outlives the window
