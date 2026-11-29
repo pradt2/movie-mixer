@@ -14,7 +14,12 @@ contract:
   terminal state;
 * an accepted job is completed **exactly once**, running or queued, and a refused
   path is never completed at all - stopping must not silently drop a job whose
-  completion the public API promises.
+  completion the public API promises;
+* a worker that finds the queue empty for ``importer.WORKER_IDLE_EXIT_SECONDS``
+  **exits and leaves the owned list**, so a controller that is not importing owns no
+  worker thread, and the next submission still imports - the pool restarts on demand
+  and stays bounded by ``max_workers``.  Those two parked ``import-worker-*`` threads
+  are exactly what ``scripts/long_project_check.py`` counts against its thread budget.
 
 Liveness is measured, never inferred from elapsed time.  Threads come from
 ``threading.enumerate()`` and are identified as *the ones that were not there when
@@ -44,6 +49,7 @@ from pathlib import Path
 import pytest
 
 from test_import_jobs import (
+    FakeProbe,
     Harness,
     assert_reaped,
     child_body,
@@ -64,6 +70,18 @@ RUNNER_THREAD_PREFIX = "process-runner-"
 #: never waits at all and a short join waits *its own timeout*, so this is far above
 #: any scheduling noise and 100x below the real 2.0 s grace of the child fixture
 NONBLOCKING_BOUND_SECONDS = 0.5
+
+#: how long this file waits to *observe* an idle worker disappear.  It is a bound on
+#: the observation, not the rule: the assertion is on the thread list, and 10x
+#: ``importer.WORKER_IDLE_EXIT_SECONDS`` means a miss is a real failure rather than
+#: a scheduling accident.  Before the retirement rule existed this wait expired.
+IDLE_EXIT_WAIT_SECONDS = 20.0
+
+#: slack on the *lower* bound that retirement is not per-job churn: the worker starts
+#: its idle wait as soon as its job's completion is emitted, while this test starts
+#: measuring once it has seen that completion, so the measured latency is a few
+#: milliseconds short of the module's bound at best
+IDLE_EXIT_LATENCY_TOLERANCE_SECONDS = 0.5
 
 
 def _pool_threads() -> list[threading.Thread]:
@@ -398,3 +416,102 @@ def test_a_controller_that_never_probed_joins_at_once_and_stays_shut(tmp_path, p
     assert harness.completion_count() == 0, "a refused path of a shut controller emitted one"
     assert controller.join(timeout_ms=0) is True
     assert pool.started() == [], "a refused submission restarted a shut controller"
+
+
+# ------------------------------------------------------- the idle pool retires
+def test_an_idle_pool_retires_its_workers_and_a_later_submission_restarts_it(
+    tmp_path, monkeypatch, pool: PoolThreads
+):
+    """A controller that is not importing owns **no** worker thread, and still works.
+
+    Until now the two ``import-worker-*`` threads stayed parked on the queue for the
+    life of the controller, which is what puts them inside
+    ``scripts/long_project_check.py``'s thread count long after that check finished
+    importing (the open thread-budget item in ``docs/progress.md``).  This pins the
+    retirement rule the module now states: a worker that finds the queue empty for
+    ``WORKER_IDLE_EXIT_SECONDS`` exits and leaves the owned list, and the next
+    submission starts the pool again, still bounded by ``max_workers``.
+
+    The disappearance is read from ``threading.enumerate()`` (``pool.alive()``) and
+    from ``Thread.is_alive()`` on the very threads the burst ran on - never from
+    elapsed time.  The wait before it is a bound on *observation*, and the lower
+    bound on the measured latency is what proves retirement is an idle rule rather
+    than a thread spawned and dropped per job.
+    """
+    probe = FakeProbe()  # a complete, error-free probe answer, from the worker's thread
+    ran_on: list[threading.Thread] = []
+    ran_on_lock = threading.Lock()
+
+    def recorded_probe(path, ffprobe_path: str = "ffprobe", *, cancel=None) -> ProbeResult:
+        """Which thread each probe call really ran on - the pool's own identity."""
+        with ran_on_lock:
+            ran_on.append(threading.current_thread())
+        return probe(path, ffprobe_path, cancel=cancel)
+
+    monkeypatch.setattr(importer_module, "probe_file", recorded_probe)
+    harness = Harness(max_workers=2, max_pending=4)
+    controller = harness.controller
+
+    first = controller.import_paths(files(tmp_path, 4, "burst")).accepted
+    assert len(first) == 4
+    for job in first:
+        harness.await_completion(job.id)
+    harness.assert_exactly_one_each(job.id for job in first)
+
+    burst_threads = set(ran_on)
+    assert all(thread.name.startswith(POOL_THREAD_PREFIX) for thread in burst_threads), (
+        f"a job ran on {sorted(t.name for t in burst_threads)}, not on the pool"
+    )
+    assert len(burst_threads) == 2, (
+        f"{len(burst_threads)} threads probed the 4-job burst for max_workers=2"
+    )
+    assert len(pool.alive()) <= controller.max_workers, (
+        f"{len(pool.alive())} live pool threads against max_workers="
+        f"{controller.max_workers}"
+    )
+
+    idle_since = time.monotonic()
+    deadline = idle_since + IDLE_EXIT_WAIT_SECONDS
+    while pool.alive() and time.monotonic() < deadline:
+        time.sleep(0.005)  # waiting on the observable thread list, not on a guess
+    retired_after = time.monotonic() - idle_since
+    left = sorted(thread.name for thread in pool.alive())
+    assert left == [], (
+        f"the idle pool still owns {left} {retired_after:.1f} s after its last job "
+        f"finished: nothing retires a worker that has nothing to do"
+    )
+    assert all(not thread.is_alive() for thread in burst_threads), (
+        "a burst's worker threads outlived the idle pool they were retired from"
+    )
+    assert retired_after >= (
+        importer_module.WORKER_IDLE_EXIT_SECONDS - IDLE_EXIT_LATENCY_TOLERANCE_SECONDS
+    ), (
+        f"workers vanished after {retired_after:.3f} s idle, well below the stated "
+        f"{importer_module.WORKER_IDLE_EXIT_SECONDS} s: per-job churn, not retirement"
+    )
+
+    # a later submission still imports: the pool restarts on demand
+    calls_before = len(ran_on)
+    second = controller.import_paths(files(tmp_path, 2, "after-idle")).accepted
+    assert len(second) == 2, "an idle pool refused the next submission"
+    for job in second:
+        harness.await_completion(job.id)
+    restarted = set(ran_on[calls_before:])
+    assert restarted, "the submission after the idle period ran no probe at all"
+    assert restarted.isdisjoint(burst_threads), (
+        "the restarted pool ran on the threads that were supposed to have exited"
+    )
+    assert all(thread.name.startswith(POOL_THREAD_PREFIX) for thread in restarted), (
+        f"the restarted pool ran on {sorted(t.name for t in restarted)}"
+    )
+    assert len(restarted) <= controller.max_workers, (
+        f"the restarted pool used {len(restarted)} threads, above max_workers="
+        f"{controller.max_workers}"
+    )
+    for job in second:
+        asset, error = harness.completions_for(job.id)[0]
+        assert error is None and asset is not None, (
+            f"the restarted pool published {error!r} for {job.path.name}"
+        )
+    harness.assert_exactly_one_each(job.id for job in (*first, *second))
+    assert controller.pending_count() == 0

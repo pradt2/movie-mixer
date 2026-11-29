@@ -29,7 +29,21 @@ started has exited and no job is live; a timeout answers ``False`` and keeps the
 worker and its job exactly as they were, so the owner may ask again. Workers exit their
 loop instead of staying parked, so a joined controller owns no thread.
 :meth:`ImportController.wait` still drains **jobs** only - it is the ordinary
-"cancel these imports" wait and leaves the pool running for the next submission.
+"cancel these imports" wait and leaves the pool available for the next submission.
+
+An idle pool retires its workers (TASK_22c-fix2)
+------------------------------------------------
+A worker that finds the queue empty for :data:`WORKER_IDLE_EXIT_SECONDS` exits and
+removes itself from the threads this controller owns, so a controller that is **not**
+importing owns no thread at all.  A thread parked forever is still a thread its owner
+cannot release, and two of them are what ``scripts/long_project_check.py`` counts
+against its thread budget long after that check finished importing.  The next
+submission starts the pool again on demand, so the rule costs at most one ``Thread``
+creation per idle gap - far below the ``ffprobe`` child each job starts - and the pool
+stays bounded by ``max_workers``, which bounds *live* workers rather than a one-time
+spawn.  Retirement cannot drop accepted work: a worker leaves only an empty queue,
+re-checked under the same guard that hands jobs out, and :meth:`join` simply finds a
+retired worker already gone.
 
 Cancellation is per job and reaches the process
 -----------------------------------------------
@@ -73,6 +87,13 @@ log = logging.getLogger(__name__)
 MAX_WORKERS = 2
 #: Jobs allowed to wait for a worker.  See the module docstring.
 MAX_PENDING = 64
+#: Seconds an idle worker stays parked on an empty queue before it retires.  Two
+#: seconds is long enough to cover one burst of submissions - the bin hands over a
+#: whole batch in one :meth:`ImportController.import_paths` call, so the gap between
+#: two jobs of a burst is one probe - and short enough that a controller nobody is
+#: using stops owning threads inside the seconds-scale window a resource measurement
+#: takes.  See the module docstring.
+WORKER_IDLE_EXIT_SECONDS = 2.0
 
 
 class ImportState(Enum):
@@ -141,6 +162,9 @@ class ImportController:
         self._jobs: dict[str, ImportJob] = {}  # every live (queued or running) job
         self._pending: deque[str] = deque()  # job ids waiting for a worker
         self._workers: list[threading.Thread] = []
+        #: worker threads this controller has started, so a replacement after an
+        #: idle retirement is still recognisably a new thread (see _start_workers_locked)
+        self._spawned = 0
         #: set once by request_stop(): no work is accepted and no worker is started
         self._stopping = False
 
@@ -257,8 +281,11 @@ class ImportController:
         ``True`` means every worker thread this controller started has exited and
         no job is live, so every accepted job has already reached its one terminal
         state and the probe children it was running have been terminated and reaped
-        by the runner.  ``False`` means *timeout_ms* passed with something still
-        live, which is kept exactly as it was so the owner may join again.
+        by the runner.  A worker that retired while the queue was idle
+        (:data:`WORKER_IDLE_EXIT_SECONDS`) has already exited and left the owned
+        list, so a retirement never makes a join answer ``False``.  ``False`` means
+        *timeout_ms* passed with something still live, which is kept exactly as it
+        was so the owner may join again.
         """
         if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
             message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
@@ -289,8 +316,9 @@ class ImportController:
     def wait(self, timeout: float | None = None) -> bool:
         """Block until no job is live.  True when drained, False if *timeout* passed.
 
-        Drains **jobs**, not threads: the pool stays running so this controller can
-        be given more work.  An owner that is going away wants
+        Drains **jobs**, not threads: the pool stays available so this controller can
+        be given more work - an idle worker may have retired in the meantime, and the
+        next submission starts it again.  An owner that is going away wants
         :meth:`request_stop` and :meth:`join`, which also stop the threads.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -309,14 +337,21 @@ class ImportController:
     def _start_workers_locked(self) -> None:
         """Start the pool on the first accepted job, never on construction.
 
+        This is also how a retired pool comes back: an idle worker drops itself out
+        of :attr:`_workers` (:meth:`_next_job`), so the bound here counts **live**
+        workers and the next submission replaces only what is missing.  A spawn
+        counter names the threads, because a replacement can appear while another
+        worker of the same pool is still running.
+
         Never called once the controller is stopping: :meth:`import_paths` refuses
         that work instead, so a stopped controller cannot grow a pool behind its
         owner's back.
         """
         while len(self._workers) < self._max_workers:
+            self._spawned += 1
             worker = threading.Thread(
                 target=self._worker_loop,
-                name=f"import-worker-{len(self._workers) + 1}",
+                name=f"import-worker-{self._spawned}",
                 daemon=True,
             )
             self._workers.append(worker)
@@ -324,38 +359,54 @@ class ImportController:
 
     def _worker_loop(self) -> None:
         while True:
-            job = self._next_job()
+            job, keep_working = self._next_job()
+            if not keep_working:
+                # the pool is stopping, or this worker retired with an empty queue
+                return
             if job is None:
-                with self._guard:
-                    if self._stopping:
-                        return  # the pool is stopping and nothing more is coming
                 continue  # a job that finished while it waited: nothing to run
             try:
                 self._run_job(job)
             except BaseException:  # a worker fault must never end the pool
                 log.exception("import job %s could not be completed", job.id)
 
-    def _next_job(self) -> ImportJob | None:
-        """Take the next job, park until there is one, or end the worker.
+    def _next_job(self) -> tuple[ImportJob | None, bool]:
+        """Take the next job, park until there is one, or end this worker.
+
+        Answers ``(job, True)`` for a job to run and ``(None, True)`` when the job it
+        was handed had already been completed by someone else, and ``(None, False)``
+        when this worker must end: either the controller is stopping, or the queue has
+        stayed empty for :data:`WORKER_IDLE_EXIT_SECONDS` and this worker has removed
+        itself from :attr:`_workers`, so an idle controller owns no thread and the
+        next submission starts the pool again.
 
         Marking it running here, under the guard, is what makes cancellation
         unambiguous: before this instant ``cancel`` can remove the job from the
         queue, after it only the worker can finish the job.  A stopping controller
         takes nothing more, whatever is still queued - those jobs were already
         asked to stop, and :meth:`request_stop` completes the queued ones itself,
-        so no accepted job is left without its one completion.
+        so no accepted job is left without its one completion.  A retiring worker
+        leaves only an **empty** queue, re-checked here in the same critical section,
+        so retirement can never strand a job the public API promised to complete.
         """
         with self._guard:
             while not self._pending and not self._stopping:
-                self._guard.wait()
+                if not self._guard.wait(WORKER_IDLE_EXIT_SECONDS) and not self._pending:
+                    # the whole idle bound passed with nothing to do.  The second
+                    # `_pending` test is not redundant: a submission can take the
+                    # guard between this wait timing out and this line, and a queued
+                    # job must never be left behind by the worker that gave up on it.
+                    with contextlib.suppress(ValueError):  # defensive: not in the list
+                        self._workers.remove(threading.current_thread())
+                    return None, False
             if self._stopping:
-                return None
+                return None, False
             job_id = self._pending.popleft()
             job = self._jobs.get(job_id)
             if job is None or job.settled:
-                return None
+                return None, True
             job.state = ImportState.RUNNING
-            return job
+            return job, True
 
     def _run_job(self, job: ImportJob) -> None:
         """Runs one job start to finish and always completes it exactly once."""

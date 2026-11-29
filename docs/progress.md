@@ -6713,6 +6713,144 @@ ruff 0.17.6, `QT_QPA_PLATFORM=offscreen`; **0 skips in every run**, so nothing w
 
 DONE
 
+## TASK_22c-fix2 — the import pool retires its idle workers — BLOCKED
+
+**Boundary.** The reviewer's decision on the open thread-budget item, taken on the product side:
+`src/video_editor/media/importer.py` (`ImportController` and its own workers only), one new check in
+`tests/test_import_stop.py`, one clause of `docs/architecture.md` whose sentence this change makes
+differently-true, and this note. Nothing under `scripts/` was touched: the 16-thread bound is
+unchanged, the measurement point is unchanged, and no other owner's threads (the Qt worker threads,
+the runner's reader threads) were touched.
+
+**Change — the retirement rule (`media/importer.py`).**
+
+- New module bound `WORKER_IDLE_EXIT_SECONDS = 2.0`: a worker parked on an **empty** queue for that
+  long exits its loop and removes itself from `_workers`, in the same critical section that hands jobs
+  out (`_next_job` now answers `(job, keep_working)`; `(None, False)` means "this worker ends"). That
+  answer is reached from `self._stopping` or from the idle timeout **only after re-reading `_pending`
+  as empty** — a submission can take the guard between the wait timing out and that line, and a
+  worker must never walk away from a queued job. A controller that is not importing now owns no
+  thread at all.
+- Retirement never drops accepted work. It leaves only an empty queue, so no job loses the worker that
+  promised to run it; every accepted job still reaches exactly one terminal state through the
+  unchanged `cancel`/`_finish` critical section; `request_stop()` is still one-way, idempotent and
+  nonblocking (tokens set inside the guard, queued jobs completed on the requesting thread); and
+  `join(timeout_ms)` keeps its exact semantics — `ValueError` for a non-int/`bool`/negative argument,
+  `True` only when nothing owned remains, plain joins, never `processEvents`, never a destroyed
+  running thread — because a retired worker has already left the owned list, which cannot turn a
+  `True` join into a `False` one.
+- The pool restarts on demand and stays bounded. `import_paths` still calls `_start_workers_locked`,
+  whose `len(self._workers) < max_workers` test now counts **live** workers, so a submission replaces
+  only what retired and `max_workers` still bounds the pool. Worker names come from a spawn counter
+  (`import-worker-1`, `import-worker-2`, then `import-worker-3` for a replacement): a replacement can
+  appear while another worker of the same pool is still running, and reusing a name slot would give
+  two live threads the same name.
+- Why this is not per-job churn worse than the pool: inside one burst the queue is never empty long
+  enough to retire — the bin hands over a whole batch in one `import_paths` call and the gap between
+  two jobs of a burst is one probe — so the rule costs at most one `Thread` creation per idle gap,
+  against the `ffprobe` child every job already costs. The new check asserts the observed retirement
+  latency is not below the stated bound (less a documented 0.5 s measurement slack), so an
+  implementation that spawned and dropped a thread per job would fail it.
+- Public surface unchanged: `import_paths`, `cancel`, `cancel_all`, `pending_count`, `wait`,
+  `capacity`, `max_workers`, `max_pending`, `request_stop` and `join` behave as before; only
+  docstring wording that said the pool "stays running" was corrected (`wait`, and the module's
+  bounds/shutdown sections now state the retirement rule).
+
+**Red baseline, captured before the product edit.** `PYTHONPATH=src QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q tests/test_import_stop.py tests/test_import_jobs.py` → **1 failed /
+21 passed / 0 skipped in 24.92 s, exit 1** (log `/tmp/opencode/m22d/red_baseline.log`). The single red
+is the new node, and it fails on behaviour, naming the parked threads:
+
+```
+AssertionError: the idle pool still owns ['import-worker-1', 'import-worker-2'] 20.0 s after its
+last job finished: nothing retires a worker that has nothing to do
+```
+
+**Acceptance and evidence** (each named command run once; `.venv/bin/python` 3.14.10, pytest 9.2.0,
+ruff 0.17.6, `ffmpeg`/`ffprobe` 8.1.3 on `PATH`, `QT_QPA_PLATFORM=offscreen`; **0 skips in every
+pytest run**, the word "skipped" appears nowhere in the logs):
+
+1. `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_import_stop.py
+   tests/test_import_jobs.py` → **22 passed / 0 failed / 0 skipped in 6.91 s, exit 0**
+   (`/tmp/opencode/m22d/item1_green.log`). The new node is
+   `tests/test_import_stop.py::test_an_idle_pool_retires_its_workers_and_a_later_submission_restarts_it`:
+   it records the thread each fake probe call ran on (4 accepted jobs → exactly 2 `import-worker-*`
+   threads), then waits only in order to *observe* and asserts `pool.alive()` — read from
+   `threading.enumerate()`, never from elapsed time — is `[]`, and that those two burst `Thread`
+   objects answer `is_alive() is False`; it asserts the disappearance was not seen before
+   `WORKER_IDLE_EXIT_SECONDS − 0.5 s`, which is the anti-per-job-churn half; then a later 2-path
+   submission is accepted, runs on **new** pool threads (`restarted.isdisjoint(burst_threads)`, no more
+   than `max_workers` of them) and publishes a real `Asset` with `error is None`, with
+   `Harness.assert_exactly_one_each` over all 6 jobs and `pending_count() == 0` still holding. The
+   file's five existing checks are unedited and green with their exactly-one-terminal-notification
+   assertions intact — `test_request_stop_never_waits_and_a_short_join_reports_false`,
+   `test_a_stopped_controller_refuses_new_work_and_starts_no_thread`,
+   `test_join_after_the_barrier_is_true_and_each_accepted_job_answered_once`,
+   `test_join_stops_and_reaps_real_children_and_leaves_no_thread`,
+   `test_a_controller_that_never_probed_joins_at_once_and_stays_shut` — as are all 16 checks of
+   `tests/test_import_jobs.py`.
+2. `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_imports.py
+   tests/test_import_session_isolation.py` → **17 passed / 0 failed / 0 skipped in 5.56 s, exit 0**
+   (2 + 15).
+3. `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/long_project_check.py` — run
+   **once**, log `/tmp/opencode/m22d/long_project.log`, **exit 1**; 22 reported checks: **21 pass, 1
+   fails**; ~10.8 s wall clock read from the run's own file timestamps (started 18:52:26.75, exit
+   status written 18:52:37.54); scratch `/tmp/video_editor_desktop_check/long_run` (the script's own
+   default; nothing written inside the repository). The thread line, verbatim:
+
+```
+  FAIL  background work does not grow one thread per clip or per track  [18 OS threads in this
+  process (4 of them Python threads: ['Dummy-1', 'Dummy-2', 'process-runner-stdout',
+  'process-runner-stderr'])]
+```
+
+   **The retirement is proven to have removed the import pool's two threads:** the same line read **20**
+   OS threads and named `import-worker-1`/`import-worker-2` at the TASK_22c checkpoint; both names are
+   now absent and the count is **18**. **The check is still red — 18 against the unchanged 16 — so this
+   task is BLOCKED**, and no other owner was refactored and no bound or measurement point moved to
+   make it green. What the remaining threads belong to, each named:
+   - `Dummy-1`, `Dummy-2` — the two **persistent Qt worker threads** given stop/join contracts in
+     TASK_22a3 and TASK_22a4: `ui/render_worker.py::StillController` (its `WorkerThread` created and
+     `start()`ed at `:799`/`:805`) and `SourceStepController` (`:1315`/`:1323`). Each is a
+     `QThread` parked in `exec()` from window construction until window close, which this check only
+     reaches at `scripts/desktop_checks/long_project.py:371`, after the count at `:311`; PySide shows
+     such a Qt thread in `threading.enumerate()` as `Dummy-*`. (Recorded honestly: `threading` keeps a
+     dummy entry even after the foreign thread ends, so the two names identify those owners but are not
+     by themselves proof that both OS threads were live at that instant — the 18-versus-16 OS count is
+     the measurement, and it did not include the import pool's two.)
+   - `process-runner-stdout`, `process-runner-stderr` — the TASK_13 runner's per-child reader pair, and
+     **a child was live at the measurement**: the neighbouring check reads
+     `1 child process(es): ['ffmpeg']`, a decoration decode started by `win.refresh_decorations()` at
+     `long_project.py:294`.
+   - the check's own main thread, which that `python_threads` list excludes by construction
+     (`t is not threading.main_thread()`), plus **13 further OS threads** that are native/Qt-created and
+     invisible to `threading.enumerate()` — exactly the situation the check's own comment at
+     `long_project.py:304-306` describes. Which Qt facilities own those 13 was not investigated: it is
+     outside this boundary.
+
+   So the import pool's contribution to that reading is now zero, and the 2 still over the bound belong
+   to those persistent Qt owners (or to where the budget is measured). Whether to release them earlier
+   or restate the measurement point is a reviewer decision.
+
+4. `.venv/bin/python -m ruff check src/video_editor/media/importer.py tests/test_import_stop.py` →
+   **All checks passed!, exit 0**.
+
+**Not run** (the checkpoint owns them): the full pytest suite, any other test file,
+`scripts/shutdown_check.py` and every other desktop script.
+
+**Deferred findings (recorded, not investigated or fixed).**
+
+1. `docs/architecture.md`'s invariants list still carries the older bullet "Import: one background
+   thread per file (`media.importer`)", untrue since TASK_14's bounded pool; only the current-contract
+   paragraph, whose `wait()` sentence this change made false, was corrected here.
+2. That thread-count line is scheduling-dependent where it is taken: the `process-runner-*` pair
+   exists only while a decoration child is alive, so the same scenario can legitimately read a count
+   2 threads apart. Related to the existing "brittle resource bound" item for this script; no action.
+
+**BLOCKED.** The product change is in and its own acceptance (items 1, 2, 4) is green, and item 3 shows
+the import pool now releases both of its threads at the measurement point; the long-project thread
+budget still fails at 18 against 16 for threads this boundary does not own.
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
@@ -6773,6 +6911,14 @@ DONE
   `:354`) and `G.close_window()` only runs at `:371`, so the pool is parked-but-unstopped at the
   measurement point. Needs one decision — the import pool's idle-exit, or where the budget is
   measured — held for the reviewer.
+  **Measured again at TASK_22c-fix2, which implemented the import pool's idle-exit: 18 OS
+  threads against the same unchanged 16, exit 1.** `import-worker-*` is **gone** from that
+  list: the four Python threads named are now `Dummy-1`/`Dummy-2` (the persistent Qt workers
+  wired in TASK_22a3/22a4) and `process-runner-stdout`/`process-runner-stderr` (the TASK_13
+  runner's reader pair for the one decoration `ffmpeg` child live at that instant). The
+  import pool no longer contributes to this reading; the remaining 2 over the bound belong to
+  those other owners, and whether they should be released earlier or the measurement point
+  restated is still a reviewer decision. See the TASK_22c-fix2 record.
 - **Resolved in TASK_12h: the three GUI stepping tests that were red at `52f586e`.**
   `tests/test_preview_gui.py` is now green (30 passed). They were: the stale
   `MainWindow._timestamps_for` call, a wording expectation for an unmeasurable position
