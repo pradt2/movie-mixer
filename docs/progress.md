@@ -6420,6 +6420,197 @@ process quitting cleanly.
 
 DONE
 
+## TASK_22c — Prove repeated shutdown exits cleanly — BLOCKED
+
+**Boundary.** The lifecycle checkpoint: verification only. One new file, `scripts/shutdown_check.py`
+(plus this note). Nothing under `src/` or `tests/` was touched and no product behaviour, thread
+budget or test expectation was changed to turn anything green. Two of the named checks are red, so
+per the checkpoint procedure the batch stops here rather than continuing into TASK_23.
+
+**Change — `scripts/shutdown_check.py` (new).** A Qt-free parent plus a `--worker` mode in one file,
+following the conventions of the other unattended checks (`scripts/desktop_checks/driver.py` for the
+window, pumps and `ModalAnswerer`; `editions.Report` for the PASS/FAIL lines; `/proc` scanning as
+`long_project.child_commands` does). The parent builds the synthetic fixtures once
+(`shut_picture.mkv`: 60 s, 640×360 `testsrc2`, keyframe every 10 s, 440 Hz tone; `shut_tone.wav`:
+20 s of 660 Hz — distinguishable picture and sound, so a decode has real work to do) and then runs
+`--iterations` (default 24) **independent subprocesses**, cycling nine scenarios and two teardowns.
+Each child: the real `MainWindow`, both files imported through the real bin queue, picture and sound
+placed with Ctrl+G, a `MoveClipCommand` and its `undo` through the window's own command path, then
+one owner given accepted work — six queued imports (copies in that run's own directory, because the
+bin refuses the same path twice), a composition preview of 20–26 s through `preview_action`, a still
+at 57 s, a 4-frame source step from the delivered picture, a real export render of 20–26 s, a relink
+to a *copy* of the fixture, a selected-stream extraction of the video stream through the viewer's
+own button, or a decoration pass at `BASE_PPS * 4` — one 40 ms pump, and then `win.close()`: the real
+`closeEvent` → `_begin_window_shutdown()` path, with the check pumping only so that **the window's
+own retry timer** can grant a deferred close. Afterwards the child asks each of the eight owners its
+own `join(0)`, counts its own live children from `/proc`, and reports Qt's own
+`QThread: Destroyed while thread` warnings through a `qInstallMessageHandler` it installs. Teardown
+alternates `deleteLater()` with leaving the window to interpreter shutdown — the configuration the
+recorded symptom came from. Closing over a live export really asks *"An export is still running.
+Cancel it and quit?"*, so that prompt is answered `Yes` by the driver's `ModalAnswerer` as the other
+checks answer their dialogs, and a modal the check had not arranged for is itself a failure. What
+the parent decides per process: exit code with any fatal signal named, its own 150 s timeout plus
+the worker's 90 s Qt deadline, per-process logs, an orphan scan (`/proc` cmdlines naming this run's
+own scratch) after each child is gone, a crash-text scan, and a `RESULT {json}` line per child
+collected into a machine-readable `SUMMARY {json}` and `summary.json`.
+
+**Acceptance item 1 — every `shutdown_check` subprocess exits zero: MET.**
+Command (once, exactly as named): `VIDEO_EDITOR_CHECK_DIR=/tmp/opencode/m22c/accept PYTHONPATH=src
+QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/shutdown_check.py` → **exit 0**; 24 iterations,
+24/24 `RESULT` reports, sum of per-worker elapsed 149.9 s. Parent log
+`/tmp/opencode/m22c/shutdown_check.log`; per-process logs
+`/tmp/opencode/m22c/accept/shutdown_run/logs/run-NN-<scenario>-<teardown>.log`; summary
+`/tmp/opencode/m22c/accept/shutdown_run/summary.json`.
+
+1. *Exit codes, individual, iteration order:* `0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+   0, 0, 0, 0, 0, 0, 0` — 24 zeros; `nonzero_exits: 0`, `signals: []`, `timeouts: 0`. Per-iteration
+   elapsed 6.13–7.48 s. Scenario counts: bare 3, import 3, preview 3, still 3, step 3, export 3,
+   relink 2, extract 2, decorations 2; teardown `delete` 12 and `exit` 12.
+2. *Which owner was live at each close* (`live_at_close_by_iteration`, the owners' own observation
+   properties, measured just before `close()`): `[]`, `[imports]`, `[composition preview]`,
+   `[composition still]`, `[source step]`, `[export]`, `[relink]`, `[stream preview]`,
+   `[decorations]`, repeating — every one of the eight owners was in flight at the close at least
+   twice (`bare` starts none by design). The three export iterations each answered the real
+   "Export in progress" modal once (`answered_modals: {"Export in progress": 1}`).
+3. *No running-`QThread` destruction:* `qt_qthread_reports: 0` in all 24 (51 Qt messages in total,
+   all of them platform/backend notices such as `Using Qt multimedia with FFmpeg version 9.0.1` and
+   `This plugin does not support propagateSizeHints()`); the parent's crash-text scan of all 24 logs
+   (`Segmentation fault`, `bus error`, `core dumped`, `terminate called`, `double free`, `pure
+   virtual method`, `QThread: Destroyed while thread`) hit **0** logs; Python threads at exit were
+   `['MainThread']` in every one of the 24.
+4. *No leaked child:* `children_after_close` and `children_at_exit` are 0 in all 24 (the child's own
+   `/proc` scan, after the `deleteLater`/interpreter-shutdown teardown as well as before it), the
+   parent's post-exit orphan scan found `orphans: 0`, and `ffmpeg_processes_alive_now: 0` at the end
+   of the run.
+5. *The close itself was clean:* `close_granted` true and `_shutdown_outstanding` `[]` in all 24,
+   and each owner answered its own `join(0)` with `true` after the close in all 24 (all eight names,
+   from `win._shutdown_owners()`).
+   **Limitation recorded, not glossed:** `close_first_pass` is `true` in all 24 — every owner joined
+   inside its own bounded `SHUTDOWN_JOIN_MS` wait — so the *deferred* close completed by the window's
+   retry timer is **not** exercised at process level by this script; that remains the claim
+   `tests/test_window_shutdown.py` makes at TASK_22b2.
+
+**Acceptance item 2a — `scripts/long_project_check.py` passes its existing thread budget: NOT MET —
+checkpoint failure.** Command (once, exactly as named):
+`VIDEO_EDITOR_CHECK_DIR=/tmp/opencode/m22c/accept PYTHONPATH=src QT_QPA_PLATFORM=offscreen
+.venv/bin/python scripts/long_project_check.py` → **exit 1**, 25 checks run: **24 pass, 1 fails**
+(log `/tmp/opencode/m22c/long_project_check.log`; elapsed not captured — the run finished inside its
+own 1800 s watchdog). The limit was **not** raised. The failing assertion, verbatim:
+
+```
+  FAIL  background work does not grow one thread per clip or per track  [20 OS threads in this
+  process (6 of them Python threads: ['import-worker-1', 'import-worker-2', 'Dummy-1', 'Dummy-2',
+  'process-runner-stdout', 'process-runner-stderr'])]
+```
+
+The recorded finding measured **18** against the bound of **16** and named only
+`import-worker-1`/`import-worker-2`. This checkpoint measures **20**, so the gap is **4**, and two
+new names appear: the subprocess runner's two reader threads (`process-runner-stdout`,
+`process-runner-stderr`, with one decoration `ffmpeg` child still live at that instant — the
+neighbouring check reports `1 child process(es): ['ffmpeg']`) and two unnamed Qt threads
+(`Dummy-1`, `Dummy-2`). Why TASK_22/22b's close wiring cannot move this number: the count is taken
+in `check_caches_and_footprint` (`scripts/desktop_checks/long_project.py:310`), which `run()` calls
+at `long_project.py:354`, while `G.close_window()` is reached only at `long_project.py:371` — at the
+measurement point the import pool is parked but has never been asked to stop, because only window
+close calls `request_stop()`/`join()`. Reproducer: the same command, deterministically, in the same
+leg. Not investigated further and not fixed: the alternatives are the import pool's **idle-exit**
+contract (the option AGENTS/TASK_22 always allowed alongside stop/join) or restating where the
+budget is measured, and both are outside this task's verification-only boundary. **Reviewer decision
+required.**
+
+**Acceptance item 2b — full pytest exit zero: NOT MET — checkpoint failure.** Command (once, exactly
+as named): `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q` →
+**exit 139**, reported by the shell as `Segmentation fault (core dumped)`, *after* printing
+**`2 failed, 1220 passed, 15 errors in 674.22s (0:11:14)`** (log `/tmp/opencode/m22c/pytest.log`).
+**Skips: 0** — the word "skipped" appears nowhere in the log, `ffmpeg`/`ffprobe` 8.1.3 are on `PATH`,
+so every dependency-sensitive case ran for real and no case was excused. Two independent reds:
+
+1. *15 errors and 2 failures, one cause:* `AttributeError: 'FakeImportController' object has no
+   attribute 'request_stop'` at `src/video_editor/ui/main_window.py:3362`, and the same object
+   missing `join` at `:3365`. `tests/test_import_session_isolation.py:124` `FakeImportController`
+   does not implement the TASK_22 owner pair that `MainWindow._begin_window_shutdown` now calls on
+   all eight owners (TASK_22b's wiring). 14 errors are *teardown* errors of
+   `tests/test_import_session_isolation.py` cases, two of which also FAIL in the call:
+   `test_closing_the_window_ends_the_session_so_a_late_import_publishes_nothing` and
+   `test_the_epoch_moves_at_new_open_and_close_and_nowhere_else`. The 15th error is the
+   session-scoped fixture `tests/conftest.py:75` `_no_window_outlives_the_session` meeting the same
+   `AttributeError` on a window that an earlier one of those errors had already left unclosed, and
+   it is reported against
+   `tests/test_window_shutdown.py::test_a_slow_export_defers_the_close_until_its_barrier_opens`.
+   This is a test-double gap left by TASK_22b; it is not repaired here.
+2. *the exit-time abort, observed again:* the process died of **SIGSEGV with a core dump** after the
+   summary line had printed — the symptom of the still-open "exit-time abort in GUI runs" item, at
+   this checkpoint. The observed sequence, in order: the conftest session fixture raised
+   `AttributeError` **inside** its loop over `qapp_instance.topLevelWidgets()` (`tests/conftest.py:75`),
+   so the windows after that one were never shut down; then the abort followed the printed summary.
+   `QThread: Destroyed while thread` appears **0** times in the log. Whether the escaped
+   `AttributeError` caused the abort or merely preceded it is **not established** — nothing was run
+   to isolate it, and this task must not fix it.
+   The known flake `tests/test_still_mailbox.py::test_a_replacement_offered_during_a_take_survives_it_and_stops_the_superseded_decode`
+   did **not** fire in this run. That is one observation, not a pass, and no rerun was done: the two
+   reds above are deterministic `AttributeError`s and a fatal signal, not that timing trap, so a
+   rerun would not have distinguished anything.
+
+**Acceptance item 2c — `ruff check .`: MET.** Command (once): `.venv/bin/python -m ruff check .` →
+**exit 0**, `All checks passed!`, 0.056 s. `scripts/shutdown_check.py` was also linted on its own
+while it was being written (same result).
+
+**Optional desktop shutdown run: RUN.** A display is present (a live GNOME/Wayland session with
+`Xwayland :0`; `QT_QPA_PLATFORM=xcb .venv/bin/python -c "…QApplication([])…"` reports
+`xcb platform reachable: xcb`, exit 0). So the optional run was done:
+`VIDEO_EDITOR_CHECK_DIR=/tmp/opencode/m22c/xcb QT_QPA_PLATFORM=xcb PYTHONPATH=src
+.venv/bin/python scripts/shutdown_check.py --iterations 2` → **exit 0**, both processes exit 0
+(`bare`/`delete` 6.6 s, `import`/`exit` 6.3 s), 0 orphans, 0 Qt running-thread reports
+(log `/tmp/opencode/m22c/shutdown_check_xcb.log`, platform reported as `xcb`). Two iterations only:
+these windows appear on the reviewer's real desktop, so this is evidence that a real xcb session
+starts and quits cleanly, not a 24-iteration desktop soak.
+
+**Script development runs, stated because they were run.** Before the 24-iteration acceptance run,
+`scripts/shutdown_check.py` was exercised on itself: `--iterations 2` (both exit 0) and
+`--iterations 9` (one per scenario) → **exit 1** with run-05 `[export]` red at `exit 3`, "no RESULT
+line": the real window shows the modal "Export in progress" when closed over a live export and
+nothing answered it, so the worker hit its own 90 s deadline. That was the *script's* missing modal
+answer, not a product defect, so the script was given the `ModalAnswerer` answer the other checks
+use; two direct `--worker --scenario export` runs (both exit 0, export live at close, modal answered
+once) confirmed the fix, and the acceptance run then ran 24 green. After the acceptance run, a
+reporting bug in the script was found and fixed (the parent printed *its own* `QT_QPA_PLATFORM`
+instead of the one the children inherited, so a first "desktop" attempt had silently run offscreen);
+that is the xcb run above. No product check was rerun because of either script fix, and the 24
+acceptance iterations were not rerun.
+
+**Environment.** `.venv/bin/python` 3.14.10, PySide6 6.12.0 (Qt multimedia's own FFmpeg 9.0.1
+backend), pytest 9.2.0, ruff 0.17.6, system `ffmpeg`/`ffprobe` 8.1.3 on `PATH`, Linux,
+`QT_QPA_PLATFORM=offscreen` for all four named commands; scratch under `/tmp/opencode/m22c/`
+(`VIDEO_EDITOR_CHECK_DIR`), nothing written inside the repository and no imported media modified.
+
+**Still unverified after this checkpoint.** Everything the acceptance can only claim for synthetic
+fixtures: no real film, no real playback judged by eye or ear, no long interactive session, no
+multi-window session at process level, no crash-and-restart of a real process, nothing on Windows or
+macOS. Specifically not exercised here: `run_app`'s own quit tail (`_quit_app_when_released`, the
+second `app.exec()`, its `deleteLater`) — the script closes windows and lets the process exit rather
+than driving a Ctrl+Q through `run_app`; and the deferred/retry-timer close at process level (see
+item 1's limitation). The full-suite SIGSEGV's cause is unknown, and the thread-budget gap is
+measured, not explained.
+
+**Deferred findings (recorded, not investigated or fixed).**
+
+1. Any check that closes a window while an export is running must answer the "Export in progress"
+   `QMessageBox` first: `driver.ModalAnswerer` rejects an unarranged-for modal, so the close is
+   refused and the run sits until its deadline. Observed as this script's own red baseline
+   (`--iterations 9`, run-05 `[export]`, exit 3 at 90 s). `export_check.py` and
+   `long_project_check.py` never close over a live export, so nothing else hits it today.
+2. `scripts/long_project_check.py`'s child-process bounds are unchanged and passed this time
+   (`background children stay bounded however long the timeline is` → peak 2;
+   `background FFmpeg work stays a small constant` → 1), while the recorded history for that same
+   bound is 3/2/3 across identical runs. Still scheduling luck, still the open item, no action.
+3. `docs/progress.md`'s outstanding thread-budget item now needs a new measurement: 20 versus 16,
+   and the measurement point precedes `close_window`. Updated in place there.
+
+**BLOCKED.** Acceptance item 1 and `ruff` are green; the long-project thread budget (20 against an
+unchanged 16) and the full-suite exit (2 failed / 15 errors, then SIGSEGV with core dump) are red.
+No product or test file was changed to turn either one green and none will be without a reviewer
+decision. `scripts/shutdown_check.py` is committed as the verification tool this checkpoint created.
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
@@ -6472,6 +6663,14 @@ DONE
   controllers). TASK_22 owns the stop/join or idle-exit contract; the bound has **not**
   been widened to make the check pass.
   `media/ffprobe.py` was the first site moved onto the runner (TASK_14).
+  **Measured again at the TASK_22c checkpoint (red there, limit unchanged): 20 OS threads against
+  the same 16**, naming `import-worker-1`/`import-worker-2` *plus* `process-runner-stdout`/
+  `process-runner-stderr` (one decoration `ffmpeg` child still live at that instant) and two unnamed
+  Qt threads `Dummy-1`/`Dummy-2`. TASK_22/22b's close wiring cannot change this reading: the count
+  is taken in `check_caches_and_footprint` (`scripts/desktop_checks/long_project.py:310`, called at
+  `:354`) and `G.close_window()` only runs at `:371`, so the pool is parked-but-unstopped at the
+  measurement point. Needs one decision — the import pool's idle-exit, or where the budget is
+  measured — held for the reviewer.
 - **Resolved in TASK_12h: the three GUI stepping tests that were red at `52f586e`.**
   `tests/test_preview_gui.py` is now green (30 passed). They were: the stale
   `MainWindow._timestamps_for` call, a wording expectation for an unmeasurable position
@@ -6543,6 +6742,15 @@ DONE
   suite to hunt for it, so treat it as unresolved. What would settle it is a
   deterministic teardown — windows destroyed by the code that created them, no
   QObject outliving its owner — rather than a teardown order that happens to work.
+  **Seen again at the TASK_22c checkpoint:** the full suite printed
+  `2 failed, 1220 passed, 15 errors in 674.22s` and the process then died of SIGSEGV with a core
+  dump (exit 139), with `QThread: Destroyed while thread` appearing 0 times in the log. Immediately
+  before that, the session teardown fixture `tests/conftest.py:75` had raised `AttributeError`
+  *inside* its loop over `topLevelWidgets()` (`FakeImportController` lacks the TASK_22 owner pair),
+  so the windows after that one were never shut down — causation not established. See the TASK_22c
+  record. Separately, that record now measures the repeated-shutdown case directly: 24 fresh
+  real-window processes closed and quit offscreen with 0 such reports, 0 leaked children and 0 fatal
+  signals, plus 2 more under real xcb.
 - The two-edition workflow (TASK_08) has been validated on synthetic editions
   only: the fixtures are measurable, but nobody has yet run the recipe on two real
   cuts of one film. The procedure for that is README ▸ *Real-film smoke test*;
