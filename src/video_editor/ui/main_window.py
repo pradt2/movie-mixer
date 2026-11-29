@@ -571,6 +571,10 @@ class MainWindow(QMainWindow):
         self._last_snapshot_document = None
         self.bin_controller.reset()  # new session epoch: old imports are no longer ours
         self._invalidate_relink_request()  # ... and neither is an old relink probe
+        # ... nor is a stream-preview extraction the replaced session asked for
+        # (TASK_19): its token is set, and its answer — success, failure or a stop —
+        # changes nothing here and leaves no preview file of its own behind
+        self.source_viewer.invalidate_pending_preview()
         self._sync_bin()
         self.preview_cache.prune_orphans()
         self._preview = None
@@ -3012,7 +3016,11 @@ class MainWindow(QMainWindow):
         self._invalidate_relink_request()
         self.relink_controller.wait_finished(5_000)  # no probe thread outlives the window
         self._stop_preview_playback()
-        self.source_viewer.stop()
+        self.source_viewer.stop()  # drops the viewer's preview request and cancels its token
+        # ... and no stream-preview extraction thread outlives the window (TASK_19).
+        # Its answer, if it is still coming, is already nobody's; this only makes sure
+        # the thread and its FFmpeg child are gone before the window is.
+        self.source_viewer.stream_preview_controller.wait_finished(5_000)
         self.preview_controller.stop()  # terminates FFmpeg, removes staging files
         self.still_controller.shutdown()  # no decoder thread outlives the window
         self.source_step_controller.shutdown()

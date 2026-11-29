@@ -14,6 +14,8 @@ file cannot be played, the failure is reported and the still frame stays up.
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from fractions import Fraction
 from pathlib import Path
 
@@ -34,12 +36,14 @@ from PySide6.QtWidgets import (
 
 from ..core.model import Project
 from ..core.timeutils import ONE, ZERO
+from ..fs.identity import check
 from ..media.assets import Asset, StreamMetadata
-from ..media.availability import check_asset
-from ..media.extractor import StreamPreview, extract_stream_window
+from ..media.availability import check_asset, recorded_identity
+from ..media.extractor import StreamPreview
 from ..media.framegrab import StillFrame
 from ..render.preview import DEFAULT_PREVIEW_SECONDS
 from .format import format_time, parse_time_text
+from .preview_worker import StreamPreviewController, StreamPreviewJob
 
 F = Fraction
 HALF = Fraction(1, 2)
@@ -86,6 +90,12 @@ class SourceViewer(QWidget):
         self.asset: Asset | None = None
         self.stream: StreamMetadata | None = None
         self.preview: StreamPreview | None = None
+        #: the preview request this viewer is still willing to apply (TASK_19), and
+        #: the counter that makes an answer recognisable as an obsolete one
+        self._preview_request: StreamPreviewJob | None = None
+        self._preview_generation = 0
+        #: one extraction at a time for this viewer; it never touches a widget
+        self.stream_preview_controller = StreamPreviewController(self)
 
         self.player = QMediaPlayer(self)
         self.audio_out = QAudioOutput(self)
@@ -141,12 +151,21 @@ class SourceViewer(QWidget):
         self.step_fwd_button.clicked.connect(lambda: self._step(1))
         self.preview_button.clicked.connect(self._make_stream_preview)
         self.whole_file_button.clicked.connect(self._play_whole_file)
+        # an extraction answers from its own thread; what its answer *means* is
+        # decided here, on the GUI thread, against what is actually on screen
+        self.stream_preview_controller.finished.connect(self._on_preview_finished)
+        self.stream_preview_controller.failed.connect(self._on_preview_failed)
+        self.stream_preview_controller.cancelled.connect(self._on_preview_cancelled)
 
     # ------------------------------------------------------------- selection
     def set_source(self, asset: Asset | None, stream: StreamMetadata | None) -> None:
         """Update the navigation context (what source timebase we are in)."""
-        self.player.stop()
-        self.preview = None
+        # TASK_19: a switch is also the moment the source being left stops owning
+        # anything. An extraction it asked for is abandoned, and the preview file the
+        # player was showing is released and removed instead of dropped from the
+        # attribute and left on disk.
+        self.invalidate_pending_preview()
+        self._release_player_preview()
         self.asset = asset
         self.stream = stream
         self._update_buttons()
@@ -193,7 +212,11 @@ class SourceViewer(QWidget):
             return
         if not self._source_is_usable():
             return
-        self.preview = None
+        # TASK_19: whole-file playback replaces what the player is showing, so the
+        # preview that owned it is released — player stopped, source cleared — before
+        # its file is removed, and an extraction the old choice asked for is abandoned.
+        self.invalidate_pending_preview()
+        self._release_player_preview()
         self.player.setSource(QUrl.fromLocalFile(str(self.asset.path)))
         self._update_provenance_whole_file()
         self.player.play()
@@ -207,6 +230,12 @@ class SourceViewer(QWidget):
         )
 
     def _make_stream_preview(self) -> None:
+        """Ask for a preview of the selected stream; the answer arrives later.
+
+        TASK_19: the button submits work instead of doing it. The pass is addressed and
+        sized exactly as before — this stream, this interval, the same codec chain — but
+        runs on the extraction thread, so the window keeps responding while FFmpeg works.
+        """
         if self.asset is None or self.stream is None:
             return
         if not self._source_is_usable():
@@ -214,33 +243,176 @@ class SourceViewer(QWidget):
         start = self.stream.origin
         end = self.stream.end_time
         duration = (end if end is not None else start + 60) - start
-        result = extract_stream_window(
-            self.asset.path,
-            self.stream.stream_index,
+        self._submit_stream_preview(start, duration)
+
+    def _submit_stream_preview(self, start: Fraction, duration: Fraction) -> None:
+        """Capture this request and hand it to the extraction thread.
+
+        What is captured is what the answer is checked against on its way back: the
+        asset's identity as this project recorded it, the stream, this interval and this
+        generation. The token belongs to this request alone, so abandoning it ends the
+        ``ffmpeg`` child instead of leaving it to finish for an answer nobody wants.
+        """
+        assert self.asset is not None and self.stream is not None
+        self._preview_generation += 1
+        request = StreamPreviewJob(
+            generation=self._preview_generation,
+            asset_id=self.asset.id,
+            path=Path(self.asset.path),
+            identity=recorded_identity(self.asset),
+            stream_index=self.stream.stream_index,
             kind=self.stream.kind.value,
             start=start,
             duration=duration,
+            token=threading.Event(),
         )
-        if result is None:
-            self.statusMessage.emit(
-                "FFmpeg could not extract a preview of this stream; nothing was played "
-                "in its place."
-            )
+        self._preview_request = request
+        self.stream_preview_controller.start(request)
+
+    def invalidate_pending_preview(self) -> None:
+        """Abandon the extraction this viewer asked for, if there is one.
+
+        A source or stream switch, whole-file playback, stop, New/Open/restore and a
+        close all mean the same thing here: nobody is waiting for this answer any more.
+        The request is dropped first, so an answer already on its way to this thread is
+        obsolete when it arrives and its owned output file is removed then; the
+        controller ends the pass in flight and forgets one that has not started, so no
+        second FFmpeg pass begins for a source this viewer has left.
+        """
+        self._preview_request = None
+        self.stream_preview_controller.cancel_all()
+
+    def _current_preview_request(self, generation: int) -> StreamPreviewJob | None:
+        """The request whose answer may still be applied, None if this is not it.
+
+        Current means this viewer still holds the request, it is the newest generation,
+        and the asset and stream it was asked for are still the ones on screen — the
+        rule TASK_15 and TASK_18b set for an import or a relink, applied to a preview.
+        """
+        request = self._preview_request
+        if request is None or request.generation != generation:
+            return None
+        if self.asset is None or self.stream is None:
+            return None
+        if self.asset.id != request.asset_id:
+            return None
+        if self.stream.stream_index != request.stream_index:
+            return None
+        if self.stream.kind.value != request.kind:
+            return None
+        return request
+
+    # --------------------------------------------------------- preview outcomes
+    def _on_preview_finished(self, generation: int, result: object) -> None:
+        """Attach an extraction that still describes what is on screen.
+
+        Every check is made again here rather than trusted from submission time: the
+        answer may have been overtaken by a switch, by New, or by the file on disk
+        having been replaced while FFmpeg was reading it.
+        """
+        if not isinstance(result, StreamPreview):  # pragma: no cover - signal typing
             return
-        self.preview = result
-        self.player.setSource(QUrl.fromLocalFile(str(result.path)))
+        request = self._current_preview_request(generation)
+        if request is None:
+            # superseded by a switch, whole-file playback, stop or a replaced session:
+            # neither this answer nor the file it was written into belongs to this viewer
+            self._discard_answer(result)
+            return
+        self._preview_request = None
+        entry = check(request.path, request.identity, self.asset.display_name())
+        if not entry.usable:
+            # the bytes this window was cut from are no longer the recorded file, so
+            # playing it would be playing something whose timings nothing vouches for
+            self.statusMessage.emit(f"Cannot play this source: {entry.describe()}")
+            self._discard_answer(result)
+            return
+        self._attach_preview(result)
+
+    def _on_preview_failed(self, generation: int) -> None:
+        """FFmpeg answered "no preview" — the same report the synchronous call gave."""
+        if self._current_preview_request(generation) is None:
+            return  # a failure for a source nobody is looking at says nothing
+        self._preview_request = None
+        # Nothing is substituted and nothing else is played: the player keeps the
+        # source it had, and ``preview`` — which is what seeking is measured against —
+        # stays the window that is actually on the player.
+        self.statusMessage.emit(
+            "FFmpeg could not extract a preview of this stream; nothing was played "
+            "in its place."
+        )
+
+    def _on_preview_cancelled(self, generation: int) -> None:
+        """A stopped extraction is its own outcome, never a verdict on the stream.
+
+        The user's own action stopped it — a switch, whole-file playback, stop, New or a
+        close — and that action has already said what happened, so there is nothing to
+        report about the file (compare ``RelinkCancelled`` in TASK_18b).
+        """
+        if self._current_preview_request(generation) is None:
+            return
+        self._preview_request = None
+        self.statusMessage.emit("Stream preview stopped before it answered; nothing was played.")
+
+    # --------------------------------------------------------- preview ownership
+    def _attach_preview(self, preview: StreamPreview) -> None:
+        """Put an extracted window on the player, saying what it is in the same words."""
+        assert self.asset is not None and self.stream is not None
+        # the preview this replaces is a file this viewer owns: release the player from
+        # it first, then remove it, so nothing is deleted out from under a live backend
+        self._release_player_preview()
+        self.preview = preview
+        self.player.setSource(QUrl.fromLocalFile(str(preview.path)))
         lang = f" [{self.stream.language}]" if self.stream.language else ""
         self.provenance.setText(
             f"Playing FFmpeg PREVIEW of {self.stream.kind.value} stream "
             f"#{self.stream.stream_index}{lang} from {self.asset.display_name()}, "
-            f"asset-local {format_time(result.window_start)} to "
-            f"{format_time(result.window_start + result.duration)}."
+            f"asset-local {format_time(preview.window_start)} to "
+            f"{format_time(preview.window_start + preview.duration)}."
         )
         self.statusMessage.emit(
-            f"Stream preview ready: {result.path.name} "
-            f"({format_time(result.duration)})"
+            f"Stream preview ready: {preview.path.name} "
+            f"({format_time(preview.duration)})"
         )
         self.player.play()
+
+    def _release_player_preview(self) -> None:
+        """Let go of the preview file the player is showing, then remove it.
+
+        Stopping the player and clearing its source comes first: a backend that still
+        holds the file is not done with it, and a file the player is pointing at is not
+        this viewer's to delete. With no owned preview there is nothing to remove, so
+        this stays the plain stop it has always been.
+        """
+        preview = self.preview
+        if preview is None:
+            self.player.stop()
+            return
+        path = preview.path
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.preview = None
+        if preview.owned:
+            self._remove_owned_output(path)
+
+    def _discard_answer(self, preview: StreamPreview) -> None:
+        """Throw away an answer that is no longer this viewer's, and the file it owns."""
+        current = self.preview
+        if current is not None and current.path == preview.path:
+            return  # never the file the player is showing
+        if preview.owned:
+            self._remove_owned_output(preview.path)
+
+    @staticmethod
+    def _remove_owned_output(path: Path) -> None:
+        """Remove one preview output, and only one.
+
+        That path came from this request's own exclusive create in
+        :mod:`video_editor.media.extractor`, so it is never a file another request or
+        the caller already had, and the directory holding it — which this viewer does
+        not own — is never touched.
+        """
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
 
     def _toggle_play(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlayingState:
@@ -304,6 +476,12 @@ class SourceViewer(QWidget):
         )
 
     def stop(self) -> None:
+        """Stop playback and abandon an extraction still in flight (TASK_19).
+
+        The preview the player is showing stays: this is the same source being stopped,
+        not replaced, so its file is still the one to play next.
+        """
+        self.invalidate_pending_preview()
         self.player.stop()
 
 

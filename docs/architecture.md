@@ -1173,9 +1173,12 @@ delivery path is decoded with FFmpeg's own conversion; nothing here claims colou
 correctness, and measured on tagged fixtures a BT.709-tagged 64×48 file lifts a painted 8 to
 a read 26 — which is why capability tests compare against the source file's *own* decoded
 centres, tolerance 8 codes against a 51-code step, and cannot detect a systematic range shift.
-(f) **A GUI-thread subprocess scan remains**: `ui/viewer.py` builds a source preview with a
-synchronous `extract_stream_window(...)` whose duration is the whole stream when its end is
-known — open since TASK_12 §6 item 6 and assigned to the lifecycle group, not solved.
+(f) **The GUI-thread subprocess scan is closed for the source preview** (TASK_19):
+`ui/viewer.py` submits `extract_stream_window(...)` to `ui/preview_worker.py` — one pass at
+a time, newest request wins, cancelled by a switch/stop/New/close — and attaches the answer
+on the window thread. Unchanged: the interval is still the whole stream when its end is
+known, and the per-request `ve_preview_*` directory that holds the answer has no retention
+policy.
 (g) `render/plan.ceil_to_time_base` raises `AttributeError` when handed a float instead of
 refusing it by name, even though the domain rule is exact rationals (found by a measurement
 script passing `duration - 4 - 1/25`); validation should say what is wrong.

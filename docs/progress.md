@@ -3162,6 +3162,154 @@ TASK_19's.
 
 ---
 
+## TASK_19 — The selected-stream preview is extracted off the window thread — DONE
+
+**Single outcome.** `ui/preview_worker.py` (new: the `StreamPreviewJob` snapshot, a
+`StreamPreviewWorker` that extracts, a `StreamPreviewThread`, and a
+`StreamPreviewController` that runs one pass at a time for its viewer with one waiting
+slot), `ui/viewer.py` (the `SourceViewer` now submits a request, applies it on the GUI
+thread, and owns at most one preview file), the two invalidation hooks in
+`ui/main_window.py` (`_apply_fresh_session`, `_shutdown_preview`),
+`tests/test_source_preview_async.py` (new, 8 tests), one item of `docs/architecture.md`
+and the outstanding-checks bullet that named this scan. `media/extractor.py`,
+`media/process.py`, `media/ffprobe.py`, `media/availability.py`, `fs/identity.py`,
+`core/`, `render/`, `project/` and `OutputViewer`'s composition-preview and still
+scheduling are untouched: `StreamPreview`'s fields, the `-map 0:<index>` addressing, the
+`-ss`/`-t` interval (still the whole stream when its end is known, still capped by
+`MAX_WINDOW_SECONDS`), both codec chains, the provenance wording, the failure wording and
+the player transport are exactly as before, and no general worker framework was added.
+
+**Observation.** `_make_stream_preview` (viewer.py:209 at `3a8a35a`) called
+`extract_stream_window(...)` **on the GUI thread** (viewer.py:217) with the whole stream
+as its interval: the button froze the window for the length of the FFmpeg pass, and
+nothing during it — a stream switch, whole-file playback, New, a close — could be noticed
+before the file had already been written and put into the player, with nothing catching
+`StreamPreviewCancelled` at all (TASK_17c's finding). Ownership was worse: `set_source`
+(149) and `_play_whole_file` (196) only set `self.preview = None`, leaving the file the
+player was showing on disk, and `stop()` (306) stopped the player while the extraction
+stayed in flight.
+
+**Change.** The button submits a **request**. Captured at submission: the asset id, the
+path, the identity `check_asset` records (`recorded_identity`), the stream index and kind,
+the interval exactly as the synchronous call computed it, a request **generation** and the
+request's own `threading.Event` (`StreamPreviewJob`). `StreamPreviewWorker.run` makes the
+`extract_stream_window(path, stream_index, kind=…, start=…, duration=…, cancel=token)`
+call on a `StreamPreviewThread` — the `RenderThread`/`RelinkProbeThread` shape, so no
+event loop on the worker, no widget, no GUI callback — and answers `finished`/`failed`/
+`cancelled` tagged with its generation. At most one pass runs per viewer: a request
+arriving while one runs takes the controller's **waiting slot** and stops the pass in
+flight, and starts only once that thread has ended, so two FFmpeg passes for one viewer
+never compete and only the newest request can be answered. Applying is GUI-thread only:
+`_on_preview_finished` drops an answer whose generation is not the newest, whose asset id
+or stream is no longer on screen, or whose source file no longer matches the identity
+captured (`check(request.path, request.identity, name)`, refused in
+`_source_is_usable`'s existing words), and only then touches the player. Ownership is
+explicit: `_release_player_preview` stops the player, clears its source and only then
+removes the preview it was showing; `_attach_preview` releases the older preview before a
+newer one lands; `_discard_answer` removes an obsolete answer's own output and refuses to
+remove the path the viewer is currently showing. `set_source`, `_play_whole_file`, `stop`,
+`_apply_fresh_session` (New/Open/restore) and `_shutdown_preview` (close) drop the request
+and set its token, and close also reaps the thread so no extraction outlives the window.
+`StreamPreviewCancelled` is its own outcome: a stopped pass says nothing about the file
+and never uses the "FFmpeg could not extract" report, the separation TASK_18b set for
+`RelinkCancelled`.
+
+**Determinism** (`tests/test_source_preview_async.py`, following
+`tests/test_relink_async.py` and `tests/test_import_session_isolation.py`): the seam is
+the one name this path uses to reach FFmpeg — `preview_worker.extract_stream_window` —
+replaced by a `GatedExtraction` with `entered`/`gate`/`done` Events around it. It runs the
+**real** extractor on real generated media (real `ffmpeg`, real `mkstemp`-claimed output,
+real `StreamPreview`) for the heartbeat check, and fabricates a real file at the same
+exclusively-created name plus a real `StreamPreview` record where the check is about
+*files* rather than codecs; `answer="none"` is the ordinary failure. **No test in that
+file depends on a duration and there is no `time.sleep` in it** — every `wait(60)` returns
+the instant the other side reaches the point, and the 20 000-turn pump cap is a hang
+guard, never an expectation. The heartbeat test measured **4 ticks of a 5 ms `QTimer` in
+569 `processEvents()` turns** while the real extraction was still inside it (measured by
+the acceptance run itself and written through the file's measurement knob so the number is
+quoted without running the check twice); during those turns the player's source and
+`viewer.preview` had not moved. The ownership checks assert file existence: a stream
+switch removes the discarded answer's owned file, the player is observed on every loop
+turn never to have pointed at it, and the follow-up request's file survives; whole-file
+playback removes the late answer's file *and* the preview it replaced and leaves
+`_current_window_start()` at 0; `stop()` removes the pending request's file and keeps the
+one the player was showing; a failure leaves the existing sentence, the previous source
+and the previous window and creates no output at all; a second successful preview removes
+the first one's file; New mid-extraction sets that request's token, discards its success,
+removes its file, keeps the file the player is showing, and leaves the new session's
+document, dirty mark and history untouched; and a source file re-encoded between
+submission and completion is refused in `check`'s own words and never reaches the player.
+
+**Checks** (`-p no:randomly`, offscreen, wrapped in `timeout 900`, output captured to a
+file and the exit status echoed separately):
+
+- the task's own command — `pytest -q tests/test_source_preview_async.py
+  tests/test_extractor.py tests/test_viewer.py` — **22 passed / 0 failed / 0 skipped in
+  9.94 s, `EXIT=0`**: the 8 new checks, the 7 real-media stream-selection, interval and
+  output-ownership checks of `tests/test_extractor.py`, and the 7 viewer checks of
+  `tests/test_viewer.py`. Neither existing file was edited: their contracts (stream
+  addressing, interval correctness, the existing viewer controls and provenance) did not
+  change, and no call site needed adapting.
+- `ruff check` clean (exit 0) on the four changed or new Python files
+  (`ui/preview_worker.py`, `ui/viewer.py`, `ui/main_window.py`,
+  `tests/test_source_preview_async.py`).
+- The **first** run of that command was 1 failed / 21 passed: the stop check drove the
+  viewer's Stop *button*, which is created disabled and never enabled, so the click did
+  nothing. The check now calls `viewer.stop()` — the method the viewer-mode switch and
+  window shutdown actually call — and the dead button is recorded below rather than
+  enabled by this task. The run quoted above is the green one that followed.
+- Not run: the full suite, the desktop harness, any real film.
+- **Coordinator verification, independent of this file** (its own driver,
+  `/tmp/opencode/m19_verify/independent_preview.py`: 10 scenarios, 22 checks, its own
+  counters, real `ffmpeg` through whichever `ui` module currently holds the extractor
+  name, and file existence judged at the extractor's own `ve_preview_*` paths).
+  Measured **12/22 at `3a8a35a`** (exit 1) and **22/22 at `ce6c17b`** (exit 0, 6.72 s).
+  The failures it found before the change were exactly the assigned ones: the
+  extractor ran on the GUI thread with `answered=True` the instant the click returned
+  and the preview already attached and announced before the loop was pumped; three
+  clicks while busy started **3** FFmpeg passes; and a superseded, a cancelled and a
+  session-replaced request each left their owned file on disk, one of them still held
+  as the new session's `viewer.preview`. After the change it measures: no extraction on
+  the GUI thread, 4 heartbeat ticks in 209 loop turns with `preview is None` and no
+  status emitted, three clicks → **2** passes with the newest (audio) request's file
+  attached, obsolete owned files gone while the player is never pointed at them, the
+  file the player is showing surviving every discard path, and no
+  `stream-preview`/`relink-probe` thread alive after completion. Two of its checks
+  first failed for the harness's own reasons — waiting on the seam rather than on the
+  queued completion, and patching `ui.viewer` for a call that had moved — and were
+  corrected before the number above was taken.
+- The coordinator also confirmed both deferred findings are **pre-existing**, not
+  introduced here: the same disabled `stop_button` and the same
+  `errorChanged.connect(self._on_error)` with a one-parameter handler exist at
+  `3a8a35a:src/video_editor/ui/viewer.py:105-106,120,285`. Direct introspection in this
+  build reports `errorChanged` with `parameterCount() == 0` while `errorOccurred` has
+  **2** (`error`, `string`) — the signal that actually carries a backend error.
+
+**Deferred findings, recorded not fixed** (both pre-existing in `ui/viewer.py`, surfaced
+by the new tests): (1) `stop_button` is disabled at viewer.py:115-116 and
+`_update_buttons` never enables it, so the Stop control is dead in the interface and
+`SourceViewer.stop()` is reachable today only through the viewer-mode switch and window
+shutdown. (2) This PySide6 build declares `QMediaPlayer.errorChanged` with **no
+parameter** (`QMediaPlayer().metaObject()` prints `errorChanged()`), so the connection at
+viewer.py:130 to `_on_error(self, error)` raises
+`TypeError: SourceViewer._on_error() missing 1 required positional argument: 'error'` on
+every backend error — twice in the acceptance run's captured stderr — and the viewer's
+"Playback backend cannot play …" message never reaches the user.
+
+**Left open, by name.** (1) Worker stop/join generalisation is still TASK_22–22c: this
+thread is per-request and reaped on window close, but there is no "Cancel preview"
+affordance, so the token is set only by a switch, whole-file playback, stop, New/Open and
+close, and the parked-thread budget is untouched. (2) Preview-directory retention is still
+undefined: each pass still gets its own `tempfile.mkdtemp` (`out_dir=None`), so removing
+an obsolete **file** leaves an empty `ve_preview_*` directory behind, and a
+caller-supplied `out_dir` accumulates one name per request; a retention/pruning policy for
+these was outside this task's stated boundary. (3) These offscreen checks do **not**
+demonstrate perceptual playback quality — nobody has watched or listened to a stream
+preview on real hardware, and the fabricated files the ownership checks use are not
+playable media at all.
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
@@ -3243,10 +3391,12 @@ TASK_19's.
   checkpoint rather than widened to fit a run. Distinct from the current failure in the same
   script, which is the import pool's two parked threads against a 16-thread budget (see the
   thread-budget item above); at TASK_16 every process check in this script passes.
-- **Open: a GUI-thread subprocess scan.** `ui/viewer.py` builds a stream preview with a
-  synchronous `extract_stream_window(...)` sized to the whole stream (`end - origin`) on the
-  UI thread. Named in TASK_12 §6 item 6, still unresolved, assigned to the lifecycle group
-  (TASK_13) — measured navigation costs above are for the *worker-backed* paths only.
+- **Closed for the source preview by TASK_19: the GUI-thread subprocess scan.**
+  `ui/viewer.py` now submits `extract_stream_window(...)` to `ui/preview_worker.py` and
+  applies the answer on the window thread instead of running it on that thread, sized to
+  the whole stream (`end - origin`) as before. What remains of the item is the interval
+  itself (still the whole stream when its end is known) and the per-request `ve_preview_*`
+  directory, which still has no retention policy — see the TASK_19 record.
 - **Open: a float reaching the rational core dies late.**
   `render/plan.ceil_to_time_base(Fraction, float)` raises
   `AttributeError: 'float' object has no attribute 'numerator'`. The domain rule is exact
