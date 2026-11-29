@@ -1,9 +1,16 @@
-# TASK_34 — Provide a stale-safe transaction seam for proposed edits
+# TASK_34 — Capture and apply proposed edits through DocumentSession
 
-Prerequisite: TASK_33. Scope: project/document.py or thin document/controller API, tests and docs. No matching feature.
+Prerequisite: TASK_33. Scope: project/document.py and document-level tests.
 
-## Work
-Expose read-only immutable EditorDocument snapshot, stable IDs and exact mapping already implemented. A worker may compute a proposal from snapshot S; application accepts a standard DocumentCommand only if expected session epoch and snapshot/revision still match current. Use DocumentSession's existing validation and one undo entry; no second editing path, no preferred source and no persistent correspondence format. Choose conservative revision invalidation (including undo/redo/relink/New/open) instead of rebasing stale proposals. A trivial manual move/split demonstrates seam. Reuse bounded cancellable background primitives for future analysis; do not actually implement matcher.
+## Change
+
+Expose immutable EditorDocument snapshot with a session epoch and monotonically changing revision/token. Accept a proposed ordinary DocumentCommand only if both captured identity and revision still current, then apply through existing validation/history. Conservative invalidation for every edit/relink/undo/redo/New/Open, even equal snapshots. No matcher or correspondence storage.
 
 ## Acceptance
-Programmatic move/split uses same command boundary as GUI and undo restores all document state. Stale after edit/relink/undo/New or failure leaves document/history/dirty unchanged, even if other snapshot happens to compare equal. Valid proposal previews via same renderer. Document example with actual API code. Run document/commands/GUI tests.
+
+- Current move/split produces one existing undo entry and undo restores document; stale after edit/relink/undo/redo/session replacement (including equal snapshots) leaves history, document and dirty state unchanged.
+- Invalid command leaves same state and reports existing validation error.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_document_session.py tests/test_core_commands.py` and lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

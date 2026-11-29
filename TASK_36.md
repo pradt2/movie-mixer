@@ -1,9 +1,16 @@
-# TASK_36 — Verify recovery across an actual process crash
+# TASK_36 — Recover unsaved changes after actual process kill
 
-Prerequisite: TASK_35. Scope: end-to-end recovery test and minimal isolated fixes if demonstrated.
+Prerequisite: TASK_35b. Scope: synthetic subprocess recovery test; minimal in-scope fix only.
 
-## Work
-Create a subprocess-driven synthetic project test: save baseline project, make unsaved transaction, wait until actual autosave/recovery snapshot written via normal path, SIGKILL child (not graceful close), launch second process, detect recovery offer, choose restore, verify recovered document matches unsaved state while original saved project bytes unchanged. Include asset import-only and relink changes from TASK_10. Use isolated temp directory/cache; avoid production files. Test discard path and that autosave snapshot is not mistaken for normal saved baseline. Test timeout/failure reports child output.
+## Change
+
+Create tests/test_crash_recovery.py with child window in isolated temp project/cache. Save baseline, make unsaved edit, wait for actual timer/path recovery snapshot (explicit readiness marker, timeout and captured logs), SIGKILL child, reopen second process and choose Restore via actual UI. Use a cleanup finally block for children. No graceful close as substitute.
 
 ## Acceptance
-Successful restore and explicit normal saved original unchanged by byte comparison; repeated start/discard safe, no leftover child. Missing/corrupt recovery handles with actionable status. Run recovery/storage and GUI verification, report actual exit codes. If root cause broad, stop and request narrow corrective task; no general storage rewrite.
+
+- Restore recovered unsaved clip edit exactly; original saved file bytes unchanged and not mistaken for recovery; killed child and second process reaped.
+- Report actual exit status including expected SIGKILL; any timer/offer failure beyond narrow scope is BLOCKED.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_crash_recovery.py` and lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

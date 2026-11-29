@@ -8,14 +8,49 @@ All media assets and their streams are peers. No asset is inherently the referen
 
 ## Agent workflow — one task, one commit
 
-These instructions apply equally to the implementer and to any coordinating or
-reviewing agent. For the current batch, the assigned task's **Acceptance**
-section is the complete verification obligation, not a starting point for an
-additional audit. Preserve the existing product contracts.
+Each task is a separate assignment, a separate worker context and a separate
+commit. The task's **Acceptance** section defines the verification obligation;
+it is not an invitation to audit the rest of the system. The existing product
+contracts remain in force.
+
+### Coordinator (batch execution)
+
+Use one fresh subagent for each task, **strictly sequentially**. The local
+inference engine cannot efficiently service competing requests. Delegation is
+for context isolation, not parallel throughput.
+
+- Before dispatch, check HEAD, worktree cleanliness and the next assignment in
+  TASK_PLAN.md. Give the worker that task ID and instruct it to follow AGENTS.md.
+  Never launch multiple workers or ask a worker to delegate further.
+- After dispatch, wait for the worker to finish and become inactive. While it
+  runs, do not implement, investigate, run tests, review its evolving files,
+  launch another agent, or repeatedly poll. Use a blocking completion wait; if
+  the harness cannot wait without running concurrent requests, return control
+  and resume on completion. A timeout or interim message is not completion;
+  do not start a replacement while the first worker may still be running.
+- On completion, confirm the reported commit actually exists at HEAD, has the
+  previous HEAD as its sole parent, names the assigned task, and leaves a clean
+  worktree. Read the relevant diff, acceptance tests and progress entry. Check
+  that each behavioral claim has corresponding evidence and that tests assert
+  the promised result (including error paths), not merely that a command passed.
+  Do not rerun the worker's checks or carry out an independent implementation.
+- If evidence is missing or the commit is absent/wrong, resume the same worker
+  for the specific missing work if possible (or use one fresh worker), only
+  after confirming the first is inactive.
+  Never silently mark the task done, duplicate work or overwrite uncommitted
+  edits. A correction to the current task must amend its task commit if it exists and
+  has not been published; otherwise pause for reviewer direction. If blocked,
+  stop the batch and report the evidence. Only dispatch the next task after
+  the current task has a verified completion commit.
+
+### Implementer (one task)
+
+Do not spawn subagents, start the next task, or revise the roadmap.
 
 1. **Identify the boundary.** Read this file, TASK_PLAN.md for the next
    assignment, and that assignment. Inspect the named code and existing tests.
-   State the outcome and intended checks in a short progress update. Read
+   State the outcome and intended checks in a short progress update.
+   Paths named in a task include its explicitly named new test files. Read
    additional code only as needed to understand the change.
 2. **Implement the named change.** Prefer the smallest coherent change that
    preserves the existing behaviour outside the task. Reuse existing code and
@@ -36,7 +71,12 @@ additional audit. Preserve the existing product contracts.
    relax a contract or hide a failing test.
 4. **Verify once against the named acceptance.** Run the specified focused
    checks after the change and rerun an affected check only when needed to
-   establish that a relevant fix worked. Check lint on changed Python files.
+   establish that a relevant fix worked. Run ruff check on changed Python files.
+   Each acceptance item needs a specific assertion or explicit observed
+   measurement. A regression must distinguish the broken behavior from the
+   corrected behavior: for example nonzero subprocess exit with valid partial
+   stdout must test the error, not just empty stdout. Use existing
+   fixtures/barriers, not sleep-based races or a new harness unless named.
    A named test failure is not a pass; an already documented, unrelated
    failure remains visible. Do not run the full suite, extra suites, duplicate
    independent measurements, mutation experiments, repeated green runs or
@@ -44,11 +84,13 @@ additional audit. Preserve the existing product contracts.
    reviewer requests them. Full-suite and integration verification belong to
    the designated checkpoints. If an unexpected relevant failure cannot be
    resolved within scope, follow the blocker procedure instead of widening it.
-   The coordinator may inspect the diff, results and evidence, but must not
-   repeat a completed acceptance run just to confirm the implementer's run.
+
 5. **Finish.** Once acceptance is satisfied, append a brief entry to
-   docs/progress.md: change, checks/exit status (include counts, skips and
-   measured elapsed time when available), deferred findings, DONE. Update
+   docs/progress.md: change, numbered acceptance items and their corresponding
+   test node names or measurement/log references; checks/exit status (include
+   counts, skips and elapsed time when available), deferred findings, DONE.
+   Diagnostic tasks may explicitly report an observed red baseline as specified;
+   this is not evidence that the underlying product behavior passes. Update
    architecture/README only if their existing statements would be incorrect.
    Give a short completion update and **commit immediately**, with subject
    `TASK_<id>: <one outcome>` and a short body listing the acceptance checks
@@ -57,9 +99,9 @@ additional audit. Preserve the existing product contracts.
    Do not continue improving or checking a completed task. For a blocked task,
    record BLOCKED, commit the progress note (not a knowingly broken fix),
    preserve unfinished work separately, and wait for a reviewer; never mark it
-   complete. The coordinator follows the same rules when dispatching work.
+   complete. Return actual commit SHA and stop; the coordinator checks it.
 
-For tasks outside the lean pilot, follow their own stated acceptance criteria,
+Follow each task’s stated acceptance criteria,
 including explicitly scheduled full-suite and desktop checks. Do not run
 unrequested extra suites. A successful command with missing dependencies or
 skipped required cases is not evidence of those cases passing. For a
@@ -73,9 +115,10 @@ was superseded by TASK_12b onward. TASK_PLAN.md defines the order. Do not read
 old task instructions as additional requirements, revise the roadmap yourself
 or implement future work. Record unrelated defects rather than solving them.
 
-The lean pilot begins at TASK_17b. Execute only the currently assigned task;
-if asked to execute the batch, advance through its listed tasks individually
-with a commit between them and stop at the stated batch boundary for review.
+The pilot TASK_17b–19 is complete. Next assignment is TASK_19b. Execute only
+the currently assigned task; if assigned the batch, advance through the active
+sequence in TASK_PLAN.md one verified commit at a time. Stop on a blocked task
+or at the final human readiness gate.
 Preserve TASK_09–11 safety/document/audio behaviour and the picture contracts
 completed in TASK_12b–12n. The existing 18-versus-16 thread-budget failure
 belongs to TASK_22. Never overwrite or delete imported media, or overwrite an

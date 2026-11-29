@@ -1,9 +1,18 @@
-# TASK_21 — Make preview and decoration completion session-safe
+# TASK_21 — Make composition preview completion session-safe
 
-Prerequisite: TASK_20. Scope: PreviewController, ClipDecorations, their cache/playback callbacks.
+Prerequisite: TASK_20d. Scope: PreviewController and composition preview wiring.
 
-## Work
-Audit immutable requests, job IDs/epochs and generation gates. Apply the same simple ownership rule as TASK_20 to preview and thumbnail/waveform decorations: no old render, progress, failure, partial cache result or decoration may attach to a new snapshot/asset/session. Cancel/coalesce obsolete requests and preserve bounded queue limits, including superseded in-flight thumbnail/waveform requests deferred from TASK_17b/17b2. Check recorded asset identity at request, decode and acceptance. Delete only owned obsolete files, never user media. Retain conservative all-edit invalidation for now; selective cache invalidation comes later.
+## Change
+
+Keep one active/latest pending render; capture session/request identity and current snapshot before submission; check before decode and acceptance. Invalidate on all edits, relink, New/Open, mode/no source and cache hit. Gate progress/errors and successful attachment/cache publication; delete only obsolete owned output. Range-local reuse is 32c.
 
 ## Acceptance
-Deterministic delayed preview and decoration completions after relink, change track, New/Open, cache hit and no asset. Neither display, timeline nor current cache/pending work polluted. Correct request still completes and plays with existing controller. Test cancellation and coalesced work; run preview/cache/decorations tests.
+
+- Barrier delayed preview then edit/relink, replacement or cache hit: stale success/failure/progress cannot attach, pollute current cache or change status; superseded token is set.
+- Correct latest result plays; owned obsolete output is removed, current output survives.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_preview_generation.py tests/test_render_preview.py` and lint changed Python files.
+
+Create the focused regression file(s) named above if absent: `tests/test_preview_generation.py`.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

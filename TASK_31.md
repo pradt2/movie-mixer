@@ -1,9 +1,16 @@
-# TASK_31 — Key preview renders by the resolved content of their range
+# TASK_31 — Fingerprint resolved content rather than the entire project
 
-Prerequisite: TASK_30. Scope: render/cache.py fingerprint and tests; no eviction or player wiring changes.
+Prerequisite: TASK_30b. Scope: render/cache.py key only; no player/eviction wiring.
 
-## Work
-Fingerprint a canonical representation of the resolved range plan: output settings, exact global frame/sample indices, geometry scale, relevant clip/source mapping (including phase/preroll, fades/tempo whole-clip context), renderer semantics version, and explicit (asset ID, recorded + checked identity) pairs. Only ignore labels, link IDs, selection, distant edits and unused media when rendered content is provably unaffected. Include policy/format fields that affect output. Use conservative full-snapshot fallback if unsure. Do not map assets merely by sorted list of identity values. Version change invalidates old keys. Never reuse if participating asset changed/unavailable.
+## Change
+
+Canonical key includes resolved range, output settings, exact global frame/sample lattice, scale/geometry, renderer semantics version, relevant clip/source phase/preroll and whole-clip fade/tempo context, explicit asset ID plus recorded/checked identity pairs. Ignore labels/link IDs, selection, distant edits and unused assets only when provably irrelevant. Refuse changed/offline participating asset. Conservative full-snapshot fallback for uncertain cases.
 
 ## Acceptance
-Same range, distant edit and rename/link edit truly unaffected => same key; overlap, stack/mute/rate/fade/output settings/asset mapping/identity change => changed key or refusal. Swap two identity values across distinct asset IDs and verify different. Boundary/whole-clip-context changes that influence a retimed range invalidate. Partial range independent of unused offline asset. Decode small reference to prove safe reuse. Run cache and preview tests; no forced eviction yet.
+
+- Equal for genuinely distant edit, rename/link change and unused offline media. Changes or refusal for intersecting edits, stack/mute/rate/fade, geometry/output, boundary context, renderer version, identity and asset mapping; swap identities across IDs must differ.
+- Use explicit key tests rather than snapshot-equality assumptions.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_cache.py` and lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

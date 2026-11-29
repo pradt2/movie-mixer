@@ -1,9 +1,16 @@
-# TASK_26 — Plan video winners and audio level warnings by event sweep
+# TASK_26 — Sweep video boundaries instead of rescanning clips
 
-Prerequisite: TASK_25. Scope: render/plan.py hot planning paths only.
+Prerequisite: TASK_25b. Scope: render/plan.py video planning only.
 
-## Work
-Use sorted boundary events and active clips to select winner without rescanning all clips at every edge; expire end events before start events at equal times (half-open). Preserve exact global frame ownership and merge contiguous items as before, including quantised zero-length boundaries. Reuse track-priority index. For _peak_level, sweep audio boundaries and piecewise-linear gain/fade breakpoints instead of evaluating every item at every event; compare both sides of discontinuities where needed. If audio warning optimisation is not demonstrated by benchmark, leave it unchanged and document. Do not change graph generation or FFmpeg.
+## Change
+
+Use sorted start/end events and active winner ordered by track priority. End before start at ties; preserve exact global frame lattice, zero-length quantised boundaries and contiguous item merging. Keep independent simple old planner for test oracle, not a second production path.
 
 ## Acceptance
-Differential tests with brute force for random projects, equal endpoints, overlapping tracks, disabled/muted, fractional rates/fades, including zero-frame ranges. Compare complete resolved plan and warnings, not merely counts. Measure growth and operation counts for TASK_24 sizes. Run render-plan/core and picture-identity tests; old output semantics unchanged.
+
+- Seeded project differential compares full VideoItem sequence with independent brute-force plan, equal endpoints, gaps, stacked/disabled tracks, fractional rates and zero-frame ranges.
+- Picture-identity regression unchanged; report plan scaling against 24, including operation counts if available.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_plan.py tests/test_picture_identity.py` and lint changed Python files. Run `PYTHONPATH=src python scripts/diagnostics/project_scaling.py --section plan` once.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

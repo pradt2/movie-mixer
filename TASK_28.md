@@ -1,9 +1,15 @@
-# TASK_28 — Measure lossy-audio joins and late-range decode work
+# TASK_28 — Measure PCM and lossy-source join fidelity
 
-Prerequisite: TASK_27. Scope: diagnostic/acceptance tests only, no new render strategy.
+Prerequisite: TASK_27. Scope: diagnostic only, audio joins.
 
-## Work
-TASK_11 rebuilds each audio clip from its own start for each requested range. Use long synthetic source and a varied speech-like synthetic signal; compare decoded PCM single-pass vs joined ranges of AAC and AC3 material at rates 1, 25/24 and 24/25, including a fade and boundary. Measure sample counts, holes/priming, sample/RMS deviation and decoded extent/time of a short range near end. Record the earlier PCM reference and actual cost of picture path near end from TASK_12j. Separate codec seek/priming effects from tempo-state effects. Use fixtures that are independently verified to contain the intended signal.
+## Change
 
-## Acceptance / stop
-Provide reproducible small measurement table, expected sample positions and diagnostic test for both PCM and lossy inputs. Quantify the smallest practical error bound supported by measurement; do not change tests to fit unmeasured behaviour. Name the actual performance bottleneck and recommend a single bounded strategy for TASK_28b. Red lossy comparison is diagnostic, not permission to weaken PCM checks.
+Create scripts/diagnostics/audio_ranges.py and small independently checked varied synthetic signal fixture. Compare decoded output from single pass vs joined ranges at rates 1, 25/24 and 24/25 with a fade/boundary for PCM, AAC, AC3 input. Record sample counts, offsets/holes/priming, sample and RMS deviation; separate rate=1 codec effects from tempo-state effects. Do not change renderer or weaken PCM acceptance.
+
+## Acceptance
+
+- Reproducible table for codec/rate cases; positions independently known, sample counts and deviations reported. Quantify supported tolerance from evidence; red lossy comparison is a diagnostic result, not a pass of join correctness.
+
+Run `PYTHONPATH=src python scripts/diagnostics/audio_ranges.py --joins` once and `PYTHONPATH=src python -m pytest -q tests/test_render_audio_timing.py::test_a_retimed_clip_across_a_chunk_boundary_stays_within_tolerance`; lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

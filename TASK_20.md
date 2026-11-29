@@ -1,9 +1,18 @@
-# TASK_20 — Make still/source-step request scheduling race-free
+# TASK_20 — Synchronise the composition-still mailbox
 
-Prerequisite: TASK_19. Scope: StillWorker/StillController, SourceStepWorker/Controller and MainWindow._request_still. Do not redesign all preview workers.
+Prerequisite: TASK_19e. Scope: StillWorker request/take/cancellation in ui/render_worker.py.
 
-## Work
-Use a small synchronised latest-request mailbox (lock around take/replace; enqueue/wakeup coalesced). A request owns an immutable snapshot, session epoch, generation, asset identity and mode/clip ID. Cancel superseded expensive decode, deliver only valid current result; ignore stale failure as well as stale success. Increment generation on **every** request, including cache hit, and on edit, relink, New/Open, mode change, close and blank/no-source result. Adapt source-step accumulator preserving the intent to step N actual frames; do not simply drop increments. Cache never overrides an invalid identity. No new thread per click.
+## Change
+
+Use a small lock around publishing, taking and clearing the pending request and cancellation token. Do not hold it during decode or queued signal delivery. At most one active and one latest pending request; cancel superseded work, including a request cleared before launch. Leave UI result acceptance to 20b.
 
 ## Acceptance
-Deterministic barrier test interleaves take and replace; latest request is not erased. A -> B cached while A is in flight; B remains displayed. Rapid source steps, project cleared, edit/relink and mode switch under outstanding work; current image and verified PTS only, Mark controls safe. Worker has one active and bounded pending job, cancellation observed. Run framegrab, viewer and GUI preview tests.
+
+- Barrier interleaves worker take and concurrent replacement: newest request is not erased and cancelled work cannot monopolise the queue.
+- Flood requests while a fake decode is blocked; bounded pending state, active cancellation observed, releasing worker runs latest request only.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_still_mailbox.py` and lint changed Python files.
+
+Create the focused regression file(s) named above if absent: `tests/test_still_mailbox.py`.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

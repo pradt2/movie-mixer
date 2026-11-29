@@ -1,9 +1,18 @@
-# TASK_22b — Assemble deterministic window close and session shutdown
+# TASK_22b — Assemble nonblocking window shutdown
 
-Prerequisite: TASK_22. Scope: MainWindow shutdown order and owner wiring only.
+Prerequisite: TASK_22a7. Scope: MainWindow close path and session invalidation.
 
-## Work
-Use tested stop/join methods: reject new work and invalidate epochs, stop timers, cancel all job owners, wait for actual termination, release multimedia sources/players, clean owned cache, destroy QObjects while QApplication alive. If a worker is not yet stopped, defer close asynchronously with clear status and retry when terminal; do not destroy running QThread. Keep shutdown idempotent and avoid blocking GUI waiting for a Qt signal that requires its event loop. Ensure test fixture teardown exercises this production path instead of hiding failures by manually destroying live threads.
+## Change
+
+Use the recorded owner contracts. On first close request, invalidate session/generations, stop timers, reject new work, signal every owner before any join. If any owner has not stopped, defer close using a Qt timer and retry joins without pumping events or destroying objects. Repeated close is idempotent. After all stop, release players, then owned cache/files, then allow Qt teardown. New/Open invalidate and cancel obsolete jobs but do not permanently stop reusable owners.
 
 ## Acceptance
-Close during import, relink, source extraction, still/step, preview, export verification and decorations using deterministic barriers. All workers stopped/reaped, no late UI callback, owned cache removed after release. Slow termination defers close; second close safe. Run close/lifecycle focused GUI tests. No changes to render/edit semantics.
+
+- With fake owner barriers, closing signals all owners before waiting; slow owner prevents window destruction and timer-driven retry eventually closes. Repeated close safe.
+- Trace teardown: no late UI callback, no cache deletion before player release or owner join, no still-running owned worker destroyed. New/Open still permits fresh work.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_window_shutdown.py tests/test_document_session.py` and lint changed Python files.
+
+Create the focused regression file(s) named above if absent: `tests/test_window_shutdown.py`.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

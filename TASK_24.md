@@ -1,9 +1,16 @@
-# TASK_24 — Measure the long-project bottlenecks before optimising
+# TASK_24 — Baseline core and render-plan scaling
 
-Prerequisite: TASK_23. Benchmark and tests only; no optimisations.
+Prerequisite: TASK_23b. Scope: diagnostics only; no product changes.
 
-## Work
-Extend existing long_project_check with deterministic synthetic 2-hour projects of 1k, 5k and 10k clips (mixed rates, stacked tracks, overlaps across tracks) without encoding an entire film. Separate point/range query, plan build, cache fingerprint, timeline paint, worker latency and memory. Include a short actual FFmpeg render of many short audio clips and dense overlaps; measure graph input count/argument size. Include a short preview near end of long audio clip after TASK_11's from-clip-start processing; quantify work relative to returned window. Measure disk estimate vs actual short lossless output. Record reproducible commands, hardware/tool versions and actual values, and profile likely hot functions. Reuse fixtures rather than thousands of independent media files.
+## Change
 
-## Acceptance / stop
-Provide baseline table, profiling command/scripts, and simple brute-force oracle for later comparisons. Establish scaling with operation counts where possible, not fragile timing thresholds. Identify bottlenecks that are actually measured. No claims of speedup and no implementation of later tasks. If a later suggested optimisation is unnecessary, retain its correctness checks and report that fact.
+Create scripts/diagnostics/project_scaling.py with reproducible seeded two-hour projects of 1k, 5k and 10k clips, common synthetic assets, mixed rates and overlaps across tracks. Measure ID/point/interval queries, plan build, fingerprint and memory separately; report operation counts where easily available. Add simple independent linear reference queries in tests for later differential checks. Keep the benchmark reusable after later changes. Provide a simple --section selector for ids, queries, plan and audio-warnings (default all), preserving identical fixtures/settings.
+
+## Acceptance
+
+- Report per-size values, commands, environment/version and identified measured hot paths. Reference queries cover exact boundary/gap and track ordering on a small hand-checked fixture.
+- Do not assert machine-dependent speed thresholds or implement optimisations.
+
+Run `PYTHONPATH=src python scripts/diagnostics/project_scaling.py` and `PYTHONPATH=src python -m pytest -q tests/test_query_reference.py` (create it). Lint changed Python files; record baseline.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

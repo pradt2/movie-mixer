@@ -1,9 +1,16 @@
-# TASK_22c — Prove shutdown actually exits cleanly
+# TASK_22c — Prove repeated shutdown exits cleanly
 
-Prerequisite: TASK_22b. Scope: repeated subprocess-based verification.
+Prerequisite: TASK_22b2. Scope: verification-only lifecycle checkpoint.
 
-## Work
-Add short deterministic independent offscreen subprocess open/edit/close harness with per-process timeout, captured logs, and 20+ iterations. Exercise synthetic media and actual owner cleanup; record every exit code (not just pytest count). Run actual desktop if available, including close while preview/still/import/render in flight. Keep tests independent of global Qt teardown. Run full offscreen pytest and ruff once with logged outputs.
+## Change
+
+Create scripts/shutdown_check.py: at least 20 independent short subprocesses opening/editing/closing a synthetic project, covering active import/preview/still/render and other owners across iterations; per-process timeout, exit codes, logs and child-reap checks. Exercise actual window/owner code, not mock replacements. Run the existing long-project thread budget check once to settle the recorded 18 vs 16 failure. Full suite and lint once; optional actual desktop shutdown if available. No unrelated repairs; a red check stops the roadmap with reproducer/evidence.
 
 ## Acceptance
-No segfault, bus error, hang, running QThread destroyed or leaked child across repeated checks; green count with nonzero exit is NOT green. If a crash remains, minimise reproduction, identify owner/thread and request a narrow fix before proceeding (do not rewrite all workers). Record exact environment and any unverified real-desktop behaviour. No product edits unless a tiny independently proven regression.
+
+- Every subprocess exits zero, no timeout, leaked child, running-QThread destruction, bus error or segmentation fault; report individual exit codes.
+- Long-project check passes its existing thread budget (do not raise limit). Full pytest exit zero without required skips; ruff clean. Record environment and what remains unverified.
+
+Run `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python scripts/shutdown_check.py`, `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python scripts/long_project_check.py`, `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q` and `ruff check .` once each. Record logs/exit status; if red, BLOCKED.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

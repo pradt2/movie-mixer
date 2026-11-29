@@ -1,9 +1,18 @@
-# TASK_29 — Partition render pieces by actual graph budget
+# TASK_29 — Partition pieces by actual render graph budget
 
-Prerequisite: TASK_28c. Scope: _chunk_ranges and planning of pieces; no disk strategy changes.
+Prerequisite: TASK_28d. Scope: exporter _chunk_ranges and graph-budget preflight.
 
-## Work
-Partition at **global output frame boundaries**; map corresponding audio samples via exact lattice. Choose/test cuts based on actual planned items, active inputs, graph complexity and command byte length, not count of item ends. No zero-frame pieces. Rebuild candidate plan to verify it fits the configured hard budget before using it. A long overlapping set may exceed budget even in a single frame; refuse with actionable diagnostic (do not silently drop a stream), rather than invent staged mixing this task. Keep progress and phase semantics from earlier tasks.
+## Change
+
+Choose piece cuts on global output frame boundaries using exact corresponding sample lattice. Verify actual candidate plan and command budgets (items, active inputs, graph and argv bytes) before accepting piece. Use existing configured limits or explicit justified conservative limits; no zero-frame pieces. Refuse overlap that cannot fit even one frame, never drop streams. Join behavior verification is 29b.
 
 ## Acceptance
-Synthetic stress: 100+ edits, short audio cut boundaries, many simultaneous audio tracks, long crossing clips, fractional rates, zero-frame candidate, maximum argument budget. Each accepted piece satisfies limits and pieces cover exactly original output indices; impossible overlap refuses. Forced chunks decoded against single pass near joins (audio samples and picture identities), no extra priming or holes. Run chunk/render tests. Record graph budgets and measured process count.
+
+- Synthetic 100+ edits, dense simultaneous tracks, crossing clips, fractional rates, short audio boundaries, zero-frame candidate and argv budget: every accepted piece fits all budgets and exact full index coverage.
+- Impossible overlap or byte budget produces actionable refusal before rendering; record counts/limits.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_chunk_budget.py tests/test_render_exporter.py` and lint changed Python files.
+
+Create the focused regression file(s) named above if absent: `tests/test_chunk_budget.py`.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

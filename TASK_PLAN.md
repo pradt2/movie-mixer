@@ -3,23 +3,27 @@
 Starting code: `52f586e9e14dfed721460eaf14fee539c5e853d0`.
 TASK_00–08 originally delivered the manual editor, TASK_09–11 were reported complete, and TASK_12 was deliberately paused with ten failing picture-identity tests. Preserve their code and documentation unless an assigned correction requires changes. The old TASK_13–15 are superseded by this sequence; their exact original specifications remain in Git history at `378d1ea`. This plan changes no implementation and adds no features beyond the original readiness goal.
 
-Read AGENTS.md and only the next assigned task. Complete its named acceptance and
-commit before advancing; a blocked task needs reviewer attention. A review
-does not entail rerunning a completed verification. Diagnostic-only tasks
-may report a named red baseline, as expressly specified. The current lean
-pilot covers TASK_17b, 17b2, 17c, 18, 18b and 19. If assigned the batch, work
-through it sequentially, making one task commit per milestone, then pause
-before TASK_20 for reviewer feedback. No unrequested full-suite runs or
-independent verification during the pilot; the existing TASK_22c checkpoint
-still owns integrated lifecycle verification. The tracker is the commit log
-and docs/progress.md; do not revise this plan after each task.
+Read AGENTS.md and only the next assigned task. TASK_17b–19's pilot is
+complete at `ac3d852bdb0c5bb77d5d3673d083c703ca066d78`. This revision extends the
+one-task/one-commit method to every remaining assignment; serial delegation
+and evidence-linked acceptance are mandatory. The new suffixes are ordered
+by the list below, not numeric sorting. Earlier completed task files are
+historical specifications and do not impose new obligations.
 
-| Group | Original scope | Current sequence (in order) | Exit criterion |
+Start at TASK_19b (small corrections to known pilot findings). Group B's
+lifecycle checkpoint is TASK_22c; Group D's CI and final verification belong
+to TASK_35b and TASK_37 respectively. Diagnostic tasks may explicitly report
+red baseline measurements; do not weaken contracts. Stop on BLOCKED for
+reviewer decision. The tracker is the commit log and docs/progress.md;
+do not revise this plan as tasks finish.
+
+| Group | Scope | Current sequence (in order) | Exit criterion |
 |---|---|---|---|
-| A | Unfinished TASK_12 | 12b, 12c, 12d, 12e, 12f, 12g, 12h, 12i, 12j, 12k, 12l, 12m, 12n | Truthful, testable picture and source navigation; full picture checkpoint |
-| B | Former TASK_13 | 13, 14, 15, 16, 17, 17b, 17b2, 17c, 18, 18b, 19, 20, 21, 22, 22b, 22c, 23 | Bounded cancellable jobs; session isolation; clean repeated shutdown; monotonic progress |
-| C | Former TASK_14 | 24, 25, 26, 27, 28, 28b, 28c, 29, 30, 31, 32 | Measured scaling and bounded resource policy; verified joins; range-local safe cache |
-| D | Former TASK_15 | 33, 34, 35, 36, 37 | Smaller orchestration boundary, stale-safe edit seam, CI/recovery and human approval |
+| A | Unfinished TASK_12 (complete) | 12b–12n | Truthful picture and source navigation |
+| B (complete pilot) | Former TASK_13 | 13–17, 17b, 17b2, 17c, 18, 18b, 19 | Bounded media primitives and individual jobs |
+| B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
+| C | Former TASK_14 | 24, 24a, 24b, 25, 25b, 26, 26b, 27, 28, 28a, 28b, 28b2, 28c, 28d, 29, 29b, 30, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
+| D | Former TASK_15 | 33, 34, 34b, 35, 35b, 36, 36b, 36c, 37, 37b, 37c | Small orchestration seam, stale-safe edit proposals, recovery and human approval |
 
 ## Reviewer decisions carried across the assignments
 
@@ -60,41 +64,88 @@ and docs/progress.md; do not revise this plan after each task.
 - [TASK_17c.md](TASK_17c.md) — Make source-window extraction cancellable
 - [TASK_18.md](TASK_18.md) — Pass cancellation to a relink probe
 - [TASK_18b.md](TASK_18b.md) — Relink without blocking the window
-- [TASK_19.md](TASK_19.md) — Extract the selected-stream preview off the GUI thread **(pilot ends here)**
-- [TASK_20.md](TASK_20.md) — Make still/source-step request scheduling race-free
-- [TASK_21.md](TASK_21.md) — Make preview and decoration completion session-safe
-- [TASK_22.md](TASK_22.md) — Give every worker a reliable, explicit stop/join contract
-- [TASK_22b.md](TASK_22b.md) — Assemble deterministic window close and session shutdown
-- [TASK_22c.md](TASK_22c.md) — Prove shutdown actually exits cleanly
-- [TASK_23.md](TASK_23.md) — Make render progress monotonic and meaningful
+- [TASK_19.md](TASK_19.md) — Extract selected-stream preview off the GUI thread (pilot complete)
+
+**Active remainder (start here):**
+
+### B — Remaining media jobs and lifecycle
+
+- [TASK_19b.md](TASK_19b.md) — Reject an incomplete thumbnail decode
+- [TASK_19c.md](TASK_19c.md) — Make the visible Source Viewer Stop button work
+- [TASK_19d.md](TASK_19d.md) — Connect playback errors to the correct Qt signal
+- [TASK_19e.md](TASK_19e.md) — Release owned selected-stream extraction directories
+- [TASK_20.md](TASK_20.md) — Synchronise the composition-still mailbox
+- [TASK_20b.md](TASK_20b.md) — Gate composition stills by the current request
+- [TASK_20c.md](TASK_20c.md) — Synchronise source-step requests
+- [TASK_20d.md](TASK_20d.md) — Gate source-step image and marking state
+- [TASK_21.md](TASK_21.md) — Make composition preview completion session-safe
+- [TASK_21b.md](TASK_21b.md) — Make decoration requests and completions session-safe
+- [TASK_21c.md](TASK_21c.md) — Cancel the remaining picture capability probe
+- [TASK_21d.md](TASK_21d.md) — Bound command-line media diagnostics
+- [TASK_22.md](TASK_22.md) — Give ImportController an explicit stop/join contract
+- [TASK_22a1.md](TASK_22a1.md) — Give RenderController an explicit stop/join contract
+- [TASK_22a2.md](TASK_22a2.md) — Give PreviewController an explicit stop/join contract
+- [TASK_22a3.md](TASK_22a3.md) — Give StillController an explicit stop/join contract
+- [TASK_22a4.md](TASK_22a4.md) — Give SourceStepController an explicit stop/join contract
+- [TASK_22a5.md](TASK_22a5.md) — Give RelinkController an explicit stop/join contract
+- [TASK_22a6.md](TASK_22a6.md) — Give StreamPreviewController an explicit stop/join contract
+- [TASK_22a7.md](TASK_22a7.md) — Give ClipDecorations an explicit stop/join contract
+- [TASK_22b.md](TASK_22b.md) — Assemble nonblocking window shutdown
+- [TASK_22b2.md](TASK_22b2.md) — Exercise window close against real owner wiring
+- [TASK_22c.md](TASK_22c.md) — Prove repeated shutdown exits cleanly
+- [TASK_23.md](TASK_23.md) — Make render progress monotonic until publication
+- [TASK_23b.md](TASK_23b.md) — Report truthful render progress in the window
 
 ### C — Scalability and cache safety
 
-- [TASK_24.md](TASK_24.md) — Measure the long-project bottlenecks before optimising
-- [TASK_25.md](TASK_25.md) — Index immutable snapshots for ID and interval queries
-- [TASK_26.md](TASK_26.md) — Plan video winners and audio level warnings by event sweep
-- [TASK_27.md](TASK_27.md) — Stop mixing one full-duration padded buffer per audio clip
-- [TASK_28.md](TASK_28.md) — Measure lossy-audio joins and late-range decode work
-- [TASK_28b.md](TASK_28b.md) — Avoid repeatedly processing whole audio clips for short ranges
-- [TASK_28c.md](TASK_28c.md) — Verify bounded picture-range decoding near a film's end
-- [TASK_29.md](TASK_29.md) — Partition render pieces by actual graph budget
-- [TASK_30.md](TASK_30.md) — Give lossless staging a bounded, honest disk policy
-- [TASK_31.md](TASK_31.md) — Key preview renders by the resolved content of their range
-- [TASK_32.md](TASK_32.md) — Pin in-use cache files and reuse unchanged stills/previews safely
+- [TASK_24.md](TASK_24.md) — Baseline core and render-plan scaling
+- [TASK_24a.md](TASK_24a.md) — Baseline timeline paint and job latency
+- [TASK_24b.md](TASK_24b.md) — Baseline dense audio graph work
+- [TASK_25.md](TASK_25.md) — Index stable IDs within immutable snapshots
+- [TASK_25b.md](TASK_25b.md) — Index half-open timeline queries
+- [TASK_26.md](TASK_26.md) — Sweep video boundaries instead of rescanning clips
+- [TASK_26b.md](TASK_26b.md) — Sweep audio warning breakpoints if measured useful
+- [TASK_27.md](TASK_27.md) — Assemble audio from range-local track streams
+- [TASK_28.md](TASK_28.md) — Measure PCM and lossy-source join fidelity
+- [TASK_28a.md](TASK_28a.md) — Measure late-range audio work
+- [TASK_28b.md](TASK_28b.md) — Reuse contiguous processed audio within one render job
+- [TASK_28b2.md](TASK_28b2.md) — Bound independent late audio previews
+- [TASK_28c.md](TASK_28c.md) — Measure late picture and still work
+- [TASK_28d.md](TASK_28d.md) — Bound excessive picture-range work or refuse honestly
+- [TASK_29.md](TASK_29.md) — Partition pieces by actual render graph budget
+- [TASK_29b.md](TASK_29b.md) — Verify forced graph-budget chunk joins
+- [TASK_30.md](TASK_30.md) — Estimate lossless staging and reserve capacity
+- [TASK_30b.md](TASK_30b.md) — Refuse insufficient staging space and clean up ENOSPC
+- [TASK_31.md](TASK_31.md) — Fingerprint resolved content rather than the entire project
+- [TASK_31b.md](TASK_31b.md) — Prove range-local cache reuse against decoded output
+- [TASK_32.md](TASK_32.md) — Give PreviewCache bounded pin-aware eviction
+- [TASK_32b.md](TASK_32b.md) — Pin composition preview through player lifetime
+- [TASK_32c.md](TASK_32c.md) — Reuse composition previews after unaffected edits
+- [TASK_32d.md](TASK_32d.md) — Reuse unchanged composition stills safely
 
 ### D — Architecture and acceptance
 
-- [TASK_33.md](TASK_33.md) — Extract one cohesive preview/inspection coordinator from MainWindow
-- [TASK_34.md](TASK_34.md) — Provide a stale-safe transaction seam for proposed edits
-- [TASK_35.md](TASK_35.md) — Reproducible Linux CI and verification commands
-- [TASK_36.md](TASK_36.md) — Verify recovery across an actual process crash
-- [TASK_37.md](TASK_37.md) — Final manual-editor readiness gate (before assisted matching)
+- [TASK_33.md](TASK_33.md) — Extract composition preview request coordination
+- [TASK_34.md](TASK_34.md) — Capture and apply proposed edits through DocumentSession
+- [TASK_34b.md](TASK_34b.md) — Demonstrate the proposal seam with the actual renderer
+- [TASK_35.md](TASK_35.md) — Define reproducible Linux verification in CI
+- [TASK_35b.md](TASK_35b.md) — Verify the documented continuous-integration commands
+- [TASK_36.md](TASK_36.md) — Recover unsaved changes after actual process kill
+- [TASK_36b.md](TASK_36b.md) — Recover unsaved import and relink transactions
+- [TASK_36c.md](TASK_36c.md) — Handle discard and invalid recovery snapshots
+- [TASK_37.md](TASK_37.md) — Run the final automated manual-editor gate
+- [TASK_37b.md](TASK_37b.md) — Compare final scaling against the measured baseline
+- [TASK_37c.md](TASK_37c.md) — Prepare and conduct the human real-film readiness gate
 
-**Pilot starting assignment:** TASK_17b.md. Group A and TASK_13–17 are
-complete at `e860494` (1,021 pytest passes reported). See docs/progress.md
-for the full verification record. The known red long-project thread-budget
-check (18 vs 16 OS threads) belongs to TASK_22, as does the import-worker
-stop/join contract. Decoration supersession is explicitly deferred to
-TASK_21. Remaining capability/diagnostics subprocess sites are recorded
-for later assignment, outside this pilot. Do not investigate those as
-part of the pilot.
+## Execution notes
+
+- The known thumbnail partial-success error, disabled Stop button, SourceViewer
+  error signal and temporary extraction-directory ownership get independent
+  corrections (19b–19e). Do not reopen completed pilot tasks.
+- The known red thread-budget check (18 vs 16) is retained at 22c; import
+  worker stop/join belongs to 22. Owner contracts precede window teardown.
+- Later optimisations depend on measured baselines; if already bounded or not
+  a measured bottleneck, retain the behavior and provide the named evidence.
+  Refusal of an expensive workload is explicitly allowed where accurate,
+  bounded processing is not established. No unproven shortcut to media correctness.
+- TASK_37c is a human gate; no assisted matching until human acceptance.

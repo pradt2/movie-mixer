@@ -1,0 +1,18 @@
+# TASK_30b — Refuse insufficient staging space and clean up ENOSPC
+
+Prerequisite: TASK_30. Scope: exporter disk policy and publication failure handling.
+
+## Change
+
+Use 30 estimate before staging and between pieces; check free space on actual staging and destination filesystems. Handle exhausted disk with actionable diagnostic, cleanup all owned intermediate/slice files and preserve existing destination. Safe refusal is the chosen policy; do not add streaming or change codec/join behavior. Record practical future strategy if needed.
+
+## Acceptance
+
+- Fake insufficient budgets before start and between pieces, plus simulated ENOSPC: refusal/failure before publication, original destination identical, owned files gone.
+- Short real forced-chunk render with adequate capacity decodes with unchanged frame/sample counts.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_disk_policy.py tests/test_render_exporter.py` and lint changed Python files.
+
+Create the focused regression file(s) named above if absent: `tests/test_disk_policy.py`.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

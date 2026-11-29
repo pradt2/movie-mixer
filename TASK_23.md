@@ -1,9 +1,16 @@
-# TASK_23 — Make render progress monotonic and meaningful
+# TASK_23 — Make render progress monotonic until publication
 
-Prerequisite: TASK_22c. Scope: progress mapping in exporter and consumer display. Do not change chunk partitioning.
+Prerequisite: TASK_22c. Scope: exporter progress accounting only.
 
-## Work
-Assign deterministic phase weights for input/checking, chunk render (duration weighted), join and verification/publication, or use explicit phase labels with monotonic overall progress. Reserve 100% for successful validation and publication; encoder reaching end is not success. Clamp duplicate/backward FFmpeg timestamps and never report completed on cancelled/failed run. Ensure single pass and short range behave similarly. Callback remains responsive on silent subprocess through TASK_13/16.
+## Change
+
+Normalize progress by work/range length across pieces and join/verification; clamp and retain high-water mark. Only successful final verification and publication may emit 1.0. Missing, duplicate and backward input, failure or cancellation must not imply completion. No graph changes.
 
 ## Acceptance
-Fake sequence of progress timestamps and phases including short/long pieces, missing progress, duplicate/backward values, join, failed validation and cancellation. Assert in [0,1], never decreases, no 1 before successful publish. Real forced-chunk export and GUI status smoke test. Run progress/export tests.
+
+- Fake progress sequence with unequal pieces, missing/duplicate/backward timestamps, join and validation: values in [0,1], nondecreasing, correctly weighted, no 1 before publication.
+- Failure/cancellation before publication never reaches 1; successful real forced-chunk render ends at 1.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_exporter.py tests/test_render_cancellation.py` and lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

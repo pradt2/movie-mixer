@@ -1,9 +1,16 @@
-# TASK_32 — Pin in-use cache files and reuse unchanged stills/previews safely
+# TASK_32 — Give PreviewCache bounded pin-aware eviction
 
-Prerequisite: TASK_31. Scope: PreviewCache/FrameCache and UI cache lifecycle.
+Prerequisite: TASK_31b. Scope: render/cache.py cache bookkeeping only.
 
-## Work
-Implement explicit acquire/release pin for active playback and in-progress owned files; eviction excludes pinned entries, bounded unpinned LRU, budget refusal if all pinned. Release pins on replacement/close after player releases file. Use relevant-plan fingerprints for selective invalidation rather than drop all stills on every edit; still generation/epoch gates from TASK_20 remain active, and identity is checked again before use. Conservatively invalidate anything not proven equivalent. Cache ownership must not remove user files; cleanup tied to actual worker/player lifetime.
+## Change
+
+Add explicit acquire/release for active and in-progress cache entries, bounded unpinned LRU. Never evict pinned/in-progress files; refuse budget overflow when every candidate pinned. Idempotent release/clear respects ownership and cannot remove user files. Keep existing clients compatible until 32b; no Qt changes.
 
 ## Acceptance
-Small budget tests with active playback, concurrent render and eviction; active file survives until release then evictable, non-cache files untouched, bounded state. Distant edit can reuse preview/still; overlapping edit/relink changes key; late old completion never overrides newest. Exercise undo/redo and cache hit during request. Run cache/GUI preview tests and close scenario.
+
+- Small budgets: pinned and in-progress entries survive competing allocations, refusal when all pinned, release makes entry evictable and bounds state.
+- Non-cache sentinel survives clear/evict, duplicate release safe, failed allocation leaves no owned debris.
+
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_cache.py` and lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

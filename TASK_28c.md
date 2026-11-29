@@ -1,9 +1,15 @@
-# TASK_28c — Verify bounded picture-range decoding near a film's end
+# TASK_28c — Measure late picture and still work
 
-Prerequisite: TASK_28b. Scope: picture decode work only; don't alter the sampling contract.
+Prerequisite: TASK_28b2. Scope: diagnostics only; no sampling contract changes.
 
-## Work
-Measure TASK_12j's phase-stable render and still on a long synthetic source with ordinary and long GOP, at far-apart seeks. If the verified fast path is already bounded, only add performance evidence/regression checks. Otherwise optimise only selecting a legal preceding frame and bounded preroll while restoring the same clip/global phase (TASK_12j). Use the decoded index; if sparse VFR/history cannot prove safe bounded selection, report explicit slow fallback/refusal rather than silently decoding whole film or picking wrong frame. No new storage scheme or rendering semantics.
+## Change
+
+Extend existing picture diagnostics with long synthetic ordinary/long-GOP sources and VFR edge. At distant seeks measure actual decode/read extent, process count and time for render range and still, not just runtime. Compare identities with whole/short reference at exact global frame indices and legal/tail boundaries.
 
 ## Acceptance
-Same identities as whole/short reference at exact global indices, legal clipped bounds and known tail behaviour; seek near end does not repeatedly decode the entire film, quantified using subprocess/read measurements. Test real long-GOP fixture and VFR edge. Report measured time, bounds and fallback limits, no GUI-thread scans. Run picture/framegrab tests.
+
+- Record repeatable early/late measurement and identity comparisons. Say which existing paths are bounded, which require fallback/refusal and why. Red identity comparison is diagnostic and blocks optimisation without reviewer direction.
+
+Create and run `PYTHONPATH=src python scripts/diagnostics/picture_ranges.py` once; lint changed Python files.
+
+Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.
