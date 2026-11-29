@@ -6611,6 +6611,108 @@ unchanged 16) and the full-suite exit (2 failed / 15 errors, then SIGSEGV with c
 No product or test file was changed to turn either one green and none will be without a reviewer
 decision. `scripts/shutdown_check.py` is committed as the verification tool this checkpoint created.
 
+### TASK_22c follow-up 1 — harness owner contract — DONE
+
+**Boundary and cause.** Reviewer decision on TASK_22c item 2b: repair the harness, change no product
+code. `tests/test_import_session_isolation.py::FakeImportController` (line 124 before this change) was
+still the pre-TASK_22 double — `import_paths`, `cancel_all`, `pending_count`, `capacity` — while
+`MainWindow._begin_window_shutdown` calls `request_stop()` (`src/video_editor/ui/main_window.py:3362`)
+and then `join(SHUTDOWN_JOIN_MS)` (`:3365`) on all eight owners. Every case in that file therefore
+raised `AttributeError` at its close and left its window open for `tests/conftest.py`'s session
+fixture to meet a second time.
+
+**Change 1 — `tests/test_import_session_isolation.py` (the fake, plus two checks).**
+`FakeImportController` now carries the owner pair and the `stopping` property, matching the contract
+recorded under "## TASK_22":
+
+- `request_stop()`: one-way flag, idempotent, never waits, and it puts every live job through the
+  fake's own cancel path — the new `_finish`, which is what `cancel_all`'s `report_on_cancel` and the
+  test's `deliver` already used — landing it once as `CANCELLED_MESSAGE` on the calling thread, so
+  afterwards `pending_count()` is 0 and each accepted job has exactly one terminal state.
+- `join(timeout_ms)`: `ValueError` for a non-int, a `bool` or a negative value, in the same wording as
+  the real `ImportController.join`; implies `request_stop()`; answers `True` only while it owns no
+  live job. A stop that stopped nothing would therefore leave the window's close **deferred**, and the
+  two named checks would report a failure rather than pass quietly.
+- `import_paths` after the stop returns `ImportSubmission((), tuple(requested))` — every path refused
+  by name, no job created and nothing to answer.
+- `_finish` is factored out of `deliver`, and `deliver` stays callable after a cancellation on
+  purpose: putting a late success/failure/cancel report into the file is what this file exists to do.
+- Two existing checks were strengthened, not relaxed:
+  `test_closing_the_window_ends_the_session_so_a_late_import_publishes_nothing` now asserts
+  `win._shutdown_preview() is True`, `fake.stopping is True`, `fake.pending_count() == 0` and
+  `fake.outcomes_of(old_job) == ["cancelled"]` before the late report is placed;
+  `test_the_epoch_moves_at_new_open_and_close_and_nowhere_else` asserts the shutdown answer is `True`
+  and that the owner is left stopped with nothing live. Nothing was skipped, xfailed or removed.
+
+**Change 2 — `tests/conftest.py` (the session teardown is honest about the bool).**
+`_no_window_outlives_the_session` reads `_shutdown_preview()`'s answer instead of discarding it. The
+order is unchanged (cancel a running render → `_shutdown_preview()` → `close()` → `shutdown_all()` →
+`deleteLater()`/`processEvents()` → `gc.collect()`), but a window whose shutdown answers `False` is
+not closed, not scheduled for deletion and not counted as released: it is collected together with its
+`_shutdown_outstanding` owner names, the other windows are still shut down first so one bad window
+cannot abandon the rest into Qt's exit teardown, and the fixture then raises `RuntimeError` naming
+that window and those owners. Consequence for the checkpoint: a test that leaves a window in a
+legitimately deferred shutdown at session end now surfaces as that fixture error instead of being
+closed over.
+
+**Red baseline, captured before any edit.** `PYTHONPATH=src QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q tests/test_import_session_isolation.py` → **2 failed, 13 passed,
+15 errors in 5.98 s**, exit **134** (the process then aborted, core dumped, after printing
+`QThread: Destroyed while thread '' is still running`); 0 skipped. All 15 cases error at teardown, at
+the fixture's own `win.close()` (`tests/test_import_session_isolation.py:238`), and the two named
+cases also fail in the call:
+
+```
+test_closing_the_window_ends_the_session_so_a_late_import_publishes_nothing  (…:470)
+E   AttributeError: 'FakeImportController' object has no attribute 'request_stop'
+src/video_editor/ui/main_window.py:3362: AttributeError
+
+test_the_epoch_moves_at_new_open_and_close_and_nowhere_else                  (…:499)
+E   AttributeError: 'FakeImportController' object has no attribute 'request_stop'
+src/video_editor/ui/main_window.py:3362: AttributeError
+```
+
+and their teardown passes reach the same object missing `join` at `src/video_editor/ui/main_window.py:3365`.
+
+**Acceptance and evidence** (each named command run once; `.venv/bin/python` 3.14.10, pytest 9.2.0,
+ruff 0.17.6, `QT_QPA_PLATFORM=offscreen`; **0 skips in every run**, so nothing was excused):
+
+1. `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+   tests/test_import_session_isolation.py` → **15 passed / 0 failed / 0 errors / 0 skipped in 5.24 s,
+   exit 0**, process exited normally. Both named nodes pass —
+   `test_closing_the_window_ends_the_session_so_a_late_import_publishes_nothing`,
+   `test_the_epoch_moves_at_new_open_and_close_and_nowhere_else` — and no teardown cascade remains in
+   the file.
+2. `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_import_stop.py
+   tests/test_window_shutdown.py` → **24 passed / 0 failed / 0 skipped in 10.91 s** (24 collected: the
+   file's 5 and 12 checks, the latter parametrised to 19). Run once more only to capture the exit
+   status the first run's redirect had masked: **24 passed in 10.78 s, exit 0**. Neither file was
+   edited, so the real owner contract and the real-window shutdown checks are the same checks as at
+   TASK_22/22b/22c.
+3. `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_imports.py
+   tests/test_media_bin.py` → **6 passed / 0 failed / 0 skipped in 7.03 s, exit 0** (2 + 4 cases):
+   ordinary GUI and import teardown still releases its windows under the changed fixture.
+4. `.venv/bin/python -m ruff check tests/test_import_session_isolation.py tests/conftest.py` →
+   **All checks passed!, exit 0**.
+
+**Not run** (the checkpoint owns them): the full suite, `scripts/long_project_check.py`,
+`scripts/shutdown_check.py`, any other test file and the desktop scripts. TASK_22c's thread-budget red
+(20 against 16) and the exit-time abort are untouched here and stay open.
+
+**Deferred findings (recorded, not investigated or fixed).**
+
+1. The exit-time abort item is independent of this harness gap: the red baseline above aborted with a
+   core dump (`QThread: Destroyed while thread '' is still running`, exit 134) from one file alone —
+   the same "session fixture raised inside its loop over `topLevelWidgets()`" sequence TASK_22c
+   recorded at suite level, but a different signal than the suite's SIGSEGV. The same file now exits
+   0, so this trigger is gone while the item itself remains open.
+2. `tests/test_import_session_isolation.py`'s fake and `media/importer.py::ImportController` are now
+   two independent statements of the same owner contract, with nothing mechanical tying them together;
+   a future change to the real `request_stop`/`join` semantics can still drift from the fake unnoticed
+   (this is how this defect arrived). No existing task covers that.
+
+DONE
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

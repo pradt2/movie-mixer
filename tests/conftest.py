@@ -61,18 +61,29 @@ def _no_window_outlives_the_session(qapp_instance):
     printed first, while every individual test in it was clean on its own).
     Collecting here destroys the windows while ``QApplication`` is still alive and
     in control, which is also the order a real quit produces.
+
+    The shutdown answer is part of the contract, not decoration. ``False`` means an
+    owner of that window is still winding down, so its retry timer is the only thing
+    releasing its Qt objects: closing or deleting that window here would destroy them
+    while its worker still runs, and counting it as released would hide exactly the
+    mistake the TASK_22 owner pair exists to prevent. Such a window is left open and
+    named in the error this fixture then raises. Other windows are still shut down
+    first, so one bad window cannot abandon the rest into Qt's exit teardown.
     """
     yield
     from video_editor.ui.decorations import shutdown_all
 
+    unreleased: list[tuple[object, tuple[str, ...]]] = []
     for widget in list(qapp_instance.topLevelWidgets()):
         renderer = getattr(widget, "render_controller", None)
         if renderer is not None and getattr(renderer, "running", False):
             renderer.cancel()
             renderer.wait_finished(5_000)
         shutdown = getattr(widget, "_shutdown_preview", None)
-        if callable(shutdown):  # stops worker threads and frees owned cache files
-            shutdown()
+        if callable(shutdown) and not shutdown():  # stops workers, frees owned cache files
+            owners = tuple(getattr(widget, "_shutdown_outstanding", ()))
+            unreleased.append((widget, owners))
+            continue  # not released: it must not be closed or deleted here
         if widget.isWindow():
             widget.close()
     shutdown_all()
@@ -80,8 +91,20 @@ def _no_window_outlives_the_session(qapp_instance):
     # stay alive, and then die during Qt's own exit teardown in an order that
     # aborts the process. Scheduling the deletion and letting the event loop
     # perform it kills them here, while `QApplication` is still in charge.
+    # `unreleased` holds the Python wrappers of the windows that were not released, so
+    # the identity used here is still the one `topLevelWidgets()` answers with below.
+    still_owned = {id(widget) for widget, _owners in unreleased}
     for widget in list(qapp_instance.topLevelWidgets()):
+        if id(widget) in still_owned:
+            continue  # a window whose workers are live is never scheduled for deletion
         widget.deleteLater()
     for _ in range(5):
         qapp_instance.processEvents()
     gc.collect()
+    if unreleased:
+        described = "; ".join(
+            f"{type(widget).__name__} at 0x{id(widget):x} still winding down: "
+            f"{list(outstanding) or ['no owner named']}"
+            for widget, outstanding in unreleased
+        )
+        raise RuntimeError(f"window shutdown did not complete, so it was left live: {described}")

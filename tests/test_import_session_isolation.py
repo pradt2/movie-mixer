@@ -10,8 +10,9 @@ How a late completion is delivered
 ----------------------------------
 ``MediaBinController.importer`` is replaced by :class:`FakeImportController`, which
 implements what the bin calls (``import_paths``, ``cancel_all``, ``pending_count``,
-``capacity``) and nothing else: no threads, no processes. A job answers only when
-the test calls :meth:`FakeImportController.deliver`, which is the same entry point
+``capacity``) plus the owner contract a window's close path calls (``request_stop``,
+``join``, ``stopping``), and nothing else: no threads, no processes. A job answers
+only when the test calls :meth:`FakeImportController.deliver`, which is the same entry point
 a real worker uses (``MediaBinController._worker_finished``, the ``on_finished``
 callback the real controller is built with); on the test thread that *is* the UI
 thread, which is where a Qt queued connection delivers a real worker's completion.
@@ -22,6 +23,13 @@ put on the queue after the UI has moved on. One test also sets
 ``report_on_cancel``, which makes that cancellation answer **inside** the call:
 the real controller completes a queued job synchronously on the cancelling
 thread, so this is how a completion can arrive in the middle of New or Open.
+
+The window's close path is an owner, not the bin, and it uses the TASK_22 pair:
+:meth:`FakeImportController.request_stop` closes every live job as cancelled on
+the thread that asked, exactly as the real controller does, and
+:meth:`FakeImportController.join` answers ``True`` only once this fake owns no
+live job at all. A stop that stopped nothing would therefore leave the close
+refused rather than quietly letting the window be destroyed.
 
 What is asserted
 ----------------
@@ -128,6 +136,18 @@ class FakeImportController:
     ``cancel_all`` only records that the bin asked. The test then delivers whatever
     that cancellation finally reports, which is how an old job's success, failure
     or cancel report can be placed exactly after a New, an Open or a close.
+
+    The TASK_22 owner pair behaves as the real one does, because the window's close
+    path depends on the answer and not merely on the call existing. There is no
+    worker here to answer later, so a live job is always the case the real
+    controller finishes itself: ``request_stop()`` is idempotent, one-way and never
+    waits, refuses every later submission by name, and puts each live job through
+    this fake's own cancel path — exactly once, as cancelled, on the thread that
+    asked — before :meth:`join` can report ``True``. ``join`` validates its argument
+    as the real one does and only says True while it owns nothing live; a job left
+    live keeps the window's close deferred instead of letting it be destroyed. The
+    test's :meth:`deliver` stays callable after a cancellation on purpose: putting a
+    late report in the file is what this whole file is for.
     """
 
     #: the bin names this in its "queue is full" message
@@ -144,11 +164,38 @@ class FakeImportController:
         #: the call, which is what the real controller does for a queued job: its
         #: completion is emitted synchronously, on the cancelling thread
         self.report_on_cancel: Asset | None = None
+        #: set once by ``request_stop``: nothing is accepted afterwards (TASK_22)
+        self._stopping = False
+
+    # -- what an owner calls ---------------------------------------------------
+    @property
+    def stopping(self) -> bool:
+        """True from the moment this controller has been asked to stop for good."""
+        return self._stopping
+
+    def request_stop(self) -> None:
+        """Stop for good, as ``ImportController.request_stop`` does. Never waits."""
+        self._stopping = True  # idempotent: a second request changes nothing
+        for job_id in list(self.live):
+            self._finish(job_id, error=CANCELLED_MESSAGE)
+
+    def join(self, timeout_ms: int) -> bool:
+        """Implies the stop; True only when this fake owns no live job any more."""
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        # no thread is owned here, so what is left to wait for is the job registry:
+        # live jobs are the ones that have not reached their one completion
+        return not self.live
 
     # -- what the bin calls ---------------------------------------------------
     def import_paths(self, paths) -> ImportSubmission:
         requested = list(paths)
         self.submissions.append(requested)
+        if self._stopping:
+            # refused by name, no job and nothing to answer, as the real one answers
+            return ImportSubmission(accepted=(), refused=tuple(requested))
         accepted = tuple(FakeJob(path) for path in requested)
         for job in accepted:
             self.jobs[job.id] = job
@@ -159,7 +206,7 @@ class FakeImportController:
         self.cancel_all_calls += 1
         if self.report_on_cancel is not None:
             for job_id in list(self.live):
-                self.deliver(job_id, asset=self.report_on_cancel)
+                self._finish(job_id, asset=self.report_on_cancel)
 
     def pending_count(self) -> int:
         return len(self.live)
@@ -176,6 +223,12 @@ class FakeImportController:
         self, job_id: str, *, asset: Asset | None = None, error: str | None = None
     ) -> None:
         """Reports one job's outcome through the bin's own worker callback."""
+        self._finish(job_id, asset=asset, error=error)
+
+    def _finish(
+        self, job_id: str, *, asset: Asset | None = None, error: str | None = None
+    ) -> None:
+        """One job's terminal state: out of the live set, and one report to the bin."""
         job = self.jobs[job_id]
         if job_id in self.live:
             self.live.remove(job_id)
@@ -467,10 +520,16 @@ def test_closing_the_window_ends_the_session_so_a_late_import_publishes_nothing(
     win.bin_controller.request_import([film])
     (old_job,) = fake.ids()
 
-    win._shutdown_preview()
+    assert win._shutdown_preview() is True, f"still winding down: {win._shutdown_outstanding}"
     assert win.bin_controller.session_epoch == start + 1, "close did not end the session"
     assert fake.cancel_all_calls == 1
-    win._shutdown_preview()
+    # the close is a shutdown as well as a session change: this owner was stopped for
+    # good and its one accepted job reached exactly one terminal state, which is what
+    # let the joins answer True. A fake whose stop stopped nothing would fail here.
+    assert fake.stopping is True, "the window never asked this owner to stop for good"
+    assert fake.pending_count() == 0, "a live job survived the stop, so join() lied"
+    assert fake.outcomes_of(old_job) == ["cancelled"], fake.delivered
+    assert win._shutdown_preview() is True, "the second shutdown was not a no-op"
     assert win.bin_controller.session_epoch == start + 1, "the second close was not a no-op"
     assert fake.cancel_all_calls == 1
 
@@ -496,10 +555,16 @@ def test_the_epoch_moves_at_new_open_and_close_and_nowhere_else(armed, prompts):
     assert win._open_project(adopted) is True
     assert win.bin_controller.session_epoch == start + 2
 
-    win._shutdown_preview()
+    assert win._shutdown_preview() is True, f"still winding down: {win._shutdown_outstanding}"
     assert win.bin_controller.session_epoch == start + 3
     assert prompts == [], prompts.texts
     assert fake.cancel_all_calls == 3, "a session change left the previous session's jobs running"
+    # and the shutdown part of the close really stopped this owner: nothing of it is
+    # left live for a later window teardown to trip over
+    assert fake.stopping is True and fake.pending_count() == 0, (
+        fake.stopping,
+        fake.pending_count(),
+    )
 
 
 # ------------------------------------------------- the valid job, exactly once
