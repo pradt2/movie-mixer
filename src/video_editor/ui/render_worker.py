@@ -107,7 +107,15 @@ class RenderThread(QThread):
 
 
 class RenderController(QObject):
-    """Start/cancel one export and re-export its signals for the window."""
+    """Start/cancel one export and re-export its signals for the window.
+
+    One export at a time: ``start`` refuses a second request while one is live, so
+    this controller owns at most one job, and there is no queue of accepted work of
+    its own.  :meth:`cancel` is the user's "stop this export" and leaves the
+    controller able to take another; an owner that is going away uses
+    :meth:`request_stop` and :meth:`join` (TASK_22a1), the same pair
+    ``media/importer.py`` gives its owner.
+    """
 
     progress = Signal(float)
     finished = Signal(object)
@@ -116,8 +124,13 @@ class RenderController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        #: guards which export is live and the one-way shutdown flag, so a stop
+        #: request can never be raced by a submission that starts a thread anyway
+        self._guard = threading.Lock()
         self._thread: RenderThread | None = None
         self._worker: RenderWorker | None = None
+        #: set once by :meth:`request_stop`: nothing further is accepted, no thread starts
+        self._stopping = False
 
     def __del__(self) -> None:
         """Never destroy a running QThread (Qt aborts the process otherwise)."""
@@ -133,27 +146,110 @@ class RenderController(QObject):
 
     @property
     def running(self) -> bool:
-        return self._thread is not None
+        with self._guard:
+            return self._thread is not None
 
     def start(self, request: RenderRequest) -> bool:
-        if self.running:
-            return False
-        worker = RenderWorker(request)
-        thread = RenderThread(worker, self)
-        worker.progress.connect(self.progress)
-        worker.finished.connect(self.finished)
-        worker.failed.connect(self.failed)
-        worker.cancelled.connect(self.cancelled)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._cleared)
-        self._thread = thread
-        self._worker = worker
-        thread.start()
-        return True
+        """Begin one export.  False while another is live, or once this one has stopped.
+
+        A controller that has been asked to stop refuses **before** anything is
+        built: no worker, no thread, no signal.  The thread is started inside the
+        same critical section that records it, so a stop request either finds this
+        job and sets its token or refuses it - never a thread its owner does not
+        know about.
+        """
+        with self._guard:
+            if self._stopping or self._thread is not None:
+                return False
+            worker = RenderWorker(request)
+            thread = RenderThread(worker, self)
+            worker.progress.connect(self.progress)
+            worker.finished.connect(self.finished)
+            worker.failed.connect(self.failed)
+            worker.cancelled.connect(self.cancelled)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(self._cleared)
+            self._thread = thread
+            self._worker = worker
+            thread.start()
+            return True
 
     def cancel(self) -> None:
-        if self._worker is not None:
-            self._worker.cancel()
+        """Ask the running export to stop; this controller may be given more work.
+
+        An owner that is going away wants :meth:`request_stop` and :meth:`join`.
+        """
+        with self._guard:
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
+
+    def request_stop(self) -> None:
+        """Ask this controller to stop for good.  Idempotent, and it never waits.
+
+        From this instant :meth:`start` refuses every request (no job, no worker and
+        no thread), and the live export - if there is one - is asked to stop through
+        the very ``threading.Event`` :meth:`cancel` uses.  That token is the one the
+        exporter already honours: before each child, inside each wait and again
+        before publication, so setting it is what stops FFmpeg rather than merely
+        ignoring it, and no outcome is invented here.
+
+        There is no queued work to complete on this thread, because this controller
+        never accepted a second job while one was live: the one live job's single
+        terminal notification is the one its own worker emits.
+
+        It deliberately does not wait for a render that is still winding down;
+        :meth:`join` is how the owner waits, and how it learns whether the wait
+        succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the export to end.  True only when this controller owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a controller
+        that is shutting down.  The wait is a plain ``QThread.wait`` on the calling
+        thread: no ``processEvents`` loop, no Qt object destroyed, and nothing
+        dependent on GUI event delivery.
+
+        ``True`` means the render thread this controller started has exited, and that
+        is also the child half of the contract: the subprocess runner terminates and
+        reaps every child **before** ``render()`` returns (TASK_13/TASK_16), so a
+        thread that has ended owns no FFmpeg process, and the controller lets go of
+        both.  ``False`` means *timeout_ms* passed with the render still running: the
+        thread, the worker and the child it owns are kept exactly as they were, so the
+        owner may ask again.
+
+        The job's terminal signal is queued like every other signal from that thread:
+        a join proves the work stopped, it does not deliver that signal, and nothing
+        it waits for depends on the delivery having happened.  A ``timeout_ms`` that
+        is not a non-negative ``int`` is refused with ``ValueError`` before anything
+        is asked to stop.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        with self._guard:
+            thread = self._thread
+        if thread is None:
+            return True  # nothing was owned, or an earlier join already waited for it
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while thread.isRunning():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False  # still rendering: thread, worker and its child are kept
+            if not thread.wait(max(1, int(remaining * 1000))):
+                continue  # re-read the clock and whether the thread is still there
+        with self._guard:
+            if self._thread is thread:
+                self._thread = None
+                self._worker = None
+        return True
 
     def wait_finished(self, timeout_ms: int = 10_000) -> bool:
         """Wait for the render thread and deliver its queued signals.
@@ -175,8 +271,10 @@ class RenderController(QObject):
         return finished
 
     def _cleared(self) -> None:
-        self._thread = None
-        self._worker = None
+        """The render thread has ended (delivered on the owner's thread)."""
+        with self._guard:
+            self._thread = None
+            self._worker = None
 
 
 def _pump_events() -> None:
