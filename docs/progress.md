@@ -3310,6 +3310,74 @@ playable media at all.
 
 ---
 
+## TASK_19b — Reject an incomplete thumbnail decode — DONE
+
+**Single outcome.** `media/thumbnails.py` (one decision in `video_strip` plus its
+module docstring) and `tests/test_media_thumbnails.py` (one new child regression, one
+new behaviour of the module's own `FakeFFmpeg`, one accessor on that fake to report the
+frames it wrote). `media/process.py`, `media/waveform.py`, `ui/decorations.py`, the
+FFmpeg command, the caps, the grid logic, `ThumbStrip` and every other failure and
+cancellation path in this module are untouched; `docs/architecture.md` and README say
+nothing about a partial strip, so neither needed a change.
+
+**Observation.** `video_strip` raised for a non-zero exit only `if ... and not frames`,
+so a decode that wrote whole JPEGs and then failed answered a `ThumbStrip` **as success**
+— a picture list that stops short inside the clip, which is exactly what this module's
+own docstring promises never to hand the timeline. (`media/waveform.py:272` already
+refuses on any non-zero exit; the thumbnail pass was the outlier left by TASK_17b, whose
+report worded the rule as "a non-zero exit with no usable frames".)
+
+**Change.** `if proc.returncode != 0:` — one unsuccessful pass, one answer: the existing
+`ThumbnailError` naming the stream and quoting FFmpeg's last bounded stderr line, with
+the frames that did arrive dropped rather than returned. Cancellation stays its own
+outcome (`ProcessCancelled` → `Cancelled`, before launch and while waiting), the
+`MAX_BYTES` strict-capture refusal keeps its own message, the "no pictures were decoded"
+report still covers an exit-0 pass that produced nothing, and parsing, the `MAX_FRAMES`
+cut, `truncated` and the SOI→EOI frame order are unchanged.
+
+**Checks** (the task's own command only, offscreen, one red run to demonstrate the
+defect and one green run after the fix):
+
+- before the fix: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q
+  tests/test_media_thumbnails.py` → **1 failed / 16 passed / 0 skipped in 5.84 s,
+  exit 1**, the failure being `test_unsuccessful_exit_with_whole_frames_is_a_failure_not_a_short_strip`
+  with `Failed: DID NOT RAISE ThumbnailError` — the five whole frames came back as a
+  strip, which is the defect.
+- after the fix: the same command → **17 passed / 0 failed / 0 skipped in 5.64 s,
+  exit 0**.
+- `ruff check src/video_editor/media/thumbnails.py tests/test_media_thumbnails.py` →
+  `All checks passed!`, exit 0.
+- Not run: the full suite, any other test file, the desktop harness, any real film.
+
+**Acceptance → evidence.** (1) *Fake runner returns at least one valid frame and a
+non-zero exit; assert the documented failure outcome, no partial strip* —
+`tests/test_media_thumbnails.py::test_unsuccessful_exit_with_whole_frames_is_a_failure_not_a_short_strip`:
+the child writes 5 whole SOI/EOI payloads (proved by its own `ffmpeg.frames` report, so
+the test cannot pass on an empty payload), exits 1 and writes `FAKE-DECODE-STOPPED`; the
+call must raise `ThumbnailError`, must not be a `Cancelled`, and the message must carry
+both FFmpeg's own last line and the stream it failed on. `pytest.raises` is the
+broken/corrected discriminator: at the old line the call returned a strip instead.
+(2) *Existing successful and cancelled decode tests still pass* — unchanged and green in
+the 17: the real-media checks `test_a_strip_shows_the_pictures_at_their_asset_local_times`
+(colour order per grid point), `test_a_strip_that_starts_inside_the_stream_starts_there`,
+`test_the_grid_follows_the_zoom_not_the_frame_rate`, `test_thumbnails_stay_small_whatever_the_request`,
+`test_every_frame_is_a_real_picture`; the successful hand-written-child checks
+`test_a_strip_past_its_grid_reports_itself_truncated` (8 frames, in order, `truncated`),
+`test_the_frame_cap_still_cuts_the_strip_and_reaps_the_child`,
+`test_a_strip_past_its_byte_budget_is_refused_by_name`; and the cancellation checks
+`test_cancelling_the_extraction_immediately_never_starts_a_child` and
+`test_a_flooding_then_silent_child_is_cancelled_and_reaped` (`Cancelled`, never a
+`ThumbnailError`, child reaped, no drain thread left).
+
+**Deferred findings, recorded not fixed:** none new. Nothing outside this decision was
+touched or measured, and the one nearby asymmetry noticed while reading
+(`media/waveform.py` already had the corrected rule) is the model this task matched, not
+a defect.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

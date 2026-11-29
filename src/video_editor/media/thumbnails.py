@@ -24,7 +24,10 @@ and stderr is kept only as a bounded tail because it is a diagnostic and never
 the payload. A caller's ``cancel`` :class:`threading.Event` is read before
 launching and while waiting, independent of any output, and a stopped request
 answers :class:`Cancelled`: no strip, and no failure claimed about media nobody
-wants decoded any more.
+wants decoded any more.  An unsuccessful pass answers in the other direction: **any**
+non-zero exit is a :class:`ThumbnailError` quoting FFmpeg's own last line, even when
+its stdout already holds whole pictures, because the frames a failed decode reached
+stop short in the middle of the window it was asked to cover.
 """
 
 from __future__ import annotations
@@ -211,7 +214,10 @@ def video_strip(
         frames = frames[:MAX_FRAMES]
     if _tail(proc.stdout).strip():
         truncated = True  # a partial picture at the limit was dropped
-    if proc.returncode != 0 and not frames:
+    if proc.returncode != 0:
+        # an unsuccessful decode is a failure whatever it managed to write: complete
+        # pictures from a pass that stopped part-way would be drawn as if they covered
+        # the whole window, so the answer is the reason, never the partial strip
         raise ThumbnailError(
             f"ffmpeg could not decode stream {source.stream_index} of {source.asset_id}"
             + _stderr_note(proc)

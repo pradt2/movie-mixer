@@ -300,6 +300,9 @@ def write_frames(count):
     for index in range(count):
         sys.stdout.buffer.write(jpeg(index))
         sys.stdout.buffer.flush()
+    # its own account of the whole pictures it put on stdout, so a test can tell
+    # "refused a payload it did receive" from "there was nothing to receive"
+    write("ffmpeg.frames", str(count))
 
 
 if behaviour == "flood-then-silence":
@@ -328,6 +331,13 @@ if behaviour == "many-frames":
 
 if behaviour == "fail":
     sys.stderr.write("FAKE-CHILD-FAILURE\n")
+    raise SystemExit(1)
+
+if behaviour == "frames-then-fail":
+    # whole pictures first, then FFmpeg's own error line and an unsuccessful exit:
+    # a decode that stopped part-way through the window
+    write_frames(pictures)
+    sys.stderr.write("FAKE-DECODE-STOPPED\n")
     raise SystemExit(1)
 
 raise SystemExit(2)
@@ -371,6 +381,13 @@ class FakeFFmpeg:
         except OSError:
             return 0
         return len(lines)
+
+    def frames_written(self) -> int:
+        """Whole JPEGs the child put on stdout, by its own account."""
+        try:
+            return int((self.work / "ffmpeg.frames").read_text().split()[0])
+        except (OSError, IndexError, ValueError):
+            return 0  # it wrote none
 
     def wait_for_child(self, within: float = READY_SECONDS) -> int:
         """The pid of the newest fake child, once it has started."""
@@ -542,6 +559,37 @@ def test_a_child_that_fails_is_a_failure_and_not_a_cancellation(tmp_path, monkey
                     interval=F(1), width=64, height=48)
     assert not isinstance(refused.value, Cancelled), type(refused.value)
     assert "FAKE-CHILD-FAILURE" in str(refused.value), str(refused.value)
+    assert_reaped(tools.wait_for_child())
+    assert live_children() == before, "a failed child was left running"
+
+
+def test_unsuccessful_exit_with_whole_frames_is_a_failure_not_a_short_strip(
+    tmp_path, monkeypatch
+):
+    """A decode that failed is a failure whatever it managed to write (TASK_19b).
+
+    Same payload shape as the capped-strip test — whole JPEGs on stdout — but this
+    child ends with exit status **1** and FFmpeg's own reason on stderr.  TASK_17b
+    treated a non-zero exit as a failure only when *no* frame arrived, so these five
+    complete pictures came back as a 5-frame strip for a six-point grid: the timeline
+    would draw a picture list that stops short inside the clip, which is the one thing
+    this module promises never to hand it.  The frames themselves are proved to have
+    been written by the child's own report, so the refusal is about the exit status and
+    not about an empty payload.
+    """
+    tools = FakeFFmpeg(tmp_path)
+    tools.install(monkeypatch, "frames-then-fail", pictures=5, frame_bytes=600)
+    before = live_children()
+    started = time.monotonic()
+    with pytest.raises(ThumbnailError) as refused:
+        video_strip(placeholder(tmp_path), fake_source(), start=F(0), duration=F(6),
+                    interval=F(1), width=64, height=48)
+    assert time.monotonic() - started < 10.0, "the child was waited for, not outlasted"
+    assert not isinstance(refused.value, Cancelled), type(refused.value)
+    assert tools.frames_written() == 5, "the child wrote no frames to be tempted by"
+    message = str(refused.value)
+    assert "FAKE-DECODE-STOPPED" in message, message  # FFmpeg's reason survives
+    assert "stream 0" in message, message  # the stream it failed on is named
     assert_reaped(tools.wait_for_child())
     assert live_children() == before, "a failed child was left running"
 
