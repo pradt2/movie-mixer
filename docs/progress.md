@@ -3378,6 +3378,93 @@ DONE
 
 ---
 
+## TASK_19c — Make the visible Source Viewer Stop button work — DONE
+
+**Single outcome.** `src/video_editor/ui/viewer.py` (the `SourceViewer` Stop control:
+when it is offered, what its click runs, and putting it back when the operation ends) and
+`tests/test_source_preview_async.py` (two checks that press that button, one stale comment
+in the existing stop check, and one clause in that file's "what is asserted" header). The
+extraction worker and controller, `media/extractor.py`, the ownership and generation
+rules, the whole-file and preview playback paths, and the `OutputViewer` transport are
+untouched; README and `docs/architecture.md` say nothing about this control, so neither
+needed a change.
+
+**Observation.** `stop_button` was created `setEnabled(False)` and `_update_buttons` never
+enabled it, and its `clicked` was wired to `self.player.stop` alone — so the Stop the user
+sees could never be pressed, and even a programmatic press could not reach
+`SourceViewer.stop()` and its extraction invalidation. That is deferred finding (1) of the
+TASK_19 record, which is why the existing stop check drove `viewer.stop()` instead. The
+method behind the button was correct; the control was not connected to it.
+
+**Change.** One rule in one place, `_update_stop_button()`: Stop is offered while this
+viewer holds an extraction that has not answered (`self._preview_request is not None`) or
+the transport has not reached `StoppedState`. It is called where the state actually
+changes — `_update_buttons` (a selection), `_submit_stream_preview` (the pass is live),
+`invalidate_pending_preview` (the request is abandoned), `_on_preview_failed`,
+`_on_preview_cancelled` and the replaced-file refusal branch of `_on_preview_finished`
+(each an operation that ends with nothing attached), and `_on_state` (every transport
+transition, so the Play/Pause label and Stop follow the backend together). The button's
+`clicked` now connects to `self.stop` — the same stop the viewer-mode switch and window
+shutdown call, so the visible control ends the extraction in flight as well as the
+transport, and the existing generation/ownership discard path handles the late answer.
+One tooltip says what Stop ends. No transport redesign: same buttons, same labels, same
+layout, same `stop()` semantics.
+
+**Checks** (the task's own command only, offscreen, wrapped in `timeout 900`, output
+captured to a file and the exit status echoed separately; one red baseline to demonstrate
+the defect, one green run after the fix):
+
+- red baseline — the new checks against the pre-change `viewer.py` (that file only, with
+  `git stash push --`): `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q
+  tests/test_source_preview_async.py tests/test_viewer.py` → **2 failed / 15 passed / 0
+  skipped in 16.23 s, exit 1**, the failures being `Stop stayed disabled while the
+  extraction was pending, so the button a user presses cannot end it` and `Stop was
+  disabled while this source was playing` — the dead control, which is the defect.
+- after the fix: the same command → **17 passed / 0 failed / 0 skipped in 16.29 s,
+  exit 0** (the 10 checks in `tests/test_source_preview_async.py`, including the 2 new
+  ones, and the 7 unchanged `tests/test_viewer.py` checks).
+- `ruff check src/video_editor/ui/viewer.py tests/test_source_preview_async.py` →
+  `All checks passed!`, exit 0.
+- Not run: the full suite, any other test file, the desktop harness, any real film.
+
+**Acceptance → evidence.** (1) *Deterministic delayed extraction; click the actual enabled
+Stop button; assert the cancellation token is set, the late result is not attached, and
+owned output is removed* —
+`tests/test_source_preview_async.py::test_the_stop_button_ends_a_pending_extraction_and_removes_its_output`:
+the delay is the file's existing `GatedExtraction` seam held at its own `gate` (no sleep,
+no new harness), Stop is asserted **enabled** while the pass sits inside the seam, the
+assertion is on that request's own token (`seam.tokens[-1].is_set()`) after
+`viewer.stop_button.click()` — the button, not the method — and the gate is then released
+so the answer comes back successfully and late; what is asserted about that answer is
+`viewer.preview is None` (never attached), the player's local-file source observed on
+every loop turn never equal to the late path, the owned output removed (`not
+late.exists()` and `preview_files(seam.out_dir) == []`), the player's source unchanged,
+`_current_window_start()` still 0, and Stop back to disabled both immediately after its
+own click and after the discard. `QPushButton.click()` does nothing to a disabled button,
+which is the broken/corrected discriminator the red run failed on. (2) *Click Stop during
+playback using the existing viewer fixture; player stops, and no active action remains
+enabled* —
+`tests/test_source_preview_async.py::test_the_stop_button_stops_playback_and_leaves_nothing_active_enabled`:
+the existing `preview_window` fixture with the real three-stream film, whole-file
+playback through the real Qt Multimedia backend, the file's existing `settle` barrier to
+`PlayingState` (a pump-until-predicate loop, never a fixed wait), Stop asserted enabled
+while playing, the button pressed, `settle` to `StoppedState` and asserted again
+("the player kept running"); then nothing active left enabled — Stop disabled,
+`viewer._preview_request is None`, `viewer.stream_preview_controller.running` false, the
+Play button back to "Play" and still usable, and the whole-file source still what the
+player holds (stop is not a replacement).
+
+**Deferred findings, recorded not fixed.** This task **closes** TASK_19 deferred finding
+(1), the dead `stop_button`. Deferred finding (2) stands untouched and is TASK_19d's: this
+PySide6 build declares `QMediaPlayer.errorChanged` with no parameter, so the connection at
+`ui/viewer.py:135` to `_on_error(self, error)` raises `TypeError` on every backend error;
+neither new check hands an unplayable file to the backend, so that error did not appear in
+either run's captured output. Nothing else outside the assigned boundary was noticed.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

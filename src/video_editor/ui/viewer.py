@@ -114,6 +114,11 @@ class SourceViewer(QWidget):
         self.play_button.setEnabled(False)
         self.stop_button = QPushButton("Stop")
         self.stop_button.setEnabled(False)
+        self.stop_button.setToolTip(
+            "Stop this source: end a stream extraction still in flight and stop "
+            "playback. Nothing is played in its place and what the player is showing "
+            "stays available."
+        )
         self.step_back_button = QPushButton("◀ frame")
         self.step_fwd_button = QPushButton("frame ▶")
         for b in (self.step_back_button, self.step_fwd_button):
@@ -146,7 +151,10 @@ class SourceViewer(QWidget):
         layout.addWidget(self.provenance)
 
         self.play_button.clicked.connect(self._toggle_play)
-        self.stop_button.clicked.connect(self.player.stop)
+        # TASK_19c: the visible Stop goes through the viewer's own stop, the same one
+        # the mode switch and window shutdown call, so it ends an extraction in flight
+        # as well as the transport
+        self.stop_button.clicked.connect(self.stop)
         self.step_back_button.clicked.connect(lambda: self._step(-1))
         self.step_fwd_button.clicked.connect(lambda: self._step(1))
         self.preview_button.clicked.connect(self._make_stream_preview)
@@ -181,6 +189,20 @@ class SourceViewer(QWidget):
         has_rate = self.stream is not None and self.stream.frame_rate not in (None, 0)
         self.step_back_button.setEnabled(has_rate)
         self.step_fwd_button.setEnabled(has_rate)
+        self._update_stop_button()
+
+    def _update_stop_button(self) -> None:
+        """Offer Stop exactly while this viewer has something to stop (TASK_19c).
+
+        Two things are live: an extraction this viewer asked for that has not answered,
+        and a transport that has not reached the stopped state. Either one is ended by
+        the same call the button makes, and when neither is live the control goes back
+        to disabled rather than sitting there as a press that does nothing.
+        """
+        live = self._preview_request is not None or (
+            self.player.playbackState() != QMediaPlayer.StoppedState
+        )
+        self.stop_button.setEnabled(live)
 
     def _update_labels(self) -> None:
         if self.asset is None:
@@ -268,6 +290,7 @@ class SourceViewer(QWidget):
         )
         self._preview_request = request
         self.stream_preview_controller.start(request)
+        self._update_stop_button()  # the extraction is live, so Stop is offered
 
     def invalidate_pending_preview(self) -> None:
         """Abandon the extraction this viewer asked for, if there is one.
@@ -281,6 +304,9 @@ class SourceViewer(QWidget):
         """
         self._preview_request = None
         self.stream_preview_controller.cancel_all()
+        # TASK_19c: abandoning the request is the end of that operation, so the control
+        # that offered it is put back to rights here rather than left enabled
+        self._update_stop_button()
 
     def _current_preview_request(self, generation: int) -> StreamPreviewJob | None:
         """The request whose answer may still be applied, None if this is not it.
@@ -325,6 +351,7 @@ class SourceViewer(QWidget):
             # playing it would be playing something whose timings nothing vouches for
             self.statusMessage.emit(f"Cannot play this source: {entry.describe()}")
             self._discard_answer(result)
+            self._update_stop_button()  # refused: the request is over like any other
             return
         self._attach_preview(result)
 
@@ -340,6 +367,7 @@ class SourceViewer(QWidget):
             "FFmpeg could not extract a preview of this stream; nothing was played "
             "in its place."
         )
+        self._update_stop_button()  # the request is over; Stop goes back to disabled
 
     def _on_preview_cancelled(self, generation: int) -> None:
         """A stopped extraction is its own outcome, never a verdict on the stream.
@@ -352,6 +380,7 @@ class SourceViewer(QWidget):
             return
         self._preview_request = None
         self.statusMessage.emit("Stream preview stopped before it answered; nothing was played.")
+        self._update_stop_button()  # nothing is in flight and nothing is playing
 
     # --------------------------------------------------------- preview ownership
     def _attach_preview(self, preview: StreamPreview) -> None:
@@ -453,6 +482,9 @@ class SourceViewer(QWidget):
 
     def _on_state(self, state) -> None:
         self.play_button.setText("Pause" if state == QMediaPlayer.PlayingState else "Play")
+        # TASK_19c: the transport's own state is what says whether Stop has anything
+        # left to end, so the control follows it instead of being set at click time
+        self._update_stop_button()
 
     def _on_error(self, error) -> None:
         if error == QMediaPlayer.NoError:
@@ -478,8 +510,10 @@ class SourceViewer(QWidget):
     def stop(self) -> None:
         """Stop playback and abandon an extraction still in flight (TASK_19).
 
-        The preview the player is showing stays: this is the same source being stopped,
-        not replaced, so its file is still the one to play next.
+        This is the path every Stop takes: the visible transport button (TASK_19c), the
+        viewer-mode switch and window shutdown. The preview the player is showing stays:
+        this is the same source being stopped, not replaced, so its file is still the
+        one to play next.
         """
         self.invalidate_pending_preview()
         self.player.stop()

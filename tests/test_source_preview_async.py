@@ -35,9 +35,11 @@ preview releases the player from the older one and removes the older file; a fai
 extraction says the same sentence it always said and substitutes nothing, leaving the
 window that seeking is measured against alone; a window whose file was replaced while
 FFmpeg read it is refused in the words the viewer already uses and never reaches the
-player; and a stopped request is never reported as
-a problem with the file. These offscreen checks say nothing about how a preview looks or
-sounds when a person watches it.
+player; and a stopped request is never reported as a problem with the file. TASK_19c adds
+the control itself: the visible Stop button is offered while an extraction is pending or
+the transport is running, ends that work through the viewer's own stop, and is off again
+once nothing is outstanding. These offscreen checks say nothing about how a preview looks
+or sounds when a person watches it.
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QTimer
+from PySide6.QtMultimedia import QMediaPlayer
 
 from gui_helpers import install_document
 from media_fixtures import HAS_FFMPEG, make_mixed
@@ -427,9 +430,10 @@ def test_stopping_the_player_cancels_the_pending_request_and_keeps_the_preview(
     viewer.preview_button.click()
     settle(qapp_instance, lambda: len(seam.tokens) == 2)
     pending_token = seam.tokens[-1]
-    # the viewer's own stop, which is what the mode switch and window shutdown call:
-    # the Stop *button* is created disabled and never enabled by `_update_buttons`, so
-    # clicking it would prove nothing (recorded as a deferred finding)
+    # the viewer's own stop, which is the method behind the Stop button and the same
+    # one the mode switch and window shutdown call; the button a user presses is driven
+    # by name in
+    # ``test_the_stop_button_ends_a_pending_extraction_and_removes_its_output``
     viewer.stop()
     assert pending_token.is_set(), "stopping the player left the extraction running"
 
@@ -541,3 +545,87 @@ def test_a_replaced_session_drops_the_pending_answer_and_keeps_the_current_previ
     # the new session itself is exactly as New left it
     assert tuple(window.session.document.assets) == () and not window.session.is_dirty
     assert not window.session.can_undo and not window.session.can_redo
+
+
+# ------------------------------------------------------- the visible Stop control
+#
+# TASK_19c: the Stop button in the source viewer used to be built disabled and left that
+# way, and its own click was wired to ``player.stop`` alone — so the control a user
+# reaches for neither appeared pressable nor ended the extraction that was actually
+# running. Both checks here press **that button** (``QPushButton.click`` does nothing to a
+# disabled button, which is exactly the difference between the broken and the fixed
+# control) rather than the method behind it.
+
+
+def test_the_stop_button_ends_a_pending_extraction_and_removes_its_output(
+    preview_window, qapp_instance
+):
+    """Stop while the extraction is pending: its token, no attach, its file gone."""
+    window, _film, seam = preview_window
+    viewer = window.source_viewer
+    viewer.set_source(window.session.document.assets[0],
+                      window.session.document.assets[0].metadata.stream(1))
+    before = viewer.player.source().toString()
+    # nothing is pending and nothing is playing, so Stop must not be offered
+    assert not viewer.stop_button.isEnabled(), "Stop was enabled with nothing to stop"
+
+    viewer.preview_button.click()
+    assert seam.entered.wait(60), "the extraction thread never reached the extractor"
+    # the control is live for exactly as long as the pass is
+    assert viewer.stop_button.isEnabled(), (
+        "Stop stayed disabled while the extraction was pending, so the button a user "
+        "presses cannot end it"
+    )
+    settle(qapp_instance, lambda: len(seam.tokens) == 1)
+    pending_token = seam.tokens[-1]
+
+    viewer.stop_button.click()  # the button, not ``viewer.stop()``
+    assert pending_token.is_set(), "clicking Stop did not set that request's token"
+    assert viewer._preview_request is None, "Stop left the request held"
+    assert not viewer.stop_button.isEnabled(), (
+        "Stop stayed enabled after its request had been abandoned and nothing was playing"
+    )
+
+    seam.gate.set()  # the abandoned pass now answers, successfully and late
+    settle(qapp_instance, lambda: len(seam.created) == 1)
+    late = seam.created[-1]
+    shown: list[str] = []
+    settle(qapp_instance, lambda: not late.exists(),
+           observe=lambda: shown.append(viewer.player.source().toLocalFile()))
+    assert viewer.preview is None, "the late answer was attached after Stop"
+    assert str(late) not in shown, "the player pointed at the answer Stop discarded"
+    assert not late.exists(), "Stop left the abandoned answer's owned output on disk"
+    assert viewer.player.source().toString() == before, "Stop moved the player's source"
+    assert viewer._current_window_start() == F(0), "seeking adopted a stopped window"
+    assert preview_files(seam.out_dir) == [], "the stopped request's output survived"
+    assert not viewer.stop_button.isEnabled(), (
+        "the discarded answer left Stop enabled with nothing outstanding"
+    )
+
+
+def test_the_stop_button_stops_playback_and_leaves_nothing_active_enabled(
+    preview_window, qapp_instance
+):
+    """Stop during playback, pressed on the button: the player stops and so does Stop."""
+    window, film, _seam = preview_window
+    viewer = window.source_viewer
+    viewer.set_source(window.session.document.assets[0],
+                      window.session.document.assets[0].metadata.stream(1))
+    assert not viewer.stop_button.isEnabled()
+
+    viewer.whole_file_button.click()
+    # the real playback backend, playing the real fixture file
+    settle(qapp_instance, lambda: viewer.player.playbackState() == QMediaPlayer.PlayingState)
+    assert viewer.stop_button.isEnabled(), "Stop was disabled while this source was playing"
+
+    viewer.stop_button.click()
+    settle(qapp_instance, lambda: viewer.player.playbackState() == QMediaPlayer.StoppedState)
+    assert viewer.player.playbackState() == QMediaPlayer.StoppedState, "the player kept running"
+    # nothing is playing and no extraction is in flight: no active action may stay enabled
+    assert not viewer.stop_button.isEnabled(), "Stop stayed enabled on a stopped player"
+    assert viewer._preview_request is None
+    assert not viewer.stream_preview_controller.running
+    assert viewer.play_button.text() == "Play"
+    assert viewer.play_button.isEnabled()
+    # Stop is not a replacement: the whole-file source it stopped stays on the player
+    assert viewer.player.source().toLocalFile() == str(film)
