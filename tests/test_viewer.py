@@ -1,20 +1,48 @@
-"""Viewer mode separation + provenance labelling, and inspector basics."""
+"""Viewer mode separation + provenance labelling, and inspector basics.
+
+The source viewer's failure reporting is checked here too, through the signal its
+``QMediaPlayer`` really emits rather than by calling a handler by hand: what the user
+sees of a backend refusal *is* that connection, and Qt swallows a slot call that does
+not fit its signal instead of reporting it (TASK_19d), so the only evidence that the
+handler ran is the status message and a clean stderr.
+"""
 
 import time
 from fractions import Fraction
 from pathlib import Path
 
 import pytest
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
-from media_fixtures import HAS_FFMPEG
+from gui_helpers import media_record
+from media_fixtures import HAS_FFMPEG, make_mixed
 from video_editor.core.commands import AddTrackCommand
 from video_editor.core.model import TrackKind
 from video_editor.media.framegrab import StillFrame
 from video_editor.ui.main_window import MainWindow
-from video_editor.ui.viewer import OutputViewer
+from video_editor.ui.viewer import OutputViewer, SourceViewer
 
 F = Fraction
+
+#: hang guard for the barrier below, never an expectation: a bare ``processEvents()``
+#: turn costs tens of microseconds here, and the playback backend answered real cases
+#: in 8 turns (a refused file) and 179 turns (a file that started playing)
+PUMP_TURNS = 20_000
+
+
+def settle(app, predicate, cap: int = PUMP_TURNS) -> int:
+    """Pump the window's own event loop until *predicate* holds, and report the turns.
+
+    The same barrier ``tests/test_source_preview_async.py`` uses: no sleeping and no
+    fixed wait, so a test waits exactly as long as the backend needs and no longer.
+    """
+    turns = 0
+    while not predicate() and turns < cap:
+        app.processEvents()
+        turns += 1
+    assert predicate(), f"the loop did not reach that point in {turns} event-loop turns"
+    return turns
 
 
 def test_output_viewer_states_what_it_is_showing(qapp_instance: QApplication):
@@ -111,6 +139,77 @@ def test_source_viewer_states_timebase(qapp_instance: QApplication, tmp_path):
     # time label updates only from playback; before playback it stays neutral
     assert window.source_viewer.time_label.text().count("/") == 1
     window.close()
+
+
+# ----------------------------------------------------------------- playback errors
+#
+# TASK_19d: what the user learns when the playback backend refuses a file is decided by
+# one connection on the viewer's own ``QMediaPlayer``. Both checks below drive that
+# connection through the real backend — no test calls ``_on_error`` by hand — and both
+# read the process' stderr as well as the messages, because a slot that does not fit its
+# signal is invoked by Qt anyway: the ``TypeError`` is printed and swallowed, the
+# emission carries on, and the status line stays empty. ``QPushButton.click()`` is used
+# so the route is the one a user takes.
+
+
+def test_a_refused_file_is_reported_through_the_players_error_signal(
+    qapp_instance: QApplication, tmp_path, capfd
+):
+    """The backend's refusal reaches the status line, in its own words."""
+    unreadable = tmp_path / "unreadable-media.mkv"
+    # bytes no demuxer can identify: the backend's own "cannot open this" answer, on a
+    # file whose catalogue identity is the one recorded at import, so the refusal under
+    # test is the backend's and not the viewer's availability check
+    unreadable.write_bytes(b"\x00" * 4096)
+    viewer = SourceViewer()
+    viewer.show()
+    viewer.set_source(media_record(unreadable, "not-media"), None)
+    seen: list[str] = []
+    viewer.statusMessage.connect(seen.append)
+
+    viewer.whole_file_button.click()
+    settle(qapp_instance, lambda: viewer.player.error() != QMediaPlayer.NoError)
+
+    # the slot-signature defect leaves no trace in the window at all, so the swallowed
+    # exception is looked for where Qt puts it
+    captured = capfd.readouterr()
+    assert "TypeError" not in captured.err, captured.err
+    assert "_on_error" not in captured.err, captured.err
+
+    settle(qapp_instance, lambda: bool(seen))
+    assert viewer.player.error() != QMediaPlayer.NoError
+    message = " ".join(seen)
+    assert "Playback backend cannot play" in message, seen
+    assert unreadable.name in message, seen
+    detail = viewer.player.errorString()
+    assert detail, "the backend offered no explanation to pass on"
+    assert detail in message, f"the backend's own words were dropped: {message!r}"
+    assert "Try 'Play selected stream (FFmpeg preview)'" in message, seen
+    viewer.stop()
+    viewer.close()
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="requires ffmpeg fixture generation")
+def test_a_successful_playback_transition_produces_no_failure_status(
+    qapp_instance: QApplication, tmp_path, capfd
+):
+    """Playing a real file must not report anything as failed."""
+    film = make_mixed(tmp_path)
+    viewer = SourceViewer()
+    viewer.show()
+    viewer.set_source(media_record(film, "mixed"), None)
+    seen: list[str] = []
+    viewer.statusMessage.connect(seen.append)
+
+    viewer.whole_file_button.click()
+    settle(qapp_instance, lambda: viewer.player.playbackState() == QMediaPlayer.PlayingState)
+    assert viewer.player.playbackState() == QMediaPlayer.PlayingState
+    assert viewer.player.error() == QMediaPlayer.NoError
+    assert seen == [], f"a successful transition reported a failure: {seen}"
+    captured = capfd.readouterr()
+    assert "TypeError" not in captured.err, captured.err
+    viewer.stop()
+    viewer.close()
 
 
 def test_cut_buttons_follow_the_picture_actually_on_screen(qapp_instance: QApplication):

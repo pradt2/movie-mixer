@@ -132,7 +132,12 @@ class SourceViewer(QWidget):
         self.player.positionChanged.connect(self._on_position)
         self.player.durationChanged.connect(self._on_duration)
         self.player.playbackStateChanged.connect(self._on_state)
-        self.player.errorChanged.connect(self._on_error)
+        # TASK_19d: the ``error`` property-notify signal is ``errorChanged()`` with **no**
+        # parameter in this Qt Multimedia, so it cannot carry the error to a slot that
+        # takes one — and a failed slot call is swallowed by Qt, so the user simply never
+        # hears about the failure. ``errorOccurred`` is the signal that actually states
+        # both the error and the backend's own explanation.
+        self.player.errorOccurred.connect(self._on_error)
 
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
@@ -486,13 +491,20 @@ class SourceViewer(QWidget):
         # left to end, so the control follows it instead of being set at click time
         self._update_stop_button()
 
-    def _on_error(self, error) -> None:
+    def _on_error(self, error, message: str) -> None:
+        """Say so, in the backend's own words, when it refuses to play this source.
+
+        The explanation arrives with the signal (TASK_19d); ``errorString()`` is only the
+        fallback, so the status line never announces a refusal and then nothing about why.
+        A change back to ``NoError`` says nothing and stays quiet.
+        """
         if error == QMediaPlayer.NoError:
             return
         if self.asset is not None:
             self.statusMessage.emit(
                 f"Playback backend cannot play {self.asset.display_name()}: "
-                f"{self.player.errorString()}. Try 'Play selected stream (FFmpeg preview)'."
+                f"{message or self.player.errorString()}. "
+                "Try 'Play selected stream (FFmpeg preview)'."
             )
 
     def _step(self, direction: int) -> None:

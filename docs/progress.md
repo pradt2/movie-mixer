@@ -3465,6 +3465,86 @@ DONE
 
 ---
 
+## TASK_19d — Connect playback errors to the correct Qt signal — DONE
+
+**Single outcome.** `src/video_editor/ui/viewer.py` (the `SourceViewer` error connection and
+its handler) and `tests/test_viewer.py` (two new checks, one in-file pump-until-predicate
+barrier, the file's header paragraph and its imports). The extraction worker and
+controller, `media/extractor.py`, the ownership and generation rules, the Stop-control
+behaviour of TASK_19c, the whole-file and preview playback paths and the `OutputViewer`
+are untouched; `ui/main_window.py` was not changed. README and `docs/architecture.md` say
+nothing about this signal, so neither needed a change.
+
+**Observation.** This PySide6 6.12.0 build declares the two error signals differently:
+`QMediaPlayer.errorChanged` is the property-notify signal with **no parameter**
+(`errorChanged()`), while `errorOccurred(QMediaPlayer::Error, QString)` is the one that
+carries the error and the backend's explanation. The connection at `ui/viewer.py:135`
+handed the no-parameter signal to `_on_error(self, error)`, so every backend error raised
+`TypeError: SourceViewer._on_error() missing 1 required positional argument: 'error'`
+inside the emission. Qt swallows that: the message is printed to stderr, the emission
+carries on, and the user sees **no status line at all** — which the red run below shows.
+
+**Change.** `self.player.errorOccurred.connect(self._on_error)`, and
+`_on_error(self, error, message)` now states the refusal with the explanation that came
+**with** the signal, falling back to `player.errorString()` so the status line can never
+announce a refusal and then nothing about why. The words the user sees are unchanged
+("Playback backend cannot play *this source*: *backend's words*. Try 'Play selected
+stream (FFmpeg preview)'."), as is the `NoError` guard and the "only while a source is
+selected" condition. No other signal, handler or transport behaviour was touched.
+
+**Checks** (the task's own command only, offscreen, wrapped in `timeout 900`, output
+captured to a file and the exit status echoed separately; one red baseline to demonstrate
+the defect, one green run after the fix):
+
+- red baseline — the new checks against the pre-change `viewer.py` (that file only, with
+  `git stash push --`): `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q
+  tests/test_viewer.py` → **1 failed / 8 passed / 0 skipped in 2.80 s, exit 1**. The
+  failure is `test_a_refused_file_is_reported_through_the_players_error_signal`, and its
+  assertion output carries the defect itself: the captured stderr of that same call ends
+  `TypeError: SourceViewer._on_error() missing 1 required positional argument: 'error'`,
+  with no status message ever emitted.
+- after the fix: the same command → **9 passed / 0 failed / 0 skipped in 2.66 s, exit 0**
+  (the 7 unchanged checks plus the 2 new ones), and `grep -c TypeError` over that run's
+  captured output → **0**.
+- `ruff check src/video_editor/ui/viewer.py tests/test_viewer.py` → `All checks passed!`,
+  exit 0.
+- Not run: the full suite, any other test file, the desktop harness, any real film.
+
+**Acceptance → evidence.** (1) *Deliver a player error via the actual connected Qt signal;
+assert useful visible status and no slot-signature exception* —
+`tests/test_viewer.py::test_a_refused_file_is_reported_through_the_players_error_signal`:
+a real file no demuxer can identify (`\x00` × 4096, recorded through `gui_helpers.
+media_record` so its catalogue identity is valid and the refusal is the backend's, not the
+viewer's availability check) is handed to the **real** backend by
+`viewer.whole_file_button.click()`, and the error is waited for with the file's
+pump-until-predicate barrier on `player.error() != QMediaPlayer.NoError` (no sleep, no
+fixed wait; the observed answer is `Error.FormatError` / "Could not open file"). Nothing
+calls `_on_error` by hand. Two assertions on `capfd` stderr (`"TypeError" not in` and
+`"_on_error" not in`) pin the slot-signature path — that is the assertion the red run
+failed — and the visible status is asserted on the messages this viewer emits: the refusal
+wording, the file's own name, the backend's non-empty `errorString()` reproduced verbatim
+inside the message (so the explanation survived the signal), and the FFmpeg-preview hint.
+(2) *A successful playback transition does not produce a failure status* —
+`tests/test_viewer.py::test_a_successful_playback_transition_produces_no_failure_status`:
+the real `make_mixed` film through the same button, barrier to
+`playbackState() == PlayingState` (179 loop turns observed in an equivalent run), then
+`player.error() == QMediaPlayer.NoError`, `seen == []` (the success path emits no status
+message at all, so a handler made over-eager — e.g. the no-argument `errorChanged` route
+without its `NoError` guard — fails here), and no `TypeError` in that test's stderr.
+
+**Deferred findings, recorded not fixed.** This task **closes** the TASK_19 deferred
+finding (2), carried into TASK_19c: the `errorChanged`-to-`_on_error(self, error)`
+arity mismatch in `SourceViewer`. Adjacent and deliberately not fixed:
+`ui/main_window.py:2317` connects the same no-parameter `errorChanged` to
+`_on_preview_playback_error(self, *_args)`, which reports "the playback backend cannot
+play the generated preview" without ever checking `preview_player.error()`, so a property
+change back to `NoError` would be reported as a failure — same signal-arity family, no
+check here exercises it.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
