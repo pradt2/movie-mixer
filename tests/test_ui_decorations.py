@@ -16,6 +16,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 from core_helpers import audio_source
+from gui_helpers import parked_decoration_decoding
 from media_fixtures import (
     HAS_FFMPEG,
     make_colour_steps,
@@ -423,6 +424,251 @@ def test_a_timeline_without_a_decoration_layer_is_complete(qapp_instance: QAppli
     timeline.set_decoration_source(None, {})
     qapp_instance.processEvents()
     assert ink_of(timeline) > 100
+    timeline.hide()
+
+
+# ------------------------------------------------- obsolete work (TASK_21b)
+class Measured:
+    """A stand-in decoration value: only its size matters to the cache."""
+
+    nbytes = 4096
+
+
+def spaced_clips(count: int) -> tuple[Clip, ...]:
+    """``c0``…``c{count-1}``: five output seconds each, five seconds apart."""
+    return tuple(
+        Clip(f"c{i}", "aa", 1, "at", F(i * 10), F(i * 10 + 5), F(i * 10))
+        for i in range(count)
+    )
+
+
+def spies(layer: ClipDecorations) -> tuple[list[str], list[str]]:
+    """What the timeline was told to repaint, and what was complained about."""
+    landed: list[str] = []
+    complained: list[str] = []
+    layer.changed.connect(landed.append)
+    layer.complained.connect(complained.append)
+    return landed, complained
+
+
+def test_a_late_decoration_for_a_replaced_session_never_repopulates_the_cache(
+    qapp_instance: QApplication, monkeypatch
+):
+    """A relink, New or Open invalidates the layer while a decode is running.
+
+    The decode is stopped through the token this layer handed it, and even a decode
+    that answers anyway is refused: nothing from the replaced session enters this
+    cache or repaints this timeline, and the current view still gets its own.
+    """
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    layer = make_layer()
+    source = audio_source("aa", end=F(100))
+    clip = Clip("a1", "aa", 1, "at", F(0), F(60), F(0))
+    project = audio_project((clip,))
+    material = material_for(Path(__file__), source)
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 1
+    assert gate.wait_for(1), "the extraction never started"
+    landed, complained = spies(layer)
+
+    layer.invalidate()  # relink / New / Open: this is not the same session
+    assert layer.pending == 0, "work for the replaced session is still outstanding"
+    assert gate.token(0).is_set(), "the decode nobody waits for was never told to stop"
+
+    gate.release.set()
+    assert gate.wait_answered(1), "the parked decode never answered"
+    qapp_instance.processEvents()
+    assert layer.cached_bytes == 0, "the replaced session repopulated this cache"
+    assert landed == [], "a superseded decoration repainted the timeline"
+    assert complained == []
+    assert layer.reason_for(clip.id) is None
+    # and this session's own decoration still arrives
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 1
+    assert gate.wait_for(2), "the current view's decode never started"
+    assert not gate.token(1).is_set(), "the current view's decode was cancelled too"
+    assert wait_for(qapp_instance, lambda: layer.cached_bytes > 0), (
+        "the current view's decoration never arrived"
+    )
+    assert layer.pending == 0
+
+
+def test_a_stale_failure_does_not_mark_the_current_view_undecodable(
+    qapp_instance: QApplication, monkeypatch
+):
+    """A failure from a replaced session says nothing and abandons nothing.
+
+    ``_abandoned`` is what stops a plan being decoded again on every repaint, so a
+    stale failure would keep the new file's clips drawn as shapes for a reason that
+    belongs to the old one.
+    """
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    layer = make_layer()
+    source = audio_source("aa", end=F(100))
+    clip = Clip("a1", "aa", 1, "at", F(0), F(60), F(0))
+    project = audio_project((clip,))
+    material = material_for(Path(__file__), source)
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 1
+    assert gate.wait_for(1)
+    landed, complained = spies(layer)
+
+    layer.invalidate()
+    gate.failure = "stream 1: cannot decode the requested range"
+    gate.release.set()
+    assert gate.wait_answered(1)
+    qapp_instance.processEvents()
+    assert complained == [], "a failure for the replaced session was reported"
+    assert landed == []
+    assert layer.reason_for(clip.id) is None, "the old failure is shown on the new view"
+    assert layer.cached_bytes == 0
+    # the new session may still ask: the plan was not abandoned by the old failure
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 1
+    gate.failure = None
+    assert wait_for(qapp_instance, lambda: layer.cached_bytes > 0)
+
+
+def test_an_answer_the_layer_no_longer_waits_for_is_refused(
+    qapp_instance: QApplication, monkeypatch
+):
+    """The scheduling half, measured on its own.
+
+    A worker whose token was set answers nothing, so an answer that reaches this
+    slot is the race around it: an emission that left the worker before the
+    invalidation. What is checked is the whole identity that was asked for — asset,
+    stream, file identity, grid and step — so nothing is filed for a pass that no
+    longer wants it, and a stale failure neither sticks nor silences the plan.
+    """
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    layer = make_layer()
+    source = audio_source("aa", end=F(100))
+    clip = Clip("a1", "aa", 1, "at", F(0), F(60), F(0))
+    project = audio_project((clip,))
+    material = material_for(Path(__file__), source)
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 1
+    assert gate.wait_for(1), "the extraction never started"
+    stale_key = next(iter(layer._queued))
+
+    layer.invalidate()
+    gate.release.set()
+    assert gate.wait_answered(1)
+    qapp_instance.processEvents()
+    assert layer.cached_bytes == 0, "the worker delivered an answer it should have dropped"
+
+    landed, complained = spies(layer)
+    layer._take_ready(clip.id, stale_key, Measured())
+    layer._take_failure(clip.id, stale_key, "stream 1: cannot decode the requested range")
+    qapp_instance.processEvents()
+    assert layer.cached_bytes == 0, "an answer for a superseded pass entered the cache"
+    assert layer.reason_for(clip.id) is None, "a failure for a superseded pass stuck"
+    assert landed == [] and complained == []
+    assert layer.pending == 0
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 1, (
+        "the superseded plan was abandoned for the session that replaced it"
+    )
+
+
+def test_a_view_that_moved_on_cancels_the_decode_it_left_behind(
+    qapp_instance: QApplication, monkeypatch
+):
+    """Only the current view's keys are outstanding, and the newest one still lands.
+
+    A re-request for material that is still wanted — the same asset, stream, file,
+    grid and step — must leave the decode running: the bound is what the view no
+    longer asks for, not every decode in flight.
+    """
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    layer = make_layer()
+    source = audio_source("aa", end=F(10 ** 6))
+    project = audio_project(spaced_clips(16))
+    material = material_for(Path(__file__), source)
+    assert layer.request(project, material, F(0), F(30), F(20), (0, 0)) == 3
+    assert gate.wait_for(1)
+    assert layer.pending == 3
+    landed, _complained = spies(layer)
+
+    assert layer.request(project, material, F(0), F(30), F(20), (0, 0)) == 0
+    assert not gate.token(0).is_set(), "work the view still wants was cancelled"
+
+    # the user scrolls far away: the old view's work is not what is outstanding now
+    assert layer.request(project, material, F(100), F(130), F(20), (0, 0)) == 3
+    assert layer.pending == 3, f"{layer.pending} jobs outstanding for a view wanting 3"
+    assert gate.token(0).is_set(), "the decode the new view does not want kept running"
+
+    gate.release.set()
+    assert wait_for(qapp_instance, lambda: layer.pending == 0), "the new view's work stalled"
+    assert set(landed) == {"c10", "c11", "c12"}, (
+        f"a decoration the current view does not ask for landed: {landed}"
+    )
+    assert layer.cached_bytes > 0, "the current view's decorations never arrived"
+
+
+def test_an_invalidation_starts_no_queued_work_and_the_replacement_lands(
+    qapp_instance: QApplication, monkeypatch
+):
+    """A clear/replacement pair leaves only the new pass's work — and runs no old work.
+
+    Only one decode runs at a time, so the other two are still waiting in the queue
+    when the layer is invalidated. They must be refused there, not decoded into a
+    cache that has already been emptied.
+    """
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    layer = make_layer()
+    source = audio_source("aa", end=F(10 ** 6))
+    project = audio_project(spaced_clips(16))
+    material = material_for(Path(__file__), source)
+    assert layer.request(project, material, F(0), F(60), F(20), (0, 0)) == 6
+    assert gate.wait_for(1)
+    assert layer.pending == 6
+
+    layer.invalidate()
+    assert layer.pending == 0
+
+    assert layer.request(project, material, F(100), F(130), F(20), (0, 0)) == 3
+    assert layer.pending == 3
+    gate.release.set()
+    assert wait_for(qapp_instance, lambda: layer.pending == 0), (
+        "the replacement view's work stalled"
+    )
+    assert len(gate.calls) == 4, (
+        f"{len(gate.calls) - 4} jobs the invalidated pass left behind were still decoded"
+    )
+    assert len(layer._envelopes.entries) == 3, (
+        "the invalidated pass's decorations filled the replacement's cache"
+    )
+
+
+def test_a_view_with_nothing_to_decode_leaves_nothing_outstanding(
+    qapp_instance: QApplication, monkeypatch
+):
+    """The material disappearing is a stop request, not a reason to keep decoding.
+
+    Offline media, a replaced document or a timeline handed no layer means no clip on
+    screen can be decoded: what is owed for the old view is cancelled rather than
+    answered into a timeline that no longer asks for it.
+    """
+    from video_editor.ui.timeline import Timeline
+
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    layer = make_layer()
+    timeline = Timeline()
+    timeline.resize(900, 300)
+    timeline.show()
+    source = audio_source("aa", end=F(10 ** 6))
+    project = audio_project(spaced_clips(16))
+    material = material_for(Path(__file__), source)
+    timeline.set_project(project)
+    timeline.set_view(F(0), F(20))
+    timeline.set_decoration_source(layer, material)
+    qapp_instance.processEvents()
+    assert layer.pending > 0, "the timeline asked for nothing while it had material"
+    assert gate.wait_for(1)
+
+    timeline.set_decoration_source(layer, {})  # no material: nothing can be decoded
+    qapp_instance.processEvents()
+    assert layer.pending == 0, "work for a view with no material is still outstanding"
+    assert gate.token(0).is_set(), "the decode for the old view kept running"
+    gate.release.set()
+    assert gate.wait_answered(1)
+    qapp_instance.processEvents()
+    assert layer.cached_bytes == 0, "the abandoned view filled the cache"
     timeline.hide()
 
 

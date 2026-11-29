@@ -4379,6 +4379,131 @@ DONE
 
 ---
 
+## TASK_21b — Make decoration requests and completions session-safe — DONE
+
+**Single outcome.** `src/video_editor/ui/decorations.py` (the decoration queue now lives in
+`DecorationWorker` behind one mailbox lock — at most one decode in flight, `submit()` applying
+one scheduling pass's new keys *and* the keys it replaced in a single step, `invalidate()`
+refusing everything queued and setting the running decode's token, a **per-job** cancellation
+token handed to `audio_envelope` / `video_strip` instead of the worker's shutdown event, and an
+answer emitted only while that token is still unset — plus `ClipDecorations.clear_pending()`,
+`invalidate()` reaching the worker, and a pending-identity gate in `_take_ready` /
+`_take_failure`) and `src/video_editor/ui/timeline.py` (`set_decoration_source` stops a replaced
+provider owing work to this timeline; `_schedule_decorations` turns "no material" into a stop
+request instead of returning silently). Tests: `tests/test_ui_decorations.py` (+6 checks),
+`tests/test_ui_decoration_wiring.py` (+2 checks), and `ParkedDecoding` /
+`parked_decoration_decoding` added to `tests/gui_helpers.py` because both named files need the
+same gated extraction. Untouched: the cache classes and their budgets, `plan()` and the key
+shape, `MAX_QUEUED_JOBS`, the `changed` / `complained` signals, and `media/thumbnails.py` /
+`media/waveform.py` (they already honoured a `cancel` Event — they are now handed a real one).
+
+**Observation.** The worker had one cancellation, its own shutdown event, and nothing else ever
+set it; `invalidate()` cleared the caches, `_queued` and `_abandoned` but left the queue
+untouched. So a decode scheduled by a replaced document, a relinked file or a view that had
+scrolled away still ran, and its answer was filed unconditionally: `_take_ready` put it in the
+cache and repainted the clip, and `_take_failure` recorded a reason and marked the plan abandoned
+for whichever view was current when it happened. There was also no bound tying the outstanding
+work to the current view: every key an earlier pass queued stayed pending until it answered.
+Measured on the pre-change tree with this task's own command: **8 failed / 29 passed / 0 skipped
+in 18.24 s (exit 1)**, all 8 being the new checks and each failing on its product assertion —
+`the decode nobody waits for was never told to stop` (`assert False … is_set()`), `a failure for
+the replaced session was reported` (`assert ['stream 1: c…'] == []`), `the worker delivered an
+answer it should have dropped` (`assert 200 == 0` cached bytes), `6 jobs outstanding for a view
+wanting 3` (`assert 6 == 3` pending), `5 jobs the invalidated pass left behind were still
+decoded` (`assert 9 == 4` started decodes), `work for a view with no material is still
+outstanding`, `the replaced session's decoration work is still owed` (`assert 2 == 0`), and for
+the relink `the replaced file's measurement survived the relink` (the old file's envelope key
+present in `_envelopes.entries`). The two negative controls inside the new checks — a
+re-request for the same key leaves the running decode alone, and the current view's own answer
+does arrive — were already green and stay green.
+
+**Change.** `DecorationWorker` keeps `_jobs` (ordered, keyed by the plan key) and `_active` (the
+running job and its token) under `_mailbox`, the shape of TASK_20/20c: `submit(jobs, stale)`
+publishes a pass and drops the keys it replaced in one step, setting the token only when the
+running job's key is among them; `_take()` claims a job and its token in one step, so a job
+refused by `submit` or `invalidate` never starts — a decode that *begins* after the file was
+replaced cannot be undone by refusing its answer; `_handle()` re-checks the token before emitting
+success, failure or the file-identity refusal, so a decode that answers late for a superseded
+pass says nothing at all. The extractors now receive that per-job token, which is what
+TASK_17b/17b2 already listened for and the worker previously never set; `stop()` sets it as well
+as `_stopping`. On the layer side `request()` collects the keys this pass wants, subtracts the
+ones it no longer does from `_queued` and hands both halves to the worker; a pass that hits the
+queue cap did not see every visible clip, so it drops nothing and the cap alone bounds it (the
+existing scan-cost behaviour and `test_the_request_queue_is_capped` are unchanged).
+`_take_ready` / `_take_failure` accept an answer only while its key is still pending — the half
+that covers an emission already on its way when the view or the file changed — which also stops a
+stale failure adding to `_abandoned`, where it would keep the new file's clips drawn as shapes
+for the old file's reason. `invalidate()` (relink, Open, and New / restore through the timeline's
+empty-material path) now reaches the worker; `clear_pending()` is the narrower call for "nothing
+here is decodable any more", which keeps what is already decoded. `decorations.py`'s module
+docstring was extended where it described the queue as merely capped.
+
+**Acceptance and evidence.**
+1. *A delayed decoration for an old session or a changed clip/key after relink / track change
+   cannot repopulate the current cache or timeline; a stale failure is likewise ignored* —
+   `test_a_late_decoration_for_a_replaced_session_never_repopulates_the_cache` (invalidate with a
+   decode parked: its token is set, and because that decode answers anyway the refusal is
+   measured end to end — `cached_bytes == 0`, no `changed` repaint, no `complained`,
+   `reason_for(…) is None`);
+   `test_a_stale_failure_does_not_mark_the_current_view_undecodable` (the same park answering as a
+   `WaveformError`: nothing reported, `reason_for` still None, and the plan is re-requestable
+   rather than abandoned); `test_an_answer_the_layer_no_longer_waits_for_is_refused` (the
+   scheduling half on its own: an answer and a failure delivered for a key that is no longer
+   pending are both refused, and the key is not marked abandoned);
+   `test_a_relink_refuses_the_old_file_s_answer_and_shows_the_new_file_s` (real window, relink
+   while the first strip is parked: the queued old-file envelope is dropped — `started_for(tone)
+   == 0` before and after the release — its key never appears in `_envelopes.entries`, and the
+   relinked file's own envelope arrives through `envelope_for`); and
+   `test_a_replaced_document_stops_the_previous_document_s_extractions` (New/Open: pending 0, the
+   parked token set, the late failure leaves the cache empty with `complained` empty and no
+   "Timeline picture unavailable" in the status bar).
+2. *Repeated requests and clear/replacement leave only current bounded pending work; a cancelled
+   worker sees its token and the latest valid result appears* —
+   `test_a_view_that_moved_on_cancels_the_decode_it_left_behind` (three keys for the first view; a
+   re-request for those same keys leaves the running decode's token unset; after scrolling to a
+   disjoint view `pending == 3` not 6, the left-behind token is set, and the only clips whose
+   decorations land are `c10`–`c12`);
+   `test_an_invalidation_starts_no_queued_work_and_the_replacement_lands` (the two queued-but-
+   unstarted jobs of an invalidated pass never start: `len(gate.calls) == 4` rather than 9, and
+   the cache ends holding exactly the replacement's 3 entries);
+   `test_a_view_with_nothing_to_decode_leaves_nothing_outstanding` (`set_decoration_source(layer,
+   {})`: pending 0, the parked decode's token set, cache still empty). The token asserted in those
+   three checks is the one the media layer honours, captured by `ParkedDecoding.__call__` from its
+   `cancel=` argument.
+
+**Checks.** Red baseline for the task's own command before any source edit: 8 failed / 29 passed /
+0 skipped in 18.24 s (exit 1). After the change, one intermediate run of the same command was 35
+passed / 2 failed in 39.23 s; both failures were defects of the new checks, not of the product —
+one read `gate.token(1)` before the replacement pass's decode had started (IndexError inside the
+helper) and one waited for a parked decode to answer without first waiting for it to be started,
+so the invalidated queue had correctly dropped it — fixed by adding the missing `gate.wait_for(…)`
+waits. Final run of `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+tests/test_ui_decorations.py tests/test_ui_decoration_wiring.py`: **37 passed / 0 failed / 0
+skipped in 9.26 s** (exit 0). No existing expectation in either named file needed adapting: all 29
+pre-existing checks pass unchanged, including the real-FFmpeg delivery checks and the capped-queue
+check. `.venv/bin/python -m ruff check src/video_editor/ui/decorations.py
+src/video_editor/ui/timeline.py tests/gui_helpers.py tests/test_ui_decorations.py
+tests/test_ui_decoration_wiring.py` → All checks passed (exit 0). No other suite and no desktop
+scripts were run. Nothing here is a claim about real-film playback: the media is the synthetic
+colour-step and 660/440 Hz tone fixtures, and the gated decodes use the product's own call shapes.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. `ClipDecorations.shutdown()` and `__del__` stop the worker and then `wait(5_000)`; if a decode
+   is still inside the worker when that expires, the `QThread` is destroyed while running and the
+   process aborts. Observed in the first pre-change run of this task's command (exit 134,
+   `QThread: Destroyed while thread 'clip-decorations' is still running`) with a decode that never
+   returns; not reproduced against real FFmpeg, whose passes now take a token that `stop()` sets.
+   Belongs to TASK_22a7 (an explicit stop/join contract for `ClipDecorations`).
+2. `MainWindow._apply_fresh_session` (New / restore) does not call `_forget_decorations()`, so a
+   replaced document's already-**cached** decorations (keyed by asset + stream + file identity)
+   survive until a relink or Open clears them; the outstanding work is cancelled here through the
+   timeline's empty-material path, and no check in this task depends on those entries being gone.
+   Not fixed: `main_window.py` is outside this task's named scope and no acceptance item needs it.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

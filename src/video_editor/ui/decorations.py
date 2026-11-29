@@ -13,8 +13,11 @@ so two nearby zoom levels share one cache entry instead of decoding everything
 again. Only the range the timeline is actually looking at is fetched (the window
 the timeline passes already includes its own margin). And the caches hold a
 limited number of bytes, evicting least recently used first. Requests are
-deduplicated by key and the queue is capped, so scrubbing through a two-hour
-film does not leave a backlog of obsolete decodes.
+deduplicated by key and the queue is capped, and one scheduling pass replaces the
+outstanding work with the keys it is asking for now — what the view no longer
+asks for is dropped, and a decode running for it is stopped — so scrubbing
+through a two-hour film does not leave a backlog of obsolete decodes, and no
+answer from a superseded pass or a superseded file is filed as if it were current.
 
 The same :meth:`ClipDecorations.plan` computes both the request and the lookup,
 which is what makes a hit possible: a decoration is asked for and drawn on
@@ -24,7 +27,6 @@ grid, same step.
 
 from __future__ import annotations
 
-import queue
 import threading
 import weakref
 from collections import OrderedDict
@@ -155,61 +157,175 @@ class _Cache:
 
 
 class DecorationWorker(QObject):
-    """Decodes one decoration at a time, stopping work nobody waits for."""
+    """Decodes one decoration at a time, stopping work nobody waits for.
+
+    The queue lives here, behind one lock (:attr:`_mailbox`) held only around
+    publishing, taking and clearing — the shape the still and source-step mailboxes
+    use (TASK_20, TASK_20c). So there is at most one decode in flight, every change
+    to what is queued is one step, and a job that is no longer wanted is either
+    dropped before it starts or has its token set, which is what
+    :func:`~video_editor.media.thumbnails.video_strip` and
+    :func:`~video_editor.media.waveform.audio_envelope` listen to. A job is validated
+    when it is taken (it is taken only while it is still queued) and again before its
+    answer is emitted, so a decode that answers late for a view that moved on says
+    nothing. The lock is never held across a decode or a signal emission.
+    """
 
     ready = Signal(str, object, object)  # clip id, key, Envelope | ThumbStrip
     failed = Signal(str, object, str)  # clip id, key, reason
 
-    def __init__(self, jobs: queue.SimpleQueue) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self._jobs = jobs
+        #: guards the mailbox and nothing else: the queued jobs and the token of the
+        #: job this thread is running
+        self._mailbox = threading.Lock()
+        self._jobs: OrderedDict[tuple, Job] = OrderedDict()
+        #: the job running on this worker's thread and its cancellation token, None
+        #: when none is; claimed and released under the mailbox lock, and a token a
+        #: superseding request can set
+        self._active: tuple[Job, threading.Event] | None = None
         self._stopping = threading.Event()
+        self._wake = threading.Event()
+
+    def submit(self, jobs: tuple[Job, ...], stale: frozenset[tuple]) -> None:
+        """Publish one scheduling pass: what it asks for, and what it replaced.
+
+        ``jobs`` are the keys this pass wants decoded; ``stale`` are the keys an
+        earlier pass queued that this view no longer asks for. Applying both in one
+        step is what keeps the outstanding work bounded by the current view: a queued
+        job for a stale key is dropped here, and the decode running on a stale key
+        has its token set, so a scroll does not leave a backlog of obsolete decodes
+        behind it. A job whose key is still wanted is left running untouched.
+        """
+        with self._mailbox:
+            for job in jobs:
+                self._jobs.pop(job.key, None)  # the newest ask for a key wins
+                self._jobs[job.key] = job
+            for key in stale:
+                self._jobs.pop(key, None)
+            self._supersede_if_stale(stale)
+            if jobs:
+                self._wake.set()
 
     def stop(self) -> None:
+        """Close this worker down: no more jobs, and the running one is stopped."""
         self._stopping.set()
+        with self._mailbox:
+            self._jobs.clear()
+            self._supersede()
+        self._wake.set()
+
+    def invalidate(self) -> None:
+        """Refuse everything queued and stop what is running; the thread keeps serving.
+
+        This is the half a caller asks for when it has **stopped waiting** — a new
+        document, a relinked file, a view with nothing decodable in it. Nothing here
+        replaces :meth:`submit`'s "want something else": both end the obsolete decode
+        rather than let it finish and be filed where nobody asked.
+        """
+        with self._mailbox:
+            self._jobs.clear()
+            self._supersede()
+
+    def _supersede(self) -> None:
+        """Tell the decode that is running that nobody wants its answer.
+
+        Called with the mailbox lock held, which is what makes "which job is running"
+        a fact: :meth:`_take` claims a token in the same step in which it clears the
+        slot, so either this sees that token or the take sees this change.
+        """
+        active = self._active
+        if active is not None:
+            active[1].set()
+
+    def _supersede_if_stale(self, stale: frozenset[tuple]) -> None:
+        """As :meth:`_supersede`, but only for a key the new pass no longer wants."""
+        active = self._active
+        if active is not None and active[0].key in stale:
+            active[1].set()
+
+    def _take(self) -> tuple[Job, threading.Event] | None:
+        """Claim the oldest queued job, or None when there is nothing to do.
+
+        Reading the queue and claiming the token are one step, so a job that was
+        dropped by :meth:`submit` or :meth:`invalidate` is never started: a decode
+        that begins after the file was replaced, or after the document was, is the
+        one case that cannot be undone by refusing its answer.
+        """
+        with self._mailbox:
+            if self._stopping.is_set() or not self._jobs:
+                return None
+            _key, job = next(iter(self._jobs.items()))
+            del self._jobs[job.key]
+            token = threading.Event()
+            self._active = (job, token)
+            return job, token
+
+    def _finish(self, token: threading.Event) -> None:
+        """Release the active slot this decode held."""
+        with self._mailbox:
+            active = self._active
+            if active is not None and active[1] is token:
+                self._active = None
+
+    def _wanted(self, token: threading.Event) -> bool:
+        """Is this decode still the one somebody is waiting for?"""
+        return not token.is_set() and not self._stopping.is_set()
 
     @Slot()
     def run(self) -> None:
-        """Pop jobs until the shutdown sentinel or a stop request."""
+        """Take jobs until shutdown. Woken by :meth:`submit`, polling as before."""
         while not self._stopping.is_set():
-            try:
-                job = self._jobs.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if job is None:
-                return
-            self._handle(job)
+            self._wake.wait(0.2)
+            with self._mailbox:
+                self._wake.clear()
+            while True:
+                taken = self._take()
+                if taken is None:
+                    break
+                self._handle(*taken)
 
-    def _handle(self, job: Job) -> None:
-        if self._stopping.is_set():
-            return
+    def _handle(self, job: Job, token: threading.Event) -> None:
+        """Decode one claimed job and answer only if it is still wanted."""
         if job.recorded is not None:
             # the file may have been replaced between scheduling and this decode:
             # measuring a different encode and drawing it over these clips would
             # look exactly like a correct waveform
             entry = check(job.path, Identity(*job.recorded), job.path.name)
             if not entry.usable:
-                self.failed.emit(job.clip_id, job.key, entry.describe())
+                self._finish(token)
+                if self._wanted(token):
+                    self.failed.emit(job.clip_id, job.key, entry.describe())
                 return
         try:
             if job.kind == "envelope":
                 value = audio_envelope(
                     job.path, job.source, start=job.start, duration=job.duration,
-                    bucket=job.step, cancel=self._stopping,
+                    bucket=job.step, cancel=token,
                 )
             else:
                 value = video_strip(
                     job.path, job.source, start=job.start, duration=job.duration,
                     interval=job.step, width=job.width, height=job.height,
-                    cancel=self._stopping,
+                    cancel=token,
                 )
         except (MeasurementCancelled, ExtractionCancelled):
+            self._finish(token)
             return  # superseded or shutting down: nothing happened, say so by silence
         except (WaveformError, ThumbnailError) as exc:
-            self.failed.emit(job.clip_id, job.key, str(exc))
+            self._finish(token)
+            if self._wanted(token):
+                self.failed.emit(job.clip_id, job.key, str(exc))
             return
         except Exception as exc:  # pragma: no cover - last-resort guard
-            self.failed.emit(job.clip_id, job.key, f"decoration failed: {exc}")
+            self._finish(token)
+            if self._wanted(token):
+                self.failed.emit(job.clip_id, job.key, f"decoration failed: {exc}")
+            return
+        self._finish(token)
+        if not self._wanted(token):
+            # the decode answered after the view moved on: its pictures are not what
+            # the timeline is drawing, and filing them would make them reusable
             return
         self.ready.emit(job.clip_id, job.key, value)
 
@@ -235,15 +351,16 @@ class ClipDecorations(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._thread = _DecorationThread()
-        self._worker = DecorationWorker(self._jobs)
+        self._worker = DecorationWorker()
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.ready.connect(self._take_ready)
         self._worker.failed.connect(self._take_failure)
         self._envelopes = _Cache(ENVELOPE_BUDGET)
         self._strips = _Cache(STRIP_BUDGET)
+        #: keys this layer is still waiting for an answer to: what ``pending`` counts
+        #: and what an arriving answer has to be listed in to be filed at all
         self._queued: set[tuple] = set()
         # plans known to have failed: a broken stream must not be decoded again
         # on every repaint of the clips that point at it
@@ -270,11 +387,7 @@ class ClipDecorations(QObject):
         try:
             if not thread.isRunning():
                 return
-            try:
-                self._worker.stop()
-                self._jobs.put(None)
-            except (RuntimeError, AttributeError):  # worker already gone
-                pass
+            self._worker.stop()
             thread.requestInterruption()
             thread.quit()
             thread.wait(5_000)
@@ -286,7 +399,6 @@ class ClipDecorations(QObject):
         """Stop the worker and wake it so its thread can actually exit."""
         _LIVE.discard(self)
         self._worker.stop()
-        self._jobs.put(None)
         self._thread.quit()
         self._thread.wait(5_000)
 
@@ -366,8 +478,22 @@ class ClipDecorations(QObject):
         pixels_per_second: Fraction,
         box: tuple[int, int],
     ) -> int:
-        """Queue whatever the visible clips need; returns how many were queued."""
+        """Queue whatever the visible clips need; returns how many were queued.
+
+        One pass does two things. It asks for the keys the current view needs, and it
+        replaces the outstanding work with them: a key an earlier pass queued that
+        this view does not ask for is no longer pending, and if it is being decoded
+        its token is set. So the work that can still land is bounded by what is on
+        screen now — scrubbing across a film leaves no queue of obsolete decodes, and
+        nothing that belongs to a superseded view can arrive afterwards.
+
+        A pass that reaches the queue cap did not see every visible clip, so it drops
+        nothing: the cap already bounds what is outstanding.
+        """
         queued = 0
+        jobs: list[Job] = []
+        wanted: set[tuple] = set()
+        capped = False
         for clip in project.clips:
             # Cheap interval test first. A feature-length timeline has hundreds of
             # clips and only a handful are on screen; deciding that by comparison
@@ -384,15 +510,23 @@ class ClipDecorations(QObject):
             if not matter.path.is_file():
                 continue  # gone since the last refresh: there is nothing to decode
             planned = self.plan(clip, matter, out_from, out_to, pixels_per_second, box)
-            if (planned is None or planned.key in self._queued
-                    or planned.key in self._abandoned):
+            if planned is None:
+                continue
+            if planned.key in self._abandoned:
+                continue  # this plan already failed: not decoded again on a repaint
+            if planned.key in self._queued:
+                # still wanted: the work already queued for this key keeps its place,
+                # and cancelling it would decode the same pictures all over again
+                wanted.add(planned.key)
                 continue
             if self._cache_for(planned.kind).get(planned.key) is not None:
                 continue
             if len(self._queued) >= MAX_QUEUED_JOBS:
+                capped = True
                 break  # the view keeps moving; a capped queue keeps it responsive
             self._queued.add(planned.key)
-            self._jobs.put(Job(
+            wanted.add(planned.key)
+            jobs.append(Job(
                 clip_id=clip.id, source=matter.source, path=matter.path,
                 width=box[0], height=box[1], recorded=matter.recorded, **{
                     "kind": planned.kind, "key": planned.key, "start": planned.start,
@@ -400,6 +534,9 @@ class ClipDecorations(QObject):
                 },
             ))
             queued += 1
+        stale = frozenset() if capped else frozenset(self._queued - wanted)
+        self._queued -= stale
+        self._worker.submit(tuple(jobs), stale)
         return queued
 
     def _cache_for(self, kind: str) -> _Cache:
@@ -433,15 +570,36 @@ class ClipDecorations(QObject):
         return len(self._queued)
 
     def invalidate(self) -> None:
-        """Forget everything: a different project, or a file that changed."""
+        """Forget everything: a different project, or a file that changed.
+
+        The outstanding work goes with the caches: what is queued is refused and what
+        is being decoded has its token set, so a decoration for the replaced session
+        cannot arrive afterwards and repopulate this cache.
+        """
         self._envelopes.clear()
         self._strips.clear()
         self._queued.clear()
         self._abandoned.clear()
         self._failures.clear()
+        self._worker.invalidate()
+
+    def clear_pending(self) -> None:
+        """Stop the outstanding work and keep what is already decoded.
+
+        The view moved somewhere with nothing to decode — no material, no provider, a
+        layer the timeline no longer uses. Cancelling here is what stops those decodes
+        being finished, and their answers filed, for a timeline that no longer asks.
+        """
+        self._queued.clear()
+        self._worker.invalidate()
 
     @Slot(str, object, object)
     def _take_ready(self, clip_id: str, key: tuple, value) -> None:
+        if key not in self._queued:
+            # the pass that asked for this is no longer the current one: the worker
+            # stops its own superseded decodes, and this is the answer that was
+            # already on its way when the view or the file changed
+            return
         self._queued.discard(key)
         self._cache_for(key[0]).put(key, value)
         self._failures.pop(clip_id, None)
@@ -449,6 +607,8 @@ class ClipDecorations(QObject):
 
     @Slot(str, object, str)
     def _take_failure(self, clip_id: str, key: tuple, reason: str) -> None:
+        if key not in self._queued:
+            return  # a failure for a superseded pass says nothing about this view
         self._queued.discard(key)
         self._abandoned.add(key)
         if len(self._abandoned) > MAX_TRACKED_FAILURES * 8:

@@ -15,7 +15,12 @@ from pathlib import Path
 
 import pytest
 
-from gui_helpers import import_file, install_document, media_record
+from gui_helpers import (
+    import_file,
+    install_document,
+    media_record,
+    parked_decoration_decoding,
+)
 from media_fixtures import HAS_FFMPEG, make_colour_steps, make_tone
 from video_editor.core.commands import AddClipCommand, RegisterSourceCommand
 from video_editor.core.model import OutputSettings, Project, StreamSource, Track, TrackKind
@@ -215,3 +220,115 @@ def test_a_decoration_failure_is_stated_not_hidden(window, qapp_instance):
     message = win.statusBar().currentMessage()
     assert "Timeline picture unavailable" in message
     assert "cannot decode the requested range" in message
+
+
+# ------------------------------------------------ obsolete decorations (TASK_21b)
+def deliver(qapp_instance, predicate, seconds: float = 30.0) -> bool:
+    """Pump the window's event loop until the decoration layer has delivered."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        qapp_instance.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+@pytest.fixture()
+def gated_window(qapp_instance, tmp_path, monkeypatch):
+    """The same window, with the decoration decodes parked before any is asked for.
+
+    A decoration is produced on the layer's own thread, so an answer that arrives
+    late can only be measured by holding the extraction open — and the gate has to be
+    in place before the document that schedules the first pass is installed.
+    """
+    monkeypatch.setenv("VIDEO_EDITOR_PREVIEW_DIR", str(tmp_path / "previews"))
+    monkeypatch.setenv("VIDEO_EDITOR_RECOVERY_DIR", str(tmp_path / "recovery"))
+    monkeypatch.setenv("VIDEO_EDITOR_AUTOSAVE_SECONDS", "0")
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    steps = make_colour_steps(tmp_path)
+    tone = make_tone(tmp_path, "tone.wav", 660)
+    win = MainWindow()
+    install_document(
+        win, composition(), (media_record(steps, "steps"), media_record(tone, "tone"))
+    )
+    win.show()
+    qapp_instance.processEvents()
+    yield win, tmp_path, steps, tone, gate
+    gate.release.set()  # no parked decode may still be inside the worker at close
+    win.close()
+
+
+def test_a_replaced_document_stops_the_previous_document_s_extractions(
+    gated_window, qapp_instance
+):
+    """New / Open: a decoration for the replaced session lands nowhere in this window.
+
+    The late answer here is a failure on purpose: ignoring a stale failure is what
+    keeps the new document's clips from being drawn as undecodable and this window's
+    status bar from saying something that is not true of its own media.
+    """
+    win, _tmp, _steps, _tone, gate = gated_window
+    assert gate.wait_for(1), "the window never asked for a decoration"
+    token = gate.token(0)
+    complained: list[str] = []
+    win.decorations.complained.connect(complained.append)
+
+    win.install_document(EditorDocument())  # New / Open: a different session
+    assert win.decorations.pending == 0, (
+        "the replaced session's decoration work is still owed"
+    )
+    assert token.is_set(), "the decode nobody waits for kept running"
+
+    gate.failure = "stream 1: cannot decode the requested range"
+    gate.release.set()
+    assert gate.wait_answered(1), "the parked decode never answered"
+    qapp_instance.processEvents()
+    assert win.decorations.cached_bytes == 0, (
+        "the replaced session repopulated this window's cache"
+    )
+    assert win.decorations.pending == 0
+    assert complained == [], "a failure from the replaced session was reported"
+    assert win.decorations.reason_for("aud") is None
+    assert "Timeline picture unavailable" not in win.statusBar().currentMessage()
+
+
+def test_a_relink_refuses_the_old_file_s_answer_and_shows_the_new_file_s(
+    gated_window, qapp_instance
+):
+    """A relink while a strip is being measured: the old file's answer never lands.
+
+    This is the decoration half of what TASK_10 already requires of a relink: the
+    new file is what the timeline shows, whatever the previous file's queued decode
+    decides to do when it is finally let go — and the replacement's own waveform
+    still arrives.
+    """
+    win, tmp, _steps, tone, gate = gated_window
+    win.timeline.set_view(F(0), F(20))
+    assert gate.wait_for(1), "the window never asked for a decoration"
+    clip = next(c for c in win.session.project.clips if c.asset_id == "tone")
+    start, end = win.timeline.view_range()
+    planned = win.decorations.plan(
+        clip, win.decoration_material()[("tone", 0)], start, end,
+        win.timeline.pps, win.timeline._decoration_box(),
+    )
+    assert planned is not None and planned.kind == "envelope"
+
+    second = make_tone(tmp, "dub-440.wav", 440)
+    target = next(asset for asset in win.bin_controller.assets if asset.id == "tone")
+    assert win._relink_asset_to(target, second)
+    assert win._await_relink_outcome() == RELINK_APPLIED
+    assert win.decorations.pending, "the relinked file's own decoration was never asked for"
+    assert gate.started_for(tone) == 0, "a decode of the replaced file was still running"
+
+    gate.release.set()
+    matter = win.decoration_material()[("tone", 0)]
+    assert deliver(
+        qapp_instance,
+        lambda: win.decorations.envelope_for(clip, matter, start, end,
+                                             win.timeline.pps) is not None,
+    ), "the relinked file's waveform never arrived"
+    assert planned.key not in win.decorations._envelopes.entries, (
+        "the replaced file's measurement survived the relink"
+    )
+    assert gate.started_for(tone) == 0, "a decode of the replaced file started late"

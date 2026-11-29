@@ -131,8 +131,12 @@ class Timeline(QAbstractScrollArea):
 
         ``provider`` may be None and ``material`` empty — no pictures, no
         waveforms — and the timeline is still a complete, honest view: clip
-        geometry is the edit, decorations are a hint about its contents.
+        geometry is the edit, decorations are a hint about its contents. A layer
+        this timeline stops using stops owing work to it as well.
         """
+        previous = self._decorations
+        if previous is not None and previous is not provider:
+            previous.clear_pending()
         self._decorations = provider
         self._deco_material = dict(material)
         self._schedule_decorations()
@@ -145,7 +149,12 @@ class Timeline(QAbstractScrollArea):
 
     def _schedule_decorations(self) -> None:
         """Ask for what is on screen now. Cheap when the cache already has it."""
-        if self._decorations is None or not self._deco_material:
+        if self._decorations is None:
+            return
+        if not self._deco_material:
+            # nothing on screen can be decoded any more: what is still owed for the
+            # material that is gone is cancelled, not left to land on this timeline
+            self._decorations.clear_pending()
             return
         start, end = self.view_range()
         self._decorations.request(
