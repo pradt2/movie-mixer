@@ -67,13 +67,21 @@ What was measured (FFmpeg 8.1.3; raw JSON in the task record)
 All of it is one header read plus at most two bounded frame windows per stream,
 cached by file identity, because still-frame inspection happens on every playhead
 move and must not turn into a per-frame decode of the title.
+
+Those children belong to :func:`video_editor.media.process.run_process` (TASK_21c):
+they have a deadline, both pipes are drained while the child runs, and the caller's
+cancellation token reaches them. A **stopped** read is not a measurement of anything,
+so it is not caught here and never becomes a "this format is unknown" warning or a
+refusal: the runner's :class:`ProcessCancelled` passes through to the caller, which
+already has a word for "the user stopped this", and nothing is cached from that read —
+the next request for the same stream measures it again.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
-import subprocess
+import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -84,6 +92,18 @@ from typing import Any
 from ..core.model import Project
 from ..core.timeutils import ZERO
 from .ffprobe import bit_depth_of
+from .process import (
+    DEFAULT_CAPTURE_LIMIT,
+    CapturePolicy,
+    Keep,
+    ProcessCancelled,
+    ProcessError,
+    ProcessLaunchError,
+    ProcessOverflow,
+    ProcessResult,
+    ProcessTimeout,
+    run_process,
+)
 
 F = Fraction
 
@@ -135,6 +155,21 @@ PROBE_BUCKET_SECONDS = 1
 MAX_PROBED_STREAMS = 8
 
 PROBE_TIMEOUT_SECONDS = 30.0
+
+#: One probe's JSON answer, kept **strictly**. A truncated ``frames`` list would be
+#: read as a shorter look at the stream than the one that was made, which is the one
+#: thing this module must not invent, so a child answering past this is refused by
+#: name instead. Measured on FFmpeg 8.1.3 with this module's own option lists and the
+#: picture-capability fixtures: the stream-header read is at most 2 111 B and one
+#: 8-picture window at most 5 015 B (HDR-Metadata H.265), so this ceiling is over a
+#: thousand times the largest answer asked for here, and the same 8 MiB the other
+#: bounded ffprobe reads in this package use (``framegrab.WINDOW_PROBE_JSON_LIMIT``).
+PROBE_JSON_LIMIT = 8 * 1024 * 1024
+
+#: ffprobe's own log for one probe: a diagnostic, so one measured pipe-full (the
+#: Linux pipe capacity, ``/tmp/opencode/m13/pipe_probe.log``) of its **tail** is kept
+#: — its failure line is at the end — and nothing larger is ever held.
+DIAGNOSTIC_LIMIT = DEFAULT_CAPTURE_LIMIT
 
 #: What a window that produced no picture is called in a message.
 UNREADABLE_WINDOW = "no picture could be decoded in the window that was read"
@@ -288,10 +323,49 @@ def _decimal(value: Fraction) -> str:
     return f"{float(value):.9f}"
 
 
-def _run(args: list[str], timeout: float, what: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    args: list[str],
+    timeout: float,
+    what: str,
+    cancel: threading.Event | None = None,
+) -> ProcessResult:
+    """One probe child, owned by :func:`video_editor.media.process.run_process`.
+
+    This replaced ``subprocess.run(capture_output=True)`` (TASK_21c), which could not
+    see a token, gave no reap guarantee, and kept however much the child answered.
+    The same argv now runs on the runner, so:
+
+    * ``cancel`` is read before launching and while waiting, independent of output, and
+      a running child is terminated, reaped and reported as
+      :class:`~video_editor.media.process.ProcessCancelled`. That answer says **nothing**
+      about the picture format, so it is deliberately not converted here: turning a
+      stopped read into the "this format is unknown" warning would let a request the
+      caller already stopped make a statement about the file it no longer wants measured;
+    * stdout is kept **strictly** up to :data:`PROBE_JSON_LIMIT`, because half a JSON
+      answer would be parsed as a real, shorter measurement;
+    * ffprobe's log is kept as a tail of :data:`DIAGNOSTIC_LIMIT`, where its own failure
+      line is.
+
+    A non-zero exit is still returned, not raised: the caller says what it means, and a
+    stream that could not be read stays a named gap in the measurement rather than a
+    claim about its format.
+    """
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        return run_process(
+            args,
+            timeout=timeout,
+            cancel=cancel,
+            capture=CapturePolicy(
+                stdout_limit=PROBE_JSON_LIMIT,
+                stdout_keep=Keep.STRICT,
+                stderr_limit=DIAGNOSTIC_LIMIT,
+                stderr_keep=Keep.TAIL,
+            ),
+        )
+    except ProcessCancelled:
+        # not a measurement, and never one: this is the caller's own stop
+        raise
+    except (ProcessTimeout, ProcessLaunchError, ProcessOverflow, ProcessError) as exc:
         raise PictureCapabilityError(f"cannot {what}: {exc}") from exc
 
 
@@ -375,6 +449,7 @@ def probe_picture_format(
     from_time: Fraction = ZERO,
     frames: int = PICTURE_STRUCTURE_FRAMES,
     timeout: float = PROBE_TIMEOUT_SECONDS,
+    cancel: threading.Event | None = None,
 ) -> PictureFormatFacts:
     """Read one stream's header and the picture structure of bounded windows.
 
@@ -383,6 +458,12 @@ def probe_picture_format(
     convention :mod:`video_editor.render.graph` and :mod:`video_editor.media.framegrab`
     use. At most two windows are sampled, never the whole title: the head of the
     stream, which every container family answers, and the requested position.
+
+    ``cancel`` is the calling request's token: it reaches every child this measurement
+    starts. A cancelled read is **not** a :class:`PictureCapabilityError` and not a
+    :class:`PictureFormatFacts` with a note in it — it is the runner's
+    :class:`~video_editor.media.process.ProcessCancelled`, because "the user stopped
+    this" and "this file's format could not be read" are different facts.
     """
     tool = ffprobe or shutil.which("ffprobe")
     if tool is None:
@@ -395,13 +476,14 @@ def probe_picture_format(
         ],
         timeout,
         f"read the picture format of {name}",
+        cancel,
     )
     if header.returncode != 0:
         raise PictureCapabilityError(
             f"cannot read the picture format of {name}: "
-            f"{_last(header.stderr, f'exit status {header.returncode}')}"
+            f"{_last(header.stderr_text, f'exit status {header.returncode}')}"
         )
-    videos = _video_records(_payload(header.stdout, f"the picture format of {name}"))
+    videos = _video_records(_payload(header.stdout_text, f"the picture format of {name}"))
     position = next((i for i, r in enumerate(videos) if r.get("index") == stream_index), None)
     if position is None:
         raise PictureCapabilityError(
@@ -420,16 +502,16 @@ def probe_picture_format(
             f"{_decimal(start)}%+#{frames}" if start > ZERO else f"%+#{frames}",
             str(path),
         ]
-        window = _run(args, timeout, f"read the picture structure of {name}")
+        window = _run(args, timeout, f"read the picture structure of {name}", cancel)
         if window.returncode != 0:
             gaps.append(
                 f"at {float(start):.3f}s: "
-                f"{_last(window.stderr, f'exit status {window.returncode}')}"
+                f"{_last(window.stderr_text, f'exit status {window.returncode}')}"
             )
             continue
         try:
             pictures = _picture_records(
-                _payload(window.stdout, f"the picture structure of {name}")
+                _payload(window.stdout_text, f"the picture structure of {name}")
             )
         except PictureCapabilityError as exc:
             gaps.append(f"at {float(start):.3f}s: {exc}")
@@ -492,13 +574,18 @@ def clear_probe_cache() -> None:
 
 
 def _cached_probe(
-    path: Path, stream_index: int, ffprobe: str | None, from_time: Fraction
+    path: Path, stream_index: int, ffprobe: str | None, from_time: Fraction,
+    cancel: threading.Event | None = None,
 ) -> PictureFormatFacts:
     """One measurement per file identity, stream and sampling bucket.
 
     Size and modification time are part of the key, so a source replaced on disk is
     measured again instead of answered from the old encode — the same identity rule
     the source-availability checks use.
+
+    Only a measurement that was **made** is filed. A read that was cancelled raises
+    before anything is written down, so a stopped request cannot leave the next one
+    with an answer it never measured.
     """
     try:
         stat = Path(path).stat()
@@ -511,7 +598,7 @@ def _cached_probe(
     if found is not None:
         _PROBED.move_to_end(key)
         return found
-    facts = probe_picture_format(Path(path), stream_index, ffprobe, from_time)
+    facts = probe_picture_format(Path(path), stream_index, ffprobe, from_time, cancel=cancel)
     if identity is not None:  # an unreadable file is measured afresh every time
         _PROBED[key] = facts
         while len(_PROBED) > MAX_PROBED_STREAMS:
@@ -643,6 +730,7 @@ def check_picture_capabilities(
     plans: Iterable[Any],
     asset_paths: Mapping[str, Path],
     ffprobe: str | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[str, ...]:
     """Preflight every picture these plans show: refuse it, or warn about it.
 
@@ -660,6 +748,13 @@ def check_picture_capabilities(
     message naming the real problem; the preflight only adds that the format stayed
     unknown. Refusal is reserved for a format actually read off a stream: a stated field
     order, a decoded picture reporting fields, a stated transfer, or HDR metadata.
+
+    ``cancel`` is the calling request's token and reaches every probe child. A probe
+    stopped by it is none of the above: it leaves as the runner's
+    :class:`~video_editor.media.process.ProcessCancelled`, because a read that never
+    finished cannot support either a warning about the format or a refusal, and the
+    caller already has its own word for a stop it asked for. Nothing is cached from it,
+    so the next request for the same stream measures it again.
     """
     wanted = picture_streams(project, plans)
     warnings: list[str] = []
@@ -673,13 +768,14 @@ def check_picture_capabilities(
         # file's own content axis, the way the render graph addresses it
         from_time = max(ZERO, wanted[(asset_id, stream_index)] - offset)
         try:
-            facts = _cached_probe(Path(path), stream_index, ffprobe, from_time)
+            facts = _cached_probe(Path(path), stream_index, ffprobe, from_time, cancel)
         except PictureCapabilityError as exc:
             # A file that cannot be probed at all — gone, or not readable as media — is
             # not a *format* this renderer could draw wrongly: there is no picture here
             # to draw. The paths that resolve and decode the asset already report that
             # with a message naming the real problem, and this preflight must not talk
-            # over them; all it can honestly say is that the format is unknown.
+            # over them; all it can honestly say is that the format is unknown. A read
+            # the caller cancelled never reaches here: it left as ``ProcessCancelled``.
             warnings.append(
                 f"the picture in stream {stream_index} of {Path(path).name} could not be "
                 f"checked: {exc}, so interlaced or HDR picture in it may not have been "

@@ -1205,8 +1205,11 @@ five times the largest legal answer — and parsing only after the child has exi
 backend cannot address (TASK_17c), which discards stdout because its answer is the
 file on disk, keeps only a bounded tail of the log, and claims its output path with an
 exclusive create so one request can no longer overwrite another request's file or a
-file the caller already had.
-Still on their own `subprocess` calls: `media/capability.py` and `diagnostics.py`. Its binding properties, all
+file the caller already had; then the picture-capability preflight's header and
+picture-window reads (TASK_21c), which now carry the render job's and the still
+request's token, keep their JSON strictly bounded, and leave a stopped read as
+`ProcessCancelled` — never as a format warning, and never cached.
+Still on its own `subprocess` calls: `diagnostics.py`. Its binding properties, all
 measured (see the TASK_13, TASK_14, TASK_16 and TASK_17 records in
 `docs/progress.md`):
 

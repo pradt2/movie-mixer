@@ -1087,12 +1087,12 @@ def extract_composition_still(
     probes below resolve the tool themselves. It stays in the signature because
     callers pass it through to every media tool.
 
-    ``cancel`` is this request's token: it reaches the timing probe, the window's
-    picture read and the decode, and a token that is set stops the child that is
-    running rather than returning a picture nobody asked for. The capability
-    preflight's own probe is **not** on that token yet — it is still
-    ``media/capability.py``'s own ``subprocess.run`` — so a cancellation here lands
-    before the decode, not inside that preflight.
+    ``cancel`` is this request's token: it reaches the capability preflight's probe,
+    the timing probe, the window's picture read and the decode, and a token that is set
+    stops the child that is running rather than returning a picture nobody asked for.
+    A stop that lands inside the preflight answers as :class:`StillCancelled`, not as a
+    picture format that could not be checked: a probe that never finished says nothing
+    about how the stream is coded.
     """
     encode = ffmpeg or shutil.which("ffmpeg")
     if encode is None:
@@ -1118,7 +1118,11 @@ def extract_composition_still(
     # cannot draw is refused with its reason and its offending value. A black frame
     # reads no source at all, which is why the check sits after that early return.
     try:
-        check_picture_capabilities(project, [plan], asset_paths, ffprobe)
+        check_picture_capabilities(project, [plan], asset_paths, ffprobe, cancel=cancel)
+    except ProcessCancelled as exc:
+        # the preflight's probe was stopped, which is this request being stopped: it
+        # says nothing about the picture format and is not a decode failure
+        raise StillCancelled(f"cannot check the picture format: {exc}") from exc
     except PictureCapabilityError as exc:
         raise StillError(str(exc)) from exc
     clip = item.clip

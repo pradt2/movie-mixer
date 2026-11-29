@@ -18,7 +18,6 @@ rules say.
 
 from __future__ import annotations
 
-import subprocess
 from fractions import Fraction as F
 from pathlib import Path
 
@@ -405,7 +404,8 @@ def test_a_stream_is_measured_once_per_sampling_window(tmp_path, monkeypatch):
     """Stepping the playhead inside one bucket must not spawn more probes.
 
     Counted through the public preflight, because that is what the still path calls on
-    every playhead move.
+    every playhead move, and counted at the runner that owns each probe child (TASK_21c):
+    one call there is exactly one child.
     """
     from video_editor.media import capability
 
@@ -414,13 +414,13 @@ def test_a_stream_is_measured_once_per_sampling_window(tmp_path, monkeypatch):
     plan = build_plan(project, F(0), F(2))
 
     calls: list[list[str]] = []
-    real = subprocess.run
+    real = capability.run_process
 
     def counting(args, *rest, **kwargs):
         calls.append([str(item) for item in args])
         return real(args, *rest, **kwargs)
 
-    monkeypatch.setattr(capability.subprocess, "run", counting)
+    monkeypatch.setattr(capability, "run_process", counting)
     check_picture_capabilities(project, [plan], paths)
     first = len(calls)
     assert first == 2, "one header read and one picture window"

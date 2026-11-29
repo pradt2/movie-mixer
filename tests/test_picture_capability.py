@@ -17,7 +17,6 @@ or used only for its sound.
 
 from __future__ import annotations
 
-import subprocess
 from dataclasses import replace
 from fractions import Fraction as F
 from pathlib import Path
@@ -458,7 +457,7 @@ def test_stepping_the_playhead_does_not_probe_every_frame(tmp_path, monkeypatch)
     project, paths = one_clip_project(path)
 
     probes: list[list[str]] = []
-    real = subprocess.run
+    real = capability.run_process
 
     def counting(args, *rest, **kwargs):
         text = " ".join(str(item) for item in args)
@@ -468,7 +467,7 @@ def test_stepping_the_playhead_does_not_probe_every_frame(tmp_path, monkeypatch)
             probes.append([str(item) for item in args])
         return real(args, *rest, **kwargs)
 
-    monkeypatch.setattr(capability.subprocess, "run", counting)
+    monkeypatch.setattr(capability, "run_process", counting)
     for time in (F(0), F(2, 25), F(10, 25), F(18, 25), F(24, 25)):
         assert not extract_composition_still(project, paths, time).black
     assert len(probes) == 2, probes  # one header read and one picture window, in total

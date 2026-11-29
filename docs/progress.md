@@ -4504,6 +4504,116 @@ DONE
 
 ---
 
+## TASK_21c — Cancel the remaining picture capability probe — DONE
+
+**Single outcome.** `src/video_editor/media/capability.py` runs its two probe children on
+the TASK_13 runner: `_run` now calls `media/process.py::run_process` (stdout kept
+`Keep.STRICT` up to the new `PROBE_JSON_LIMIT`, ffprobe's log kept as a
+`DIAGNOSTIC_LIMIT` tail, the existing `PROBE_TIMEOUT_SECONDS` deadline unchanged) and takes
+an optional `cancel` token, which `probe_picture_format`, `_cached_probe` and
+`check_picture_capabilities` now accept and pass down; a **stopped** read leaves as
+`ProcessCancelled` — it is never converted into the "could not be checked" warning, never
+a refusal, and nothing is filed in `_PROBED` from it. Call sites: `render/exporter.py::render`
+hands the preflight the job's `cancel_event` and answers a stopped probe as
+`RenderCancelled`; `media/framegrab.py::extract_composition_still` hands it the still
+request's `cancel` and answers it as `StillCancelled`. Tests:
+`tests/test_picture_cancellation.py` (+3 checks). Untouched: every unsupported-format
+decision and refusal message, the sampling windows and bucketing, `_PROBED`'s key shape and
+budget, `render/preview.py` (see deferred finding 1), and `diagnostics.py`.
+
+**Observation.** The preflight still owned its own `subprocess.run(args, capture_output=True,
+timeout=30)` child: no token, no reap guarantee and no bound on the answer. So a still step
+or an export stopped while that read ran sat through its whole 30 s deadline, and the only
+answer the read could then give was the "could not be checked" warning — a statement about
+the file, produced by a read that never finished — after which the request carried on into
+the work that came next (for the still, a decode of a frame nobody wanted). Measured on the
+pre-change tree with these checks: the still check reported
+`cancel answered in 29.979 s` and the export check `cancel answered in 29.991 s` against the
+file's existing 1 s bound; the direct preflight check could not even start the child, because
+`check_picture_capabilities` had no `cancel` parameter at all.
+
+**Change.** `_run` returns the runner's `ProcessResult` and reads `stdout_text` /
+`stderr_text` where it used to read the decoded pipes; `ProcessTimeout`,
+`ProcessLaunchError`, `ProcessOverflow` and `ProcessError` keep the existing
+`cannot {what}: {exc}` shape, while `ProcessCancelled` is re-raised untouched so the caller
+answers with the stop it asked for. `PROBE_JSON_LIMIT` is 8 MiB, `Keep.STRICT` because half
+a `frames` list would be read as a shorter look at the stream than the one that was made:
+measured with this module's own option lists over the picture-capability fixtures, the
+largest header answer is 2 111 B (interlaced MPEG-TS) and the largest single 8-picture
+window 5 015 B (HDR-metadata H.265), so the ceiling is over a thousand times anything asked
+for here and matches the 8 MiB the other bounded ffprobe reads in this package use.
+`_cached_probe` files only a measurement that was made, so a cancelled read cannot leave the
+next request with an answer it never measured. Two probe-count checks
+(`tests/test_probe_capability.py::test_a_stream_is_measured_once_per_sampling_window`,
+`tests/test_picture_capability.py::test_stepping_the_playhead_does_not_probe_every_frame`)
+were re-pointed from `capability.subprocess.run` to `capability.run_process`: they count the
+same thing — one child per probe — because that is the call the children now go through.
+`docs/architecture.md`'s "Still on their own `subprocess` calls: `media/capability.py` and
+`diagnostics.py`" is corrected to name only `diagnostics.py`, and `framegrab`'s still
+docstring no longer says the preflight is off the token.
+
+**Acceptance and evidence.**
+1. *A blocked fake probe sees cancellation and returns promptly as cancellation, not
+   unsupported media; the next identical query can succeed* —
+   `test_a_blocked_capability_probe_answers_as_a_cancellation_not_an_unknown_format` (the fake
+   `cap_streams` header child is hung; setting the token answers in under the 1 s bound, the
+   child is reaped, no `process-runner-*` thread survives, the answer is `ProcessCancelled`,
+   **not** a `PictureCapabilityError` and never carries "could not be checked",
+   `capability._PROBED` is still empty, and the identical query asked again returns `()` — no
+   refusal, no warning — having run its own `cap_streams` (2) and `cap_frames` (1) probes);
+   `test_a_cancelled_capability_probe_stops_the_still_before_it_decodes` (same child, driven
+   through `extract_composition_still(cancel=token)`: `StillCancelled`, within the bound,
+   child reaped, and `call_count("decode") == 0` — a stopped preflight never decodes);
+   `test_a_blocked_capability_probe_cancels_an_export_as_a_cancellation` (the same child
+   inside `render(..., cancel_event=token)`: `RenderCancelled` and not `RenderError` — a
+   stopped probe is not a format this build cannot draw — within the bound, child reaped, no
+   destination and no `*.partial.*` file left).
+2. *Existing HDR/interlaced capability accept/refuse checks remain unchanged* — no rule,
+   threshold or message line in `capability.py` was edited (the diff touches only `_run`, the
+   `cancel` parameters, docstrings and comments), and the refusal/accept checks pass
+   unchanged: `test_export_refuses_and_says_why`, `test_a_chunked_render_refuses_before_any_chunk`,
+   `test_preview_refuses_the_same_way` and `test_a_still_frame_refuses_the_same_way` over all
+   five `REFUSING` shapes (field-coded H.264, interlaced MPEG-2, HDR10-PQ, HLG, HDR-static
+   metadata), `test_the_three_paths_say_exactly_the_same_thing` (export/preview/still text
+   byte-identical, so the new `except` clauses did not disturb the wording), the four
+   `RENDERABLE` renders plus `test_a_format_that_is_not_stated_is_warned_about_and_rendered`
+   and `test_ordinary_picture_produces_no_capability_message`, and `test_probe_capability.py`'s
+   `SHAPES` probe rows and decision-rule checks. None skipped on this machine.
+
+**Checks.** Red baseline before any source edit (this task's new nodes plus the two
+probe-count checks, `src/` reverted): **5 failed / 0 passed in 91.45 s (exit 1)** —
+`the 'cap_streams' child never started within 30.0 s` (no `cancel` parameter existed),
+`cancel answered in 29.979 s`, `cancel answered in 29.991 s`, and
+`module 'video_editor.media.capability' has no attribute 'run_process'` × 2. No new check was
+green pre-change. After the change, one run of
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+tests/test_picture_cancellation.py tests/test_picture_capability.py tests/test_probe_capability.py`
+→ **112 passed / 0 failed / 0 skipped in 71.87 s (exit 0)** (20 + 42 + 50 collected across the
+three named files; per-file counts from `--collect-only`). No intermediate red run was needed.
+`.venv/bin/python -m ruff check src/video_editor/media/capability.py
+src/video_editor/media/framegrab.py src/video_editor/render/exporter.py
+tests/test_picture_cancellation.py tests/test_picture_capability.py tests/test_probe_capability.py`
+→ All checks passed (exit 0). No other suite, no full-suite run and no desktop scripts were
+run. The bound measurements above are in `/tmp/opencode/m21c/measure.py` with the two pytest
+logs beside it. Nothing here is a claim about real-film playback: the children are the fake
+tool plus the product's own real-tool fixture checks that were already in these files.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. `render/preview.py::prepare_preview` still calls the preflight with no token — it runs
+   synchronously on the UI thread from `MainWindow._on_preview_requested` (before any render
+   request, and so before any preview token, exists) — so a blocked capability probe occupies
+   the window for its full 30 s deadline. Not fixed: there is no existing token to thread and
+   no acceptance item covers the preview path.
+2. The fake tool in `tests/test_picture_cancellation.py` has no role for `ffmpeg -encoders`,
+   so an export-path check there cannot use the fake `ffmpeg` at all: `resolve_tools` answers
+   "this FFmpeg cannot encode libx264" first. The new export check therefore passes the real
+   `ffmpeg` (used only for the encoder list) while the child under test stays the fake
+   `ffprobe` probe.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

@@ -762,10 +762,11 @@ def render(
     and never replaces a file that appeared or changed while it was running.
 
     ``cancel_event`` is the one token for the whole job and it travels all the way
-    down: tool capability probe, source-tail measurement, graph's stream
-    measurements, each encode, the chunk join, the duration probe and the final
-    verification. Setting it stops the child that is running, stops any later child
-    from starting, and leaves :class:`RenderCancelled` as the only outcome.
+    down: tool capability probe, the picture capability preflight, source-tail
+    measurement, graph's stream measurements, each encode, the chunk join, the duration
+    probe and the final verification. Setting it stops the child that is running, stops
+    any later child from starting, and leaves :class:`RenderCancelled` as the only
+    outcome.
     """
     ffmpeg, ffprobe = request.resolve_tools(cancel=cancel_event)
     plan = request.plan()
@@ -783,8 +784,15 @@ def render(
     # because stacking and clip edges do not depend on where a chunk is cut.
     try:
         capability_warnings = check_picture_capabilities(
-            request.project, plans, request.asset_paths, ffprobe
+            request.project, plans, request.asset_paths, ffprobe, cancel=cancel_event
         )
+    except ProcessCancelled as exc:
+        # a probe the job stopped is not a picture format and not a measurement that
+        # failed: it is this render being cancelled, and it must not warn its way past
+        # the gate it was asked to stop at
+        raise RenderCancelled(
+            "render cancelled while checking the picture formats"
+        ) from exc
     except PictureCapabilityError as exc:
         raise RenderError(str(exc)) from exc
 

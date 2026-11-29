@@ -1,12 +1,20 @@
-"""Every still, source-step and frame-index child belongs to the runner (TASK_17).
+"""Every still, source-step, frame-index and capability-probe child belongs to the runner.
 
-The still decode, the decoded-PTS probes and the frame index used to own their own
-``subprocess.run`` children: no token, no reap guarantee, and no limit on what a child
-could answer.  They now run on ``media/process.py::run_process``.  What is under test
-here is the **handling of a child**, so most children here are fake programs - a small
-executable that hangs, floods stderr, answers too much, or answers a hand-written
-amount - while two tests drive real FFmpeg on a real fixture, because a fake that
-behaves is not evidence that a real still still decodes.
+The still decode, the decoded-PTS probes, the frame index and the picture-capability
+preflight's two ffprobe reads used to own their own ``subprocess.run`` children: no
+token, no reap guarantee, and no limit on what a child could answer.  They now run on
+``media/process.py::run_process`` (TASK_17 for the picture reads, TASK_21c for the
+capability probe).  What is under test here is the **handling of a child**, so most
+children here are fake programs - a small executable that hangs, floods stderr, answers
+too much, or answers a hand-written amount - while two tests drive real FFmpeg on a real
+fixture, because a fake that behaves is not evidence that a real still still decodes.
+
+The capability preflight's own reads already have answers in the fake tool: its
+``-show_entries`` signatures are the ``cap_streams`` (header) and ``cap_frames`` (picture
+window) roles.  Both answer ordinary progressive SDR (``field_order progressive``,
+``color_transfer bt709``, ``interlaced_frame: 0``), so a preflight that **completes** over
+them says nothing at all, and the "could not be checked" wording belongs to a read that
+ran and could not answer.  Neither is what a cancellation may look like.
 
 Why the fixtures and the bounds are shaped like this.  The environment facts are the
 ones measured for ``media/process.py`` and recorded in ``/tmp/opencode/m13/``:
@@ -46,6 +54,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -64,6 +73,11 @@ from media_fixtures import (
 from video_editor.core.commands import AddClipCommand, RegisterSourceCommand
 from video_editor.core.model import OutputSettings, Project, StreamSource, Track, TrackKind
 from video_editor.media import framegrab
+from video_editor.media.capability import (
+    PictureCapabilityError,
+    check_picture_capabilities,
+    clear_probe_cache,
+)
 from video_editor.media.framegrab import (
     StillCancelled,
     StillError,
@@ -72,6 +86,9 @@ from video_editor.media.framegrab import (
 )
 from video_editor.media.frameindex import FrameIndex
 from video_editor.media.frameprobe import decoded_picture_times
+from video_editor.media.process import ProcessCancelled
+from video_editor.render.exporter import RenderCancelled, RenderError, RenderRequest, render
+from video_editor.render.plan import build_plan
 from video_editor.ui.render_worker import SourceStepWorker, StillWorker
 
 pytestmark = pytest.mark.skipif(not HAS_FFMPEG, reason="requires ffmpeg fixtures")
@@ -782,6 +799,160 @@ def test_a_superseded_frame_index_token_does_not_cancel_a_later_request(
     index.set_cancel(threading.Event())  # this request's token
     answer = index.answer_at_or_after(F(1))
     assert answer.pts == F(3, 2), answer.describe()
+
+
+# --------------------------------------- the picture capability preflight's children
+#
+# TASK_21c moved the preflight's header read and picture-window read onto the runner and
+# put them on the token of the request that asked for them.  Three claims are checked
+# here: the blocked child is terminated within the same bound as every other child; the
+# answer is a **cancellation**, never the "could not be checked" warning the old
+# un-cancellable read produced for a hung probe; and the next identical query runs its own
+# probe and answers normally, because a stopped read was never filed as a measurement.
+
+
+def test_a_blocked_capability_probe_answers_as_a_cancellation_not_an_unknown_format(
+    tmp_path, monkeypatch
+):
+    """A stopped probe says nothing about how the file is coded.
+
+    The old read was ``subprocess.run(timeout=30)`` with no token, so the only answer a
+    hung probe could give was that warning - a statement about the file - and the request
+    then carried on into whatever work came next.  Here the same child is gone within the
+    bound, the answer is the runner's cancellation, the probe cache is still empty, and
+    the identical question asked again measures the stream and says nothing, which is
+    what these fake answers mean for progressive SDR.
+    """
+    tools = FakeTools(tmp_path)
+    tools.install(monkeypatch, {"cap_streams": "hang"})
+    project, paths = placeholder(tmp_path)
+    plan = build_plan(project, F(0), F(2))
+    assert plan.video_items and plan.video_items[0].clip is not None, "nothing participates"
+    clear_probe_cache()
+    token = threading.Event()
+    answers: list = []
+
+    def ask() -> None:
+        try:
+            answers.append(
+                check_picture_capabilities(project, [plan], paths, tools.ffprobe, cancel=token)
+            )
+        except Exception as exc:  # the answer itself is what is under test here
+            answers.append(exc)
+
+    worker = threading.Thread(target=ask, name="test-capability-request", daemon=True)
+    worker.start()
+    child = tools.wait_for_call("cap_streams")
+    when = time.monotonic()
+    token.set()
+    worker.join(timeout=30)
+    assert not worker.is_alive(), "the preflight never came back from its cancelled probe"
+    answered = time.monotonic() - when
+    assert answered < CANCEL_BOUND_SECONDS, f"cancel answered in {answered:.3f} s"
+    assert_reaped(child)
+    assert live_runner_threads() == [], "a drain thread outlived the cancelled probe"
+
+    assert len(answers) == 1, f"the cancelled preflight answered {len(answers)} times"
+    stopped = answers[0]
+    assert isinstance(stopped, ProcessCancelled), f"a stopped probe answered as {stopped!r}"
+    assert not isinstance(stopped, PictureCapabilityError), (
+        f"a stopped read was reported as a capability answer: {stopped}"
+    )
+    assert "could not be checked" not in str(stopped), str(stopped)
+
+    from video_editor.media import capability
+
+    assert capability._PROBED == {}, f"a cancelled read was written down: {capability._PROBED}"
+
+    # the same question again, with no token: it runs its own probe and answers with
+    # what the file says, which for these answers is no refusal and no warning
+    tools.install(monkeypatch, {})
+    again = check_picture_capabilities(project, [plan], paths, tools.ffprobe)
+    assert again == (), f"the retried preflight had something to say: {again}"
+    assert tools.call_count("cap_streams") == 2, "the retry was answered without probing"
+    assert tools.call_count("cap_frames") == 1, "the retry never read the picture window"
+
+
+def test_a_cancelled_capability_probe_stops_the_still_before_it_decodes(
+    tmp_path, monkeypatch
+):
+    """The still request's token covers the first child it starts, not just the decode.
+
+    A step that is stopped while the preflight runs must answer ``StillCancelled``: the
+    un-cancellable read used to sit through its whole deadline and then either decode a
+    frame nobody asked for or report a still failure, and a stop reported as a failure is
+    the bug TASK_17 removed for the decode itself.
+    """
+    tools = FakeTools(tmp_path)
+    tools.install(monkeypatch, {"cap_streams": "hang"})
+    project, paths = placeholder(tmp_path)
+    token = threading.Event()
+    caught: list = []
+
+    def ask() -> None:
+        try:
+            extract_composition_still(project, paths, F(1), ffprobe=tools.ffprobe, cancel=token)
+        except StillError as exc:
+            caught.append(exc)
+
+    worker = threading.Thread(target=ask, name="test-still-preflight-request", daemon=True)
+    worker.start()
+    child = tools.wait_for_call("cap_streams")
+    when = time.monotonic()
+    token.set()
+    worker.join(timeout=30)
+    assert not worker.is_alive(), "the still never came back from its cancelled preflight"
+    answered = time.monotonic() - when
+    assert answered < CANCEL_BOUND_SECONDS, f"cancel answered in {answered:.3f} s"
+    assert_reaped(child)
+    assert len(caught) == 1 and isinstance(caught[0], StillCancelled), caught
+    assert tools.call_count("decode") == 0, "a stopped preflight went on to decode"
+
+
+def test_a_blocked_capability_probe_cancels_an_export_as_a_cancellation(tmp_path, monkeypatch):
+    """The render job's one token covers the preflight, and a stop is not a refusal.
+
+    ``ffmpeg`` is the real program here and only for the encoder list ``resolve_tools``
+    asks for before the preflight - the fake cannot answer that, and the child under test
+    is the fake ``cap_streams`` probe.  ``RenderCancelled`` and ``RenderError`` are the
+    two different answers the user gets, and a probe that was stopped must not be filed
+    among the formats this build cannot draw.
+    """
+    real_ffmpeg = shutil.which("ffmpeg")
+    assert real_ffmpeg is not None, "these tests need a real ffmpeg to list encoders"
+    tools = FakeTools(tmp_path)
+    tools.install(monkeypatch, {"cap_streams": "hang"})
+    project, paths = placeholder(tmp_path)
+    destination = tmp_path / "out.mp4"
+    token = threading.Event()
+    caught: list = []
+
+    def ask() -> None:
+        try:
+            render(
+                RenderRequest(
+                    project=project, asset_paths=paths, destination=destination,
+                    ffmpeg=real_ffmpeg, ffprobe=tools.ffprobe,
+                ),
+                cancel_event=token,
+            )
+        except Exception as exc:
+            caught.append(exc)
+
+    worker = threading.Thread(target=ask, name="test-render-preflight-request", daemon=True)
+    worker.start()
+    child = tools.wait_for_call("cap_streams")
+    when = time.monotonic()
+    token.set()
+    worker.join(timeout=30)
+    assert not worker.is_alive(), "the render never came back from its cancelled preflight"
+    answered = time.monotonic() - when
+    assert answered < CANCEL_BOUND_SECONDS, f"cancel answered in {answered:.3f} s"
+    assert_reaped(child)
+    assert len(caught) == 1 and isinstance(caught[0], RenderCancelled), caught
+    assert not isinstance(caught[0], RenderError), f"a stopped probe answered as {caught[0]}"
+    assert not destination.exists(), "a cancelled render published something"
+    assert list(tmp_path.glob("*.partial.*")) == [], "a cancelled render left a staging file"
 
 
 # ---------------------------------------------------------------- the UI workers
