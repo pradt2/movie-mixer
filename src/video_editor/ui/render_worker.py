@@ -778,6 +778,17 @@ class StillController(QObject):
     as the answer a window still wants: a caller can stop waiting without asking for a
     decode at all, and :meth:`invalidate` is the worker half of that. Which request
     identity an answer has to belong to is decided by the window (TASK_20b).
+
+    Shutdown is the same pair its owner was given for imports (TASK_22), exports
+    (TASK_22a1) and composition previews (TASK_22a2): :meth:`request_stop` is one-way and
+    never waits, and :meth:`join` waits on the calling thread and answers ``True`` only once
+    the worker thread has actually exited - which is also the child half of that answer,
+    because the runner terminates and reaps every FFmpeg child **before** the decode returns
+    (TASK_13/TASK_17). What makes this controller different from those three is that its
+    thread is **persistent**: it is started once, outlives every request and parks in
+    ``exec()`` between them, so stopping it means closing the mailbox *and* waking that loop,
+    and a wait that times out has to keep a thread that is still winding down instead of
+    letting go of a running ``QThread``.
     """
 
     finished = Signal(int, object)
@@ -794,6 +805,13 @@ class StillController(QObject):
         self._thread.start()
         self._generation = 0
         self._settled = True  # nothing asked for yet
+        #: guards the one-way shutdown flag together with the refusal in :meth:`request`, so
+        #: a stop request can never be raced by a request that queues and wakes the thread
+        #: anyway, and a stop can never miss a request queued a moment earlier
+        self._guard = threading.Lock()
+        #: set once by :meth:`request_stop`: nothing further is queued, nothing wakes the
+        #: loop, and the persistent thread is asked to exit
+        self._stopping = False
 
     def __del__(self) -> None:  # pragma: no cover - shutdown guard
         worker = getattr(self, "_worker", None)
@@ -808,6 +826,12 @@ class StillController(QObject):
     @property
     def generation(self) -> int:
         return self._generation
+
+    @property
+    def stopping(self) -> bool:
+        """True once this controller has been asked to stop for good (TASK_22a3)."""
+        with self._guard:
+            return self._stopping
 
     @property
     def busy(self) -> bool:
@@ -828,16 +852,26 @@ class StillController(QObject):
         no thread is spawned per request (and PySide6 exposes no ``QThread.wake``).
         *asset_identities* travels with the request so the decode can refuse a file
         that is no longer the one the project recorded.
+
+        A controller that has been asked to stop refuses the request **before** anything
+        is queued: no mailbox entry, no wake-up of the worker's loop, no decode and no
+        thread. It hands back ``0``, which is never a request identity (the first accepted
+        request of a controller is ``1``), so it names nothing its caller could wait for,
+        and it leaves :attr:`generation` alone: the decode that is still winding down keeps
+        the identity its answer depends on, which a phantom number here would take away.
         """
-        self._generation += 1
-        self._settled = False
-        self._worker.request(
-            self._generation, project, asset_paths, output_time, asset_identities
-        )
-        QMetaObject.invokeMethod(
-            self._worker, "process_request", Qt.ConnectionType.QueuedConnection
-        )
-        return self._generation
+        with self._guard:
+            if self._stopping:
+                return 0
+            self._generation += 1
+            self._settled = False
+            self._worker.request(
+                self._generation, project, asset_paths, output_time, asset_identities
+            )
+            QMetaObject.invokeMethod(
+                self._worker, "process_request", Qt.ConnectionType.QueuedConnection
+            )
+            return self._generation
 
     def invalidate(self) -> None:
         """Nobody is waiting for what this worker was asked for any more.
@@ -854,6 +888,73 @@ class StillController(QObject):
         """
         self._settled = True
         self._worker.invalidate()
+
+    def request_stop(self) -> None:
+        """Ask this controller to stop for good.  Idempotent, and it never waits.
+
+        From this instant :meth:`request` refuses every request **before** anything is queued
+        (no mailbox entry, no wake-up of the worker's loop, no decode and no thread), what the
+        worker had queued is closed, and the decode that is running is asked to stop through
+        the very ``threading.Event`` its cancellation token already is - the token
+        :func:`extract_composition_still` honours inside the runner (TASK_17), so setting it
+        ends the FFmpeg child instead of merely ignoring it, and no outcome is invented here.
+        Flag, mailbox and token change in one step, so a request can never slip a queued
+        wake-up past this one.
+
+        This worker's thread is **persistent**: it parks in ``exec()`` between requests, so
+        emptying the mailbox cannot end it.  ``QThread.quit()`` is the wake-up that makes that
+        parked loop leave.  It does not interrupt a decode that is winding down - that one
+        comes back through its own cancellation, and the loop exits afterwards - and a stop
+        that arrives before the loop ever started is remembered by Qt and ends it when it does
+        start, so an owner never waits on a thread it cannot see.
+
+        :attr:`busy` is cleared here because nothing is coming to clear it: a stopped decode
+        answers nothing.  What the stop deliberately does **not** do is wait for the thread or
+        the decode; :meth:`join` is how the owner waits, and how it learns whether it succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            self._settled = True
+            self._worker.stop()  # the mailbox lock: queued entry closed, active token set
+        thread = self._thread
+        if thread is not None:
+            thread.quit()  # idempotent, and it never waits for the loop to leave
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the still thread to end.  True only when this controller owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a controller that is
+        shutting down.  The wait is a plain ``QThread.wait`` on the calling thread: no
+        ``processEvents`` loop, no Qt object destroyed, and nothing dependent on GUI event
+        delivery.
+
+        ``True`` means the worker thread this controller started has exited, and that is also
+        the child half of the contract: the subprocess runner terminates and reaps every child
+        **before** the decode returns (TASK_13/TASK_17), so a thread that has ended owns no
+        FFmpeg process.  ``False`` means *timeout_ms* passed with a decode still winding down:
+        the thread, the worker and the child it owns are kept exactly as they were, so the
+        owner may ask again - a running ``QThread`` is never simply let go of.
+
+        The request's answer is queued like every other signal from that thread: a join proves
+        the work stopped, it does not deliver that answer, and nothing it waits for depends on
+        the delivery having happened.  A ``timeout_ms`` that is not a non-negative ``int`` is
+        refused with ``ValueError`` before anything is asked to stop.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        thread = self._thread
+        if thread is None:
+            return True  # nothing was ever owned, or an earlier join already waited for it
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while thread.isRunning():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False  # still decoding: thread, worker and its child are kept
+            if not thread.wait(max(1, int(remaining * 1000))):
+                continue  # re-read the clock and whether the thread is still there
+        return True
 
     def _deliver(self, generation: int, payload: object) -> None:
         if generation != self._generation:
@@ -877,12 +978,18 @@ class StillController(QObject):
         return not self.busy
 
     def shutdown(self) -> None:
-        """Stop the worker thread; call from ``closeEvent``."""
-        self._worker.stop()
-        thread = self._thread
-        if thread is not None and thread.isRunning():
-            thread.quit()
-            thread.wait(5_000)
+        """Stop the worker thread; call from ``closeEvent``.
+
+        The call ``MainWindow.closeEvent`` still makes, kept working while its owner is
+        rewired (TASK_22b): it is now :meth:`request_stop` followed by :meth:`join`, so it also
+        refuses anything later and closes the mailbox through TASK_20's lock.  Unlike the
+        bounded wait it replaces, a wait that times out keeps the live thread instead of
+        letting go of a running ``QThread``; :meth:`join` is the call that answers whether the
+        thread and its child are gone, and this one keeps its old ``None`` for the callers it
+        already has.
+        """
+        self.request_stop()
+        self.join(5_000)
 
 
 @dataclass(frozen=True)

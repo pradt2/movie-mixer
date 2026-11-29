@@ -5164,6 +5164,189 @@ DONE
 
 ---
 
+## TASK_22a3 — Give StillController an explicit stop/join contract — DONE
+
+**Single outcome.** `ui/render_worker.py::StillController` now answers the same shutdown pair its
+owner was given for imports (TASK_22), exports (TASK_22a1) and composition previews (TASK_22a2),
+and it still never destroys a running `QThread`. `request_stop() -> None` is idempotent, never
+waits, and is one-way: from that instant `request()` refuses every request **before** anything is
+queued (no mailbox entry, no wake-up of the worker's loop, no decode and no thread) and hands back
+`0`, which is never a request identity, leaving `generation` alone so the decode still winding down
+keeps the identity its answer depends on; what the worker had queued is closed and the decode that
+is running is asked to stop through the very `threading.Event` its cancellation token already is -
+the token `extract_composition_still` honours inside TASK_13/TASK_17's runner - so setting it ends
+the FFmpeg child instead of merely ignoring it, and no outcome is invented here. Flag, mailbox and
+token change in one step (one small `threading.Lock` guards the one-way flag together with the
+refusal in `request()`; the mailbox itself stays guarded by TASK_20's `_mailbox` lock, which is what
+makes "which decode is running" a fact). This worker's thread is **persistent** - it is started
+once, outlives every request and parks in `exec()` - so emptying the mailbox cannot end it:
+`request_stop()` also calls `QThread.quit()`, the wake-up that makes the parked loop leave without
+interrupting a decode that is winding down, and a stop that arrives before the loop ever started is
+remembered by Qt and ends it when it starts. `busy` is cleared by the stop because nothing else
+would ever clear it. `join(timeout_ms: int) -> bool` implies that request and then
+plain-`QThread.wait`s the thread on the calling thread - no `processEvents` loop, no Qt object
+destroyed, nothing dependent on GUI event delivery - and answers `True` only once that thread has
+exited, which is also the child half of the contract: the runner terminates and reaps every child
+**before** the decode returns, so a thread that has ended owns no FFmpeg process. A timeout answers
+`False` and keeps the thread, the worker and the child it owns exactly as they were, so the owner
+may ask again; a running `QThread` is never let go of. A non-integer, boolean or negative
+`timeout_ms` is refused with `ValueError` before anything is asked to stop, as in
+`ImportController.join`.
+
+**Owner API recorded for TASK_22b** (no owner was changed here): `request_stop()`,
+`join(timeout_ms)` and the `stopping` property. `join` proves the work stopped; it does **not**
+deliver the request's queued answer - an owner that wants that answer still needs its event loop,
+and `join` never waits for it. Notification contract: a decode the stop cancelled answers **nothing**
+(no picture, no failure - the promise the still path already makes), a queued request the stop
+closes answers nothing, a request refused after the stop answers nothing, and an accepted request
+that is not superseded or stopped gets exactly one answer. `shutdown()` - what `MainWindow.closeEvent`
+still calls (`ui/main_window.py:3288`) - is now `request_stop()` + `join(5_000)`, so it keeps
+working, is one-way, and no longer lets go of a thread that had not stopped. Untouched and still
+used by the existing callers: `request`, `invalidate`, `generation`, `busy`, `wait_idle`, the
+`finished`/`failed` signals and the `__del__` guard; `StillController` has no `cancel`/`stop`/
+`running` members and none was removed. `StillWorker` (mailbox, `invalidate`, `stop`, token) and
+`WorkerThread` were left exactly as they are - the new contract needed nothing in them, only the
+existing token and lock. `SourceStepController`, `RenderController`, `PreviewController` and
+`MainWindow` are untouched (22a1, 22a2, 22a4, 22b).
+
+**Observation.** Before the change an owner had no way to stop this controller for good:
+`invalidate()` emptied the mailbox but kept the controller open, `shutdown()` neither refused later
+requests nor said whether its 5 s wait had ended the thread, and `wait_idle()` is an event-pumping
+loop that could not be used as a shutdown join. Red baseline for the new file, measured on the
+pre-change tree: **8 failed / 2 passed / 6 errors in 2.73 s (exit 1)** - all eight new checks were
+red at their first call into the missing contract, seven at
+`AttributeError: 'StillController' object has no attribute 'request_stop'` and the timeout check at
+`... has no attribute 'join'`; **none was already green**. The six errors are this file's own
+`at_gate` teardown calling that missing `request_stop`, plus the real-child check's guard reporting
+what the red check left behind (`['process-runner-stderr', 'process-runner-stdout']` and the 60 s
+fake tool). `tests/test_still_mailbox.py`'s 2 checks passed there and none of its expectations
+needed adapting. (The first baseline run of the new file was invalid because of a bug in the new
+fixture itself - `_next()` applied twice, giving `'Fraction' object has no attribute 'get'` - so the
+test file was corrected and the red baseline re-measured; the numbers above are the corrected
+measurement.)
+
+**Change.** `StillController` in `ui/render_worker.py` only: the `_guard` lock, the `_stopping` flag
+and the `stopping` property, the refusal in `request()` (returning `0` under the guard),
+`request_stop()`, `join()`, `shutdown()` expressed as the pair, and the docstrings. No mailbox rule,
+generation rule, cancellation token, signal or delivery rule was altered - the stop reuses
+`StillWorker.stop()`, so TASK_20's one-active-one-latest mailbox and TASK_17's "a stopped decode
+answers nothing" stay the worker's own gates, now asserted from the controller. No child registry
+was added: the runner already owns each child and reaps it before returning. `docs/architecture.md`
+needed no correction (its still-frame paragraph's mailbox/`exec()` description and its TASK_22
+importer paragraph's `request_stop`/`join` statement are both still true as written). Tests: **new**
+`tests/test_still_stop.py` (+8 checks), reusing `tests/test_still_mailbox.py`'s `_BlockingDecode`,
+`_record`, `_next`, `_delivered` and `PROJECT` and `tests/test_picture_cancellation.py`'s
+`FakeTools`, `placeholder`, `pid_alive`, `wait_until_gone`, `assert_reaped`, `live_children` and
+`live_runner_threads` rather than adding a second harness.
+
+**Acceptance and evidence.**
+1. *Barrier-controlled blocked worker: `request_stop()` returns without waiting, a new submission is
+   rejected, active cancellation is observed, a short `join()` reports `False` and the worker remains
+   owned* —
+   `test_request_stop_never_waits_and_a_short_join_reports_false`: the decode is held inside the fake
+   at a gate only this file opens; `request_stop()` returned in **< 1 s** while that gate was still
+   closed (`decode.gate.is_set()` false) and `QThread.isRunning()` was still true (the gate is held
+   for as long as the file likes, so no waiting implementation can pass this bound), the token that
+   live decode was handed was already set (`decode.tokens[0].is_set()`, without waiting), `stopping`
+   was true and `busy` false; `request()` then returned `0` with `worker.pending is False`,
+   `generation` unchanged, `decode.started == [1/4]` (no new decode) and `controller._thread is
+   owned` (no new thread); `join(200)` returned `False` with the owned thread still running,
+   `controller._thread is owned`, the decode's `settled` queue empty and nothing delivered.
+   `test_join_refuses_an_unusable_timeout_before_it_stops_anything`: `-1`, `True`, `False`, `1.5`,
+   `"1000"` and `None` each raise `ValueError` and leave `stopping` false and the thread running, so
+   the next `request()` is accepted and a following stop sets that decode's token.
+   `test_a_controller_that_never_decoded_still_joins_its_thread`: two `request_stop()` calls are
+   idempotent, `join(30_000)` is `True` for a thread that was never given work, `isFinished()` is
+   true, a later `request()` returns `0` with `decode.started == []` and the thread neither running
+   nor restarted, `generation` is still `0`, `busy` false, `live_runner_threads() == []`,
+   `live_children() == set()` and `threading.enumerate()` is the same list as before.
+2. *Release the barrier: `join()` returns `True`, no owned child/thread remains, repeated stop/join is
+   safe; accepted active/pending jobs get at most one terminal notification, with exactly one where
+   the public API promises it* —
+   `test_join_after_the_barrier_is_true_and_leaves_nothing_owned`: `join(200)` is `False` while the
+   barrier holds the decode, the gate opens, `join(30_000)` is `True` with `generation` unchanged,
+   then `request_stop()` twice and `join(0)` is `True` twice; `owned.isRunning()` is false and
+   `owned.isFinished()` true on the retained `QThread`, `live_runner_threads() == []`,
+   `live_children() == set()` and `threading.enumerate()` the same list as at the start; the decode
+   came back as `("cancelled", 1/4)` and was the only decode ever run; a request refused after the
+   join woke nothing, restarted nothing and reached no decoder; after 5 `processEvents()` pumps the
+   controller emitted **nothing** - no picture and no failure for a stop its owner asked for, and
+   `join` had delivered nothing itself.
+   `test_a_stopped_controller_terminates_and_reaps_the_real_child_it_owns` measures the same against
+   a **real** `extract_composition_still` driven by the hanging fake `ffmpeg` of
+   `tests/test_picture_cancellation.py`: the child's own reported pid answers `os.kill` while the
+   decode runs, `request_stop()` returned in **< 1 s** with the thread still running, that pid was
+   gone within the runner's own 1 s bound (`wait_until_gone`), `join(30_000)` is `True`, and the pid
+   then answers `ProcessLookupError` (`assert_reaped`: terminated **and** reaped, not a zombie) with
+   `/proc/self/task/*/children` empty and no `process-runner-*` thread left; the thread is not
+   running, `join(0)` is still `True`, exactly one decode child was ever started, and pumping
+   delivered nothing.
+   `test_a_stop_closes_the_queued_request_and_it_never_decodes` pins the "at most one" half for the
+   pending job: a request that had taken the mailbox's one slot (`worker.pending` true, no second
+   decode) is closed by the stop (`worker.pending` false, `generation` left at that request), the
+   submission made after the stop is refused with `0`, and after the barrier opens and
+   `join(30_000)` is `True` that queued request never decoded (`decode.started == [1/4]`,
+   `decode.cancelled == [1/4]`, `decode.completed == []`) and **nothing at all** was delivered.
+   `test_an_answer_accepted_before_the_stop_is_delivered_exactly_once` is the "exactly one where the
+   public API promises it" case: the accepted request answered before its owner asked to stop, so
+   exactly `[("finished", generation)]` arrived, and after `request_stop()`, `join(30_000) is True`,
+   a second `request_stop()` and `join(0) is True` another pump delivered nothing more.
+   `test_the_ordinary_shutdown_call_still_ends_the_decode_it_is_handed` covers the old caller: the
+   gate opens only when that decode's token is set, i.e. `shutdown()` is handed a decode that is
+   still running, and it returns with `isRunning()` false and `isFinished()` true, `join(0) is True`,
+   `stopping` true, the request refused with `0`, the decode recorded as cancelled, and nothing
+   delivered.
+
+**Checks.** Red baseline before any source edit —
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_still_stop.py tests/test_still_mailbox.py`
+→ **8 failed / 2 passed / 0 skipped / 6 errors in 2.73 s (exit 1)** (counts and reasons above).
+After the change the same command → **10 passed / 0 failed / 0 skipped in 2.99 s (exit 0)**, and
+again on the tree as it now stands after the new file's ruff fixes and two added assertions →
+**10 passed / 0 failed / 0 skipped in 2.99 s (exit 0)**. Because that command was not stable across
+processes it was repeated: **9 runs of the identical command gave 5 green (10 passed, ~3 s) and 4
+"1 failed / 9 passed" (~31 s), and in each of those 4 the only failure was the pre-existing mailbox
+check of deferred finding 1 - this task's 8 checks passed in all 9 runs.** Isolating that:
+`tests/test_still_mailbox.py` alone was run 8 times with this change and 8 times with the source
+change stashed → **8/8 green (2 passed in ~2.25 s) both ways**, so this change does not destabilise
+it. No other test file was run as part of verification, no full suite, no extra suite, no desktop
+script, no mutation runs; the two extra files named in deferred finding 1 were run only as the
+control that identifies that pre-existing failure as not this task's.
+`.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py tests/test_still_stop.py`
+→ All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 were on `PATH` and nothing was skipped - the
+real-child check drives the `sys.executable` fake tool, so its children are measured rather than
+emulated. `QThread`'s thread is a native Qt thread and never appears in `threading.enumerate()`,
+which is why thread liveness is asserted with `isRunning()`/`isFinished()` on the object the fixture
+keeps while `threading.enumerate()` carries the runner-thread claim. The 18-vs-16
+`scripts/long_project_check.py` thread budget was **not** run (TASK_22c), and none of this is a claim
+about a real window closing.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. **Pre-existing, order-dependent failure in `tests/test_still_mailbox.py`** (TASK_20's file, not
+   this task's): `test_a_replacement_offered_during_a_take_survives_it_and_stops_the_superseded_decode`
+   fails `assert slot.taking.wait(MEET_TIMEOUT)` at `tests/test_still_mailbox.py:205` ("the take
+   never reached the clearing of the slot") after a 30 s stall when another still test file has run
+   before it in the same process. Measured at pure HEAD (`8264546`, working tree unchanged):
+   `pytest -q tests/test_still_generation.py tests/test_still_mailbox.py` → **2 of 6 runs failed that
+   way (34.4 s)**, while that mailbox file alone passed 8/8 there and 8/8 with this change. Symptom
+   and evidence only: the test arms its `_TakePausable` trap two statements after `request()` has
+   already posted the queued turn, with no barrier between the wake-up and the arming, so a worker
+   thread that completes the take first leaves the trap unarmed. Fixing that ordering belongs to
+   TASK_20's file / a reviewer decision, not here; this task changed no mailbox expectation.
+2. No owner calls the new pair yet: `ui/main_window.py:3288` still shuts the stills down with
+   `still_controller.shutdown()`, whose `join` answer nobody reads, and nothing in `src/` calls
+   `StillController.request_stop`/`join`. Belongs to TASK_22b (owner wiring) and TASK_22c; this
+   task's brief forbids touching owners.
+3. `StillController._deliver` (`ui/render_worker.py`) is gated on generation only, so an answer a
+   decode produced **before** a stop can still be handed over after it; what refuses such an answer is
+   the window's own request identity (TASK_20b, `ui/main_window.py:2804`), and owner-side
+   disconnection is TASK_22b's. Reading of the sequence, not reproduced; no delivery rule was changed
+   here.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
