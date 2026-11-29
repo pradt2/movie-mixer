@@ -6288,6 +6288,138 @@ real process quitting cleanly.
 
 DONE
 
+## TASK_22b2 — Prove the close path against the eight owners the window really has — DONE
+
+**Single outcome.** `tests/test_window_shutdown.py` now closes a real `MainWindow` while each of its
+eight owners has work provably in flight, and nothing in `src/` had to change to make that pass:
+**no check exposed a TASK_22b wiring defect, so no wiring repair was made.** The nine new checks
+invert TASK_22b's fixture. There, the eight owners were barrier stand-ins whose `join` answer this
+file wrote; here the owners are the window's own controllers - `bin_controller`/importer,
+`render_controller`, `preview_controller`, `still_controller`, `source_step_controller`,
+`relink_controller`, `source_viewer.stream_preview_controller` and `decorations` - with their real
+worker `QThread`s, their real `threading.Event` cancellation tokens, their real queued answers and
+their real epoch/generation staleness rules, and the **work** is what is stood in for: each owner at
+the one name through which it reaches FFmpeg, with the gate that owner's own TASK_22a* stop test
+already established (`media/importer.py::probe_file` → `test_import_stop.BarrierProbe`;
+`ui/relink_worker.py::probe_replacement` → `test_relink_async.GatedProbe`;
+`ui/preview_worker.py::extract_stream_window` → `GatedExtraction`;
+`ui/render_worker.py::extract_composition_still` → `_BlockingDecode`;
+`ui/render_worker.py::extract_source_still` → `_BlockedStepDecode`;
+`ui/render_worker.py::render` → `test_preview_generation._GatedRender` and
+`test_render_stop.GatedRender`; `ui/decorations.py::video_strip`/`audio_envelope` →
+`gui_helpers.ParkedDecoding`). Every job is started through the production entry point a person uses
+- `bin_controller.request_import`, `_relink_asset_to`, the viewer's own Preview button, the document
+install's own playhead still, `output_viewer.source_fwd_button.click()`,
+`_on_preview_requested`, `_export_composition` (with the export dialog answered by its own suggested
+destination and the "Export in progress" prompt recorded as asked and answered Yes), and the
+decoration pass the document install triggers. `OwnerCalls` wraps `request_stop`/`join` **on the
+real object**, returns the controller's own answer untouched, and records the trace entry
+`("join", name, answer, (cache entry, leftover, preview file all still there *inside* that join))`;
+`joined_now(0)` then re-asks the real owner with no timeout after the close.
+
+**Acceptance and evidence** (same named file, same named command; `SHUTDOWN_JOIN_MS = 200` per check;
+no `processEvents()` inside any shutdown path - every wait is on a gate this file owns, on `join`'s
+own timeout, or on the window's own retry timer through the ordinary loop):
+
+1. *Per job: the job starts, the close requests its cancellation, releasing the barrier yields a
+   granted close with that owner stopped, no stale answer moves the UI, and owned output is removed
+   only after release* - one check per case, all nine assertions in
+   `test_closing_during_a_live_job_closes_only_after_that_owner_joined[import]`, `[relink]`,
+   `[extraction]`, `[still]`, `[source step]`, `[composition preview]`, `[export]`, `[decoration]`:
+   `win.close() is **False**`, `_media_released` false, `_shutdown_outstanding == [that owner]`
+   (the real pass, so this is the controllers' own answer, not a scripted one), the live job's **own
+   token** `is_set()`; all eight owners in the join trace, that owner's joins all `False` while this
+   file holds the gate and the other seven all `True`, exactly one stop *asked by this window* per
+   owner with every explicit ask before the first join (stops recorded inside joins are the owners'
+   own `join`-implies-stop contract, not a second ask), every join carrying
+   `owned files = (True, True, True)`, the owner's terminal signals silent before its join, the
+   retry timer armed; then the barrier opens and **the window's own timer** completes it -
+   `_media_released` true, `not win.isVisible()`, that owner re-joined `True`, and `joined_now(0) is
+   True` for all eight (nothing of theirs still runs); then all four owned paths (the cache's entry,
+   its `.partial.` leftover, the viewer's `ve_preview_*` file and directory) really gone; then the
+   UI witness compared across ten further event pumps; then each case's own case-specific claim -
+   the stopped import answers `[(None, CANCELLED_MESSAGE)]` and publishes nothing into the document
+   or the bin, the stopped relink leaves `document.assets[0].path` at the old file with both films'
+   SHA-256 digests unchanged, the refused extraction's file *and* its owned directory are deleted
+   and `source_viewer.preview is None` with `cancelled` (not a verdict on the stream) as the job's
+   answer, the stopped still leaves `_source_shown is None`, the stopped step leaves the frame that
+   had landed still on screen, the stopped preview never publishes `call.destination` and clears
+   `_preview`, the cancelled export reports exactly "Export cancelled; no file was written." and
+   writes no destination, and the parked decoration decode files nothing (`cached_bytes == 0`) and
+   emits no `changed`/`complained` to a closed window. Teardown in every builder opens its gate,
+   asserts `_shutdown_preview() is **True**` (the bool TASK_22b added) before `deleteLater()`, and an
+   autouse guard reused from `tests/test_render_cancellation.py` asserts
+   `live_runner_threads() == []` and `live_children() == set()`.
+ 2. *At least one slow job defers the close until released* -
+   `test_a_slow_export_defers_the_close_until_its_barrier_opens`: with the encoder held at its gate,
+   `win.close()` is `False` and the window's own retry timer re-runs the pass until **four** joins of
+   `export` are recorded, all of them `False`; meanwhile `isVisible()` still true,
+   `_media_released` false, `_shutdown_outstanding == ["export"]`, `render_controller.running` true,
+   the viewer still holding its stream preview, and all four owned paths still on disk; releasing the
+   gate then completes the same close, the window is hidden, `source_viewer.preview` is `None` and
+   every owned path is gone. Nothing in this check is a claim about playback on a device.
+
+**Change.** `tests/test_window_shutdown.py` only (module docstring extended with the real-owner half;
+new seam table, `OwnerCalls`, `Scene`, eight `@contextlib.contextmanager` case builders, the
+indirectly parametrized check and the deferral check; `tools_are_here()` supplies a
+`MediaToolStatus` naming the `PATH` tools instead of paying the synchronous startup scan the deferred
+TASK_21d finding records). **No file under `src/` was edited** - no repair was justified. No owner,
+core/model, cache, extractor or cancellation-token rule was touched; no conftest change; no imported
+media touched (only this window's own, released, output).
+
+**Checks.** Named command throughout: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m
+pytest -q tests/test_window_shutdown.py`. Red baseline for the new checks as first written
+(`--tb=line`) → **7 failed / 10 passed / 6 errors in 43.48 s (exit 1)**: the 10 passed are TASK_22b's
+ten existing checks, **none of the nine new checks was green on its first run**, and the quoted
+first-run forms are `AssertionError: the decode in flight was asked for 0` (the `[still]` scene raced
+the window's *own* document-install request, so the scene was rewritten to park that request instead
+of issuing a second), `AttributeError: 'GatedRender' object has no attribute 'calls'` (the export
+destination is now read from the dialog the window really opened), `AssertionError: imports was
+asked to stop 2 times` (see deferred finding 1) and, at teardown, `AssertionError: a subprocess
+runner thread outlived the window` (an unimpeded decoration decode put a second real `ffmpeg` child
+in a "one busy owner" scene). **Every one of those was this file's own fixture shape or a
+mis-specified expectation: not one was a defect in the window's close path, so no wiring repair was
+made and none is claimed.** Rerun after those corrections → 1 failed / 18 passed in 8.54 s, `[extraction]`
+red at `imports joined while this window's owned files were gone: ('imports', True, (True, True,
+False))` - the scene planted the viewer's `StreamPreview` *before* `set_source()`, and switching
+source is exactly when a viewer gives up the preview its previous source held, so that file was no
+longer owned output; the builder now chooses the source and clicks Preview before planting and
+instrumenting. Rerun → 1 failed / 18 passed in 8.54 s, `[extraction]` red at `stream preview emitted
+['cancelled'], its contract promises ('finished',)`; re-reading `StreamPreviewController.request_stop`
+and `_hand_over`, a pass that answers after the stop is refused, what that request owns is released,
+and the job keeps its own `cancelled` outcome, so the expectation was corrected to the contract
+TASK_22a6 records. Final, the named command on the committed file → **19 passed / 0 failed / 0
+skipped in 8.62 s (exit 0)**
+(10 existing + 9 new); the run before the last three case-specific claims were added was also green
+(19 passed in 8.59 s), so those claims are the only delta between two green runs of this file. No
+other test
+file, no full suite, no extra suite, no desktop script, no repeated green runs beyond the two reruns
+named above, no mutation experiments. `.venv/bin/python -m ruff check tests/test_window_shutdown.py`
+→ All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; `ffmpeg`/`ffprobe` 8.1.3 on `PATH`, so nothing was skipped and the six
+cases that generate real fixture media ran for real. The 18-vs-16 `scripts/long_project_check.py`
+thread budget was not run (TASK_22c), and nothing here is a claim about real-film playback or a
+process quitting cleanly.
+
+**Deferred findings (recorded, not investigated or fixed).**
+
+1. `join()` **implies** `request_stop()` on all eight owners (`render_worker.py:214`,
+   `importer.py:543`, `decorations.py:488`, and the same sentence in the other five), so a shutdown
+   trace records a stop per owner *inside every join pass* as well as the window's own ask: "this
+   window asked each owner to stop once" is not readable from a raw call count. Observed at
+   `AssertionError: imports was asked to stop 2 times`; the new spy separates the two
+   (`OwnerCalls.asked_to_stop`, `("stop", name, implied)`). Not a defect - it is each owner's stated
+   contract - but TASK_22c will read the same kind of trace at process level.
+2. A real window with a composition document installed is live on **two** owners by itself: the
+   playhead still request and a source-viewer stream extraction, both real `ffmpeg` work, plus the
+   timeline's decoration pass. A "exactly one busy owner" scene must therefore let the work it is not
+   testing reach an answer (`_composition_window` installs `parked_decoration_decoding` with its
+   barrier already open, TASK_22b's pattern) or it measures two owners at once and leaves extra child
+   processes. Observed while writing `[still]`/`[export]`; recorded because it is easy to
+   misattribute a refusal in a future GUI shutdown check.
+
+DONE
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

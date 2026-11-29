@@ -42,6 +42,16 @@ Why the checks are shaped like this.
   work without shutting the reusable owners down" is not a claim about fakes; and one
   delivers a real still controller's answer to a closed window.
 
+* **The real owners are driven too (TASK_22b2).** A stand-in answers ``join`` because this
+  file wrote that answer, so it cannot show that the close path reaches the objects the
+  window really owns. The second half of this file inverts the fixture: all eight owners are
+  the window's real controllers, with their real threads and their real contracts, and the
+  **work** is what is stood in for — each owner at the one name through which it reaches
+  FFmpeg, with the gate that owner's own TASK_22 stop test established. ``OwnerCalls`` wraps
+  ``request_stop``/``join`` **on the real object** and returns the controller's own answer,
+  so "this window joined that owner, and that owner's join said ``True``" is read off the
+  trace and then re-measured with ``join(0)`` once the close has completed.
+
 Nothing here sleeps and hopes: every wait is on a gate this file owns, on ``join``'s own
 timeout, or on a Qt timer reached through the ordinary event loop. None of it is a claim
 about how a real film looks or sounds, and the process-level shutdown proof is TASK_22c.
@@ -49,23 +59,47 @@ about how a real film looks or sounds, and the process-level shutdown proof is T
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import queue
+import shutil
 import threading
 from collections import Counter
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from fractions import Fraction as F
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
+from PySide6.QtCore import SignalInstance
 from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtWidgets import QDialog, QMessageBox
 
 from core_helpers import audio_source
 from gui_helpers import install_document, media_record, offline_asset, parked_decoration_decoding
-from test_ui_decorations import spaced_clips, wait_for
+from media_fixtures import HAS_FFMPEG, make_colour_steps, make_mixed, make_tone
+from test_import_jobs import files
+from test_import_stop import BarrierProbe
+from test_preview_generation import _GatedRender
+from test_preview_gui import composition as preview_composition
+from test_relink_async import GatedProbe
+from test_relink_async import composition as relink_composition
+from test_render_cancellation import live_children, live_runner_threads
+from test_render_stop import GatedRender
+from test_source_preview_async import GatedExtraction, probed_asset
+from test_source_step_mailbox import _BlockedStepDecode
+from test_still_mailbox import _BlockingDecode
+from test_ui_decorations import spaced_clips, spies, wait_for
 from video_editor.core.commands import RegisterSourceCommand
 from video_editor.core.model import Project, Track, TrackKind
 from video_editor.diagnostics import MediaToolStatus, ToolStatus
-from video_editor.media.extractor import StreamPreview
+from video_editor.media import importer as importer_module
+from video_editor.media.extractor import StreamPreview, extract_stream_window
+from video_editor.media.ffprobe import CANCELLED_MESSAGE
+from video_editor.ui import main_window as window_module
+from video_editor.ui import preview_worker, relink_worker, render_worker
 from video_editor.ui.main_window import (
     RELINK_REFUSED,
     MainWindow,
@@ -680,3 +714,919 @@ def test_the_timeline_stops_asking_a_decoration_layer_that_has_stopped(
     assert len(asked) == 1, f"a repaint asked a stopped layer for work: {asked}"
     assert layer.pending == 0
     win.close()
+
+
+# ---------------------------------------------------------------- closing during real work
+#
+# The checks above stand the owners' places, which is the only way to read one shutdown
+# pass's **order**. What a stand-in cannot show is that the close path reaches the objects
+# the window really owns: its ``join`` answers because this file wrote that answer. The
+# checks below invert the fixture. All eight owners are the window's own controllers, with
+# their real threads, real tokens and real contracts; the **work** is what is stood in for,
+# at the one name through which each owner reaches FFmpeg, with the gate that owner's own
+# TASK_22 stop test already established:
+#
+#   import            ``media/importer.py::probe_file``            ``test_import_stop.BarrierProbe``
+#   relink            ``ui/relink_worker.py::probe_replacement``   ``test_relink_async.GatedProbe``
+#   stream preview    ``ui/preview_worker.py::extract_stream_window`` ``GatedExtraction``
+#   composition still ``ui/render_worker.py::extract_composition_still`` ``_BlockingDecode``
+#   source step       ``ui/render_worker.py::extract_source_still``     ``_BlockedStepDecode``
+#   composition preview ``ui/render_worker.py::render``                 ``_GatedRender``
+#   export            ``ui/render_worker.py::render``              ``test_render_stop.GatedRender``
+#   decorations       ``ui/decorations.py::video_strip``/``audio_envelope`` ``ParkedDecoding``
+#
+# Everything else is production wiring: the real entry point that a menu, a button or a
+# playhead move uses, the real worker thread, the real cancellation token, the real queued
+# answer, and the real generation/epoch checks that decide whether that answer still belongs
+# to this window. Each case is the same question — a close while that one job is provably
+# inside its work — and each answers it about a different owner.
+
+
+#: what the eight cases are, named by the job that is in flight
+CASES = (
+    "import",
+    "relink",
+    "extraction",
+    "still",
+    "source step",
+    "composition preview",
+    "export",
+    "decoration",
+)
+
+#: a hang guard for reaching a gate, never an expectation: these handshakes return the
+#: instant the worker arrives
+MEET_TIMEOUT_SECONDS = 30.0
+
+
+def tools_are_here() -> MediaToolStatus:
+    """A media status that says the tools are on ``PATH``, without asking them.
+
+    The composition paths (still, step, preview, export) refuse up front without FFmpeg, and
+    those owners are exactly what these cases drive. Asking the real tools is a synchronous
+    startup scan - the deferred finding already recorded at TASK_21d - and here it would say
+    nothing that the path under test does not already say about itself.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if ffmpeg is None or ffprobe is None:  # pragma: no cover - the fixtures need them anyway
+        return NO_TOOLS
+    return MediaToolStatus(
+        ffmpeg=ToolStatus("ffmpeg", ffmpeg, None),
+        ffprobe=ToolStatus("ffprobe", ffprobe, None),
+    )
+
+
+class OwnerCalls:
+    """Records the shutdown calls this window makes on one **real** owner.
+
+    Nothing is substituted: ``request_stop`` and ``join`` are wrapped on the real object and
+    the controller's own answer comes back unchanged, so the thread, the child and the
+    wind-down are the controller's. What is added is the trace entry — the owner's name, the
+    answer that real ``join`` gave, and whether each file this window owns still existed
+    **inside** that join — plus :meth:`joined_now`, which asks the real owner again, with no
+    timeout, after the close is over.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        owner: object,
+        trace: list[tuple],
+        observe: tuple[Path, ...],
+    ) -> None:
+        self.name = name
+        self.owner = owner
+        self.trace = trace
+        self.observe = observe
+        #: one entry per stop this window's owner received, ``True`` when it was implied by
+        #: a join rather than asked for by the window (``join`` implies the stop, by contract)
+        self.stops: list[bool] = []
+        self.joins = 0
+        self._inside_join = False
+        self._quiet = 0
+        #: the owner's own methods, captured before the wrapper goes on
+        self._request_stop = owner.request_stop  # type: ignore[attr-defined]
+        self._join = owner.join  # type: ignore[attr-defined]
+
+    def install(self, monkeypatch) -> None:
+        monkeypatch.setattr(self.owner, "request_stop", self._record_stop, raising=False)
+        monkeypatch.setattr(self.owner, "join", self._record_join, raising=False)
+
+    @property
+    def asked_to_stop(self) -> int:
+        """How many times **this window** asked this owner to stop for good."""
+        return sum(1 for implied in self.stops if not implied)
+
+    def _record_stop(self) -> None:
+        if self._quiet:  # a re-check from outside the window: not a request from it
+            self._request_stop()
+            return
+        self.stops.append(self._inside_join)
+        self.trace.append(("stop", self.name, self._inside_join))
+        self._request_stop()
+
+    def _record_join(self, timeout_ms: int) -> bool:
+        self.joins += 1
+        self._inside_join = True
+        try:
+            answer = self._join(timeout_ms)
+        finally:
+            self._inside_join = False
+        self.trace.append(
+            ("join", self.name, answer, tuple(path.exists() for path in self.observe))
+        )
+        return answer
+
+    def joined_now(self, timeout_ms: int = 0) -> bool:
+        """The owner's own answer, asked after the close, and not recorded."""
+        self._quiet += 1
+        try:
+            return self._join(timeout_ms)
+        finally:
+            self._quiet -= 1
+
+
+@dataclass
+class Scene:
+    """One window, one live job of its own, and everything a close must leave alone."""
+
+    case: str
+    owner: str  # the owner this window must report as still winding down
+    window: MainWindow
+    trace: list[tuple]
+    calls: dict[str, OwnerCalls]
+    cache_entry: Path
+    cache_leftover: Path
+    preview_file: Path
+    preview_dir: Path
+    token: threading.Event  # the cancellation token the live job was handed
+    release: Callable[[], None]  # opens this case's barrier and nothing else
+    witness: Callable[[], tuple]  # the UI facts a late answer must not move
+    late: list[str]  # every terminal answer the owner emitted, in order
+    #: which of those answers this owner's contract promises, [] when it promises none
+    expected_late: tuple[str, ...] = ()
+    final: Callable[[Scene], None] = lambda _scene: None
+
+    def owned(self) -> tuple[Path, ...]:
+        """Every file this window owns for the duration of the case."""
+        return (self.cache_entry, self.cache_leftover, self.preview_file, self.preview_dir)
+
+
+def _instrument(
+    win: MainWindow,
+    monkeypatch,
+    trace: list[tuple],
+    observe: tuple[Path, ...],
+) -> dict[str, OwnerCalls]:
+    """Put a recording wrapper on each real owner, without replacing any of them."""
+    calls = {
+        name: OwnerCalls(name, owner, trace, observe)
+        for name, owner in win._shutdown_owners()
+    }
+    for spy in calls.values():
+        spy.install(monkeypatch)
+    return calls
+
+
+def _close_out(win: MainWindow, qapp_instance) -> None:
+    """Release and destroy this scene's window, reading the bool TASK_22b added."""
+    assert win._shutdown_preview() is True, "this scene's window still owned background work"
+    win.deleteLater()
+    for _ in range(3):
+        qapp_instance.processEvents()
+
+
+def _watch(late: list[str], **signals: SignalInstance) -> None:
+    """Count the terminal answers an owner emits, whoever they are delivered to."""
+    for label, signal in signals.items():
+        signal.connect(lambda *_args, _label=label: late.append(_label))
+
+
+def _meet(items: queue.Queue) -> object:
+    """The item the worker posted, or a failure that says it never got there."""
+    try:
+        return items.get(timeout=MEET_TIMEOUT_SECONDS)
+    except queue.Empty:
+        pytest.fail("the request never reached the fake work")
+
+
+@contextlib.contextmanager
+def import_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One probe running on the window's own import pool, held inside ``probe_file``."""
+    _environment(monkeypatch, tmp_path, autosave="0")
+    probe = BarrierProbe()
+    monkeypatch.setattr(importer_module, "probe_file", probe)
+    win = MainWindow(media_status=NO_TOOLS)
+    install_document(win, composition(), (offline_asset("sound"), offline_asset("dub")))
+    win.show()
+    qapp_instance.processEvents()
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    completions: list[tuple[object, object]] = []
+    _watch(late, job_finished=win.bin_controller.job_finished)
+    win.bin_controller.job_finished.connect(
+        lambda _job_id, _path, asset, error: completions.append((asset, error))
+    )
+
+    pending = files(tmp_path, 1, "pending")
+    win.bin_controller.request_import(pending)
+    probe.wait_inside(1)
+    token = probe.calls[0][1]
+    assert token is not None, "the running probe was handed no cancellation token"
+
+    scene = Scene(
+        case="import",
+        owner="imports",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=token,
+        release=probe.gate.set,
+        late=late,
+        expected_late=("job_finished",),
+        witness=lambda: (
+            tuple(asset.id for asset in win.bin_controller.assets),
+            tuple(asset.id for asset in win.session.document.assets),
+            win.media_bin.topLevelItemCount(),
+            win.session.is_dirty,
+            win.statusBar().currentMessage(),
+        ),
+        final=lambda _scene: _import_claim(probe, pending[0], completions, win),
+    )
+    try:
+        yield scene
+    finally:
+        probe.gate.set()  # no import worker is left standing at a gate
+        _close_out(win, qapp_instance)
+
+
+def _import_claim(probe: BarrierProbe, imported: Path, completions: list, win: MainWindow) -> None:
+    """What the late import answer did and did not do."""
+    assert probe.paths() == [imported], f"one import asked for {len(probe.calls)} probes"
+    assert probe.token_seen.is_set(), "the running probe never saw its cancellation token set"
+    assert completions == [(None, CANCELLED_MESSAGE)], (
+        f"the accepted import answered {completions}"
+    )
+    assert imported.exists(), "the file the user asked to import was touched"
+    listed = [asset.path for asset in win.session.document.assets]
+    assert imported not in listed, f"a stopped import published {imported} into the document"
+    assert all(
+        asset.path != imported for asset in win.bin_controller.assets
+    ), "a stopped import filled the bin with a probe that was stopped"
+
+
+@contextlib.contextmanager
+def relink_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One relink probe running on the window's own controller, holding ``probe_replacement``."""
+    film = make_colour_steps(tmp_path)
+    replacement = make_colour_steps(tmp_path, name="the-other-copy.mkv")
+    digests = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (film, replacement)}
+    _environment(monkeypatch, tmp_path)
+    parked_decoration_decoding(monkeypatch, honours_token=True).release.set()
+    probe = GatedProbe(relink_worker.probe_replacement)  # captured before the swap
+    monkeypatch.setattr(relink_worker, "probe_replacement", probe)
+    win = MainWindow(media_status=tools_are_here())
+    install_document(win, relink_composition(), (media_record(film, "steps"),))
+    win.show()
+    qapp_instance.processEvents()
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    _watch(late, cancelled=win.relink_controller.cancelled, finished=win.relink_controller.finished)
+
+    asset = win.bin_controller.assets[0]
+    assert win._relink_asset_to(asset, replacement) is True, "the relink was refused"
+    assert probe.entered.wait(MEET_TIMEOUT_SECONDS), "the probe never started"
+    assert probe.cancel_token is win._relink_token, "the probe was handed someone else's token"
+
+    scene = Scene(
+        case="relink",
+        owner="relink",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=probe.cancel_token,
+        release=probe.release,
+        late=late,
+        expected_late=("cancelled",),
+        witness=lambda: (
+            tuple(str(asset.path) for asset in win.session.document.assets),
+            tuple(clip.asset_id for clip in win.session.project.clips),
+            win.session.is_dirty,
+            win._relink_request is not None,
+            win._relink_token is not None,
+        ),
+        final=lambda _scene: _relink_claim(film, replacement, digests, win),
+    )
+    try:
+        yield scene
+    finally:
+        probe.release()  # no probe thread is left standing at a gate
+        _close_out(win, qapp_instance)
+
+
+def _relink_claim(film: Path, replacement: Path, digests: dict, win: MainWindow) -> None:
+    """The document still names the old file, and neither film was rewritten."""
+    assert win.session.document.assets[0].path == film, "a stopped relink re-pointed the asset"
+    for path, digest in digests.items():
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, (
+            f"relinking touched {path.name}"
+        )
+    assert replacement.exists() and film.exists()
+
+
+@contextlib.contextmanager
+def extraction_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One stream extraction from the viewer's own button, holding ``extract_stream_window``."""
+    film = make_mixed(tmp_path)
+    _environment(monkeypatch, tmp_path)
+    seam = GatedExtraction(tmp_path / "stream-previews", real=extract_stream_window)
+    seam.owns_dir = True  # the answer claims a ``ve_preview_*`` directory of its own (TASK_19e)
+    monkeypatch.setattr(preview_worker, "extract_stream_window", seam)
+    win = MainWindow(media_status=tools_are_here())
+    install_document(win, Project(), (probed_asset(film),))
+    win.show()
+    qapp_instance.processEvents()
+    viewer = win.source_viewer
+    asset = win.session.document.assets[0]
+    stream = asset.metadata.stream(2)
+    # the source is chosen **before** anything is planted under this viewer: switching source
+    # is exactly the moment a viewer gives up the preview the previous source held, and a
+    # file it gave up would not be owned output for the close to free
+    viewer.set_source(asset, stream)
+    assert viewer.preview_button.isEnabled(), "the preview button was offered for a bad stream"
+    viewer.preview_button.click()
+    assert seam.entered.wait(MEET_TIMEOUT_SECONDS), "the extraction never started"
+    assert seam.tokens[-1] is viewer._preview_request.token, "the extraction had another token"
+
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    _watch(
+        late,
+        finished=viewer.stream_preview_controller.finished,
+        failed=viewer.stream_preview_controller.failed,
+        cancelled=viewer.stream_preview_controller.cancelled,
+    )
+
+    scene = Scene(
+        case="extraction",
+        owner="stream preview",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=seam.tokens[-1],
+        release=seam.gate.set,
+        late=late,
+        # the seam answers even though its token is set, which is the case TASK_22a6's
+        # handover rule is for: the answer is refused, what that request owns is released,
+        # and what the job then says is ``cancelled`` — never a verdict on the stream
+        expected_late=("cancelled",),
+        witness=lambda: (
+            viewer._preview_request is not None,
+            viewer.provenance.text(),
+            str(viewer.player.source().toLocalFile()),
+            viewer.stop_button.isEnabled(),
+        ),
+        final=lambda _scene: _extraction_claim(seam, win),
+    )
+    try:
+        yield scene
+    finally:
+        seam.gate.set()  # no extraction thread is left standing at a gate
+        _close_out(win, qapp_instance)
+
+
+def _extraction_claim(seam: GatedExtraction, win: MainWindow) -> None:
+    """The late success was refused, and the file and directory it made went with it."""
+    assert len(seam.created) == 1, f"one extraction wrote {len(seam.created)} files"
+    made = seam.created[0]
+    owned = seam.owned_dirs[0]
+    assert not made.exists(), f"{made} outlived the window that asked for it"
+    assert owned is not None and not owned.exists(), (
+        f"the owned directory {owned} outlived the window"
+    )
+    assert win.source_viewer.preview is None, "a refused extraction became the viewer's preview"
+
+
+@contextlib.contextmanager
+def still_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """The still this window asks for when its own document is installed, parked mid-decode."""
+    _environment(monkeypatch, tmp_path)
+    decode = _BlockingDecode()
+    monkeypatch.setattr(render_worker, "extract_composition_still", decode)
+    win = _composition_window(qapp_instance, monkeypatch, tmp_path)
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    _watch(late, finished=win.still_controller.finished, failed=win.still_controller.failed)
+
+    # installing the document asks for the frame its playhead is on: that request is the
+    # window's own, and it is the one this gate holds
+    asked = _meet(decode.entered)
+    assert asked == ZERO, f"the decode in flight was asked for {asked}"
+    assert win._still_request is not None, "the window kept no still request of its own"
+
+    scene = Scene(
+        case="still",
+        owner="composition still",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=decode.tokens[-1],
+        release=decode.gate.set,
+        late=late,
+        expected_late=(),  # a decode the owner stopped answers nothing
+        witness=lambda: (
+            win._source_shown is not None,
+            win.output_viewer.shown_source_pts(),
+            win.output_viewer.time_label.text(),
+            len(win._stills),
+            win._still_request is not None,
+        ),
+        final=lambda _scene: _still_claim(decode, ZERO, win),
+    )
+    try:
+        yield scene
+    finally:
+        decode.gate.set()
+        _close_out(win, qapp_instance)
+
+
+def _composition_window(qapp_instance, monkeypatch, tmp_path) -> MainWindow:
+    """A window over two real fixture files: the least document a still can address.
+
+    The timeline's own decoration pass is answered here by an already-open barrier
+    (TASK_22b's pattern): the case under test is one busy owner, and an unimpeded
+    thumbnail or waveform decode would make a second owner live for reasons of its own and
+    put a second real ``ffmpeg`` child in the way of that question.
+    """
+    parked_decoration_decoding(monkeypatch, honours_token=True).release.set()
+    steps = make_colour_steps(tmp_path)
+    tone = make_tone(tmp_path, "t660.wav", 660)
+    win = MainWindow(media_status=tools_are_here())
+    install_document(
+        win, preview_composition(), (media_record(steps, "steps"), media_record(tone, "t660"))
+    )
+    win.show()
+    qapp_instance.processEvents()
+    return win
+
+
+def _still_claim(decode: _BlockingDecode, asked: F, win: MainWindow) -> None:
+    """One decode, stopped, and no picture of a composition nobody is looking at."""
+    assert decode.started == [asked], f"{len(decode.started)} still decodes ran"
+    assert decode.cancelled == [asked] and decode.completed == [], (
+        f"the still answered {decode.completed} instead of being stopped"
+    )
+    assert win._source_shown is None, "a stopped still decode became this window's picture"
+
+
+@contextlib.contextmanager
+def source_step_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One source step parked inside ``extract_source_still``, from a frame that really landed."""
+    _environment(monkeypatch, tmp_path)
+    gate = _BlockedStepDecode()
+    monkeypatch.setattr(render_worker, "extract_source_still", gate)
+    win = _composition_window(qapp_instance, monkeypatch, tmp_path)
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    _watch(
+        late,
+        finished=win.source_step_controller.finished,
+        failed=win.source_step_controller.failed,
+    )
+
+    # the picture the step is measured from has to be a real one: it is the frame the
+    # window's own still path decodes when its document is installed, and its measured
+    # timestamp is the one the step counts from
+    assert wait_for(qapp_instance, lambda: win._source_shown is not None, 30.0), (
+        "no still frame ever landed to step from"
+    )
+    landed = win._source_shown
+    assert landed is not None and landed.decoded_source_pts is not None
+    win.output_viewer.source_fwd_button.click()
+    asked = _meet(gate.entered)
+
+    scene = Scene(
+        case="source step",
+        owner="source step",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=gate.tokens[-1],
+        release=gate.gate.set,
+        late=late,
+        expected_late=(),  # a step the owner stopped answers nothing
+        witness=lambda: (
+            win._source_shown is landed,
+            win._source_shown.decoded_source_pts if win._source_shown else None,
+            win.output_viewer.shown_source_pts(),
+            win._source_request is not None,
+        ),
+        final=lambda _scene: _step_claim(gate, landed, asked),
+    )
+    try:
+        yield scene
+    finally:
+        gate.gate.set()
+        _close_out(win, qapp_instance)
+
+
+def _step_claim(gate: _BlockedStepDecode, landed, asked: tuple) -> None:
+    """One step asked, stopped, and the picture that was on screen is still the one on screen."""
+    assert gate.started == [asked], f"{len(gate.started)} step decodes ran for one click"
+    assert gate.cancelled == [asked] and gate.completed == [], (
+        f"the step answered {gate.completed} instead of being stopped"
+    )
+    assert landed.decoded_source_pts != asked[1], (
+        "the step's target is the frame already shown: this case cannot tell a late answer apart"
+    )
+
+
+@contextlib.contextmanager
+def preview_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One composition preview parked inside ``render``, asked for by the viewer's own range."""
+    _environment(monkeypatch, tmp_path)
+    renderer = _GatedRender()
+    monkeypatch.setattr(render_worker, "render", renderer)
+    win = _composition_window(qapp_instance, monkeypatch, tmp_path)
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    _watch(
+        late,
+        finished=win.preview_controller.finished,
+        failed=win.preview_controller.failed,
+        cancelled=win.preview_controller.cancelled,
+    )
+
+    win._on_preview_requested(ZERO, F(2), F(1))
+    call = _meet(renderer.entered)
+    assert win._preview_request is not None, "the window kept no preview request of its own"
+
+    scene = Scene(
+        case="composition preview",
+        owner="composition preview",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=call.token,
+        release=call.release,
+        late=late,
+        expected_late=("cancelled",),
+        witness=lambda: (
+            win._preview_request is not None,
+            str(win._preview[4]) if win._preview and win._preview[4] else None,
+            win.cancel_preview_action.isEnabled(),
+            win.preview_progress.isVisibleTo(win),
+        ),
+        final=lambda _scene: _preview_claim(renderer, win),
+    )
+    try:
+        yield scene
+    finally:
+        for every in list(renderer.calls):
+            every.release()  # no render thread is left standing at a gate
+        _close_out(win, qapp_instance)
+
+
+def _preview_claim(renderer: _GatedRender, win: MainWindow) -> None:
+    """One render, stopped, and nothing it would have written was published or kept."""
+    assert len(renderer.calls) == 1, f"{len(renderer.calls)} renders ran for one request"
+    call = renderer.calls[0]
+    assert call.returned.is_set() and not call.published.is_set(), (
+        "the stopped preview published a file"
+    )
+    assert not call.destination.exists(), f"{call.destination.name} outlived the window"
+    assert win._preview_request is None, "a stopped render is still this window's request"
+    assert win._preview is None or win._preview[4] is None, (
+        "a stopped render is still this window's current preview"
+    )
+
+
+@contextlib.contextmanager
+def export_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One export parked inside ``render``, started through the window's own export action."""
+    _environment(monkeypatch, tmp_path)
+    renderer = GatedRender()
+    monkeypatch.setattr(render_worker, "render", renderer)
+    asked: list[str] = []
+    chosen: dict[str, Path] = {}
+
+    def answer_yes(_parent, title, text, *_args, **_kwargs):
+        asked.append(f"{title}: {text}")
+        return int(QMessageBox.StandardButton.Yes)
+
+    def accept_the_dialog(dialog) -> int:
+        # the only stand-in the export path needs: the dialog a person would fill in. What
+        # it hands back is the destination that dialog offered, unchanged
+        chosen["destination"] = Path(dialog.destination.text())
+        return int(QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(window_module.ExportDialog, "exec", accept_the_dialog)
+    monkeypatch.setattr(QMessageBox, "question", answer_yes)
+    win = _composition_window(qapp_instance, monkeypatch, tmp_path)
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    late: list[str] = []
+    _watch(
+        late,
+        finished=win.render_controller.finished,
+        failed=win.render_controller.failed,
+        cancelled=win.render_controller.cancelled,
+    )
+
+    win._export_composition()
+    assert renderer.entered.wait(MEET_TIMEOUT_SECONDS), "the export never reached the encoder"
+    assert win.render_controller.running, "this window does not own the export in flight"
+    destination = chosen["destination"]
+
+    scene = Scene(
+        case="export",
+        owner="export",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=renderer.tokens[-1],
+        release=renderer.open_gate.set,
+        late=late,
+        expected_late=("cancelled",),
+        witness=lambda: (
+            tuple(asset.id for asset in win.session.document.assets),
+            len(win.session.project.clips),
+            win.session.is_dirty,
+            destination.exists(),
+        ),
+        final=lambda _scene: _export_claim(renderer, destination, asked, win),
+    )
+    try:
+        yield scene
+    finally:
+        renderer.open_gate.set()  # no render thread is left standing at a gate
+        _close_out(win, qapp_instance)
+
+
+def _export_claim(renderer: GatedRender, destination: Path, asked: list[str], win) -> None:
+    """The close asked before cancelling a live export, and a cancelled export wrote nothing."""
+    assert asked and "Export in progress" in asked[0], f"the close never asked: {asked}"
+    assert renderer.outcomes == ["cancelled"], f"the export answered {renderer.outcomes}"
+    assert not destination.exists(), f"{destination.name} was published by a cancelled export"
+    assert win.statusBar().currentMessage() == "Export cancelled; no file was written.", (
+        f"the late export report said: {win.statusBar().currentMessage()!r}"
+    )
+
+
+@contextlib.contextmanager
+def decoration_case(qapp_instance, monkeypatch, tmp_path) -> Iterator[Scene]:
+    """One decoration decode parked inside the timeline's own decoration layer."""
+    # the barrier goes in before the window exists: the decoration pass this window runs when
+    # its document is installed is the one that gets parked
+    gate = parked_decoration_decoding(monkeypatch, honours_token=False)
+    win = material_window(qapp_instance, monkeypatch, tmp_path)
+    trace: list[tuple] = []
+    files_tuple = _owned_files(win, tmp_path)
+    calls = _instrument(win, monkeypatch, trace, files_tuple[:3])
+    landed, complained = spies(win.decorations)
+    late: list[str] = []
+    _watch(late, changed=win.decorations.changed, complained=win.decorations.complained)
+    assert gate.wait_for(1, MEET_TIMEOUT_SECONDS), "no decoration decode ever started"
+
+    scene = Scene(
+        case="decoration",
+        owner="decorations",
+        window=win,
+        trace=trace,
+        calls=calls,
+        cache_entry=files_tuple[0],
+        cache_leftover=files_tuple[1],
+        preview_file=files_tuple[2],
+        preview_dir=files_tuple[3],
+        token=gate.token(0),
+        release=gate.release.set,
+        late=late,
+        expected_late=(),  # an answer for a stopped layer is dropped before it is emitted
+        witness=lambda: (
+            win.decorations.cached_bytes,
+            tuple(landed),
+            tuple(complained),
+            win.decorations.pending,
+        ),
+        final=lambda _scene: _decoration_claim(gate, landed, complained, win),
+    )
+    try:
+        yield scene
+    finally:
+        gate.release.set()
+        _close_out(win, qapp_instance)
+
+
+def _decoration_claim(gate, landed: list[str], complained: list[str], win: MainWindow) -> None:
+    """The decode answered after its token was set; none of it reached the view."""
+    assert len(gate.calls) == 1, f"{len(gate.calls)} decoration decodes ran"
+    assert win.decorations.cached_bytes == 0, "a stopped layer filed a decoration"
+    assert landed == [] and complained == [], f"the closed window was told to repaint: {landed}"
+
+
+CASE_BUILDERS = {
+    "import": import_case,
+    "relink": relink_case,
+    "extraction": extraction_case,
+    "still": still_case,
+    "source step": source_step_case,
+    "composition preview": preview_case,
+    "export": export_case,
+    "decoration": decoration_case,
+}
+
+
+@pytest.fixture
+def scene(request, qapp_instance, monkeypatch, tmp_path):
+    """One real window with one real owner holding one fake job, chosen by the case."""
+    builder = CASE_BUILDERS[request.param]
+    if request.param not in ("import", "decoration") and not HAS_FFMPEG:  # pragma: no cover
+        pytest.skip("this case generates real fixture media")
+    with builder(qapp_instance, monkeypatch, tmp_path) as built:
+        yield built
+
+
+@pytest.fixture(autouse=True)
+def _no_child_outlives_the_case():
+    """The guard the render and picture files use, applied to these windows too."""
+    yield
+    assert live_runner_threads() == [], "a subprocess runner thread outlived the window"
+    assert live_children() == set(), f"child processes outlived the window: {live_children()}"
+
+
+@pytest.mark.parametrize("scene", CASES, indirect=["scene"])
+def test_closing_during_a_live_job_closes_only_after_that_owner_joined(
+    scene, qapp_instance, monkeypatch
+):
+    """Acceptance 1: real owner, real join, real answer — for each of the eight jobs."""
+    monkeypatch.setattr(MainWindow, "SHUTDOWN_JOIN_MS", 200)
+    win, trace = scene.window, scene.trace
+
+    # 1. the job is in flight, and the close asks it to stop through its own token
+    assert win.close() is False, (
+        f"{scene.case}: the window let itself be destroyed while its {scene.owner} owner "
+        "was still inside its job"
+    )
+    assert win._closing and not win._media_released
+    assert win._shutdown_outstanding == [scene.owner], (
+        f"{scene.case}: the pass reported {win._shutdown_outstanding} as still winding down; "
+        f"only {scene.owner} had live work"
+    )
+    assert scene.token.is_set(), (
+        f"{scene.case}: the close never reached the live job's own cancellation token"
+    )
+
+    # 2. every real owner was stopped once and joined by this window, and only the busy
+    #    one refused — read off the answers the controllers themselves gave
+    joins = [entry for entry in trace if entry[0] == "join"]
+    assert {entry[1] for entry in joins} == set(OWNER_NAMES), (
+        f"{scene.case}: the window joined {sorted({entry[1] for entry in joins})}"
+    )
+    busy = [entry for entry in joins if entry[1] == scene.owner]
+    assert busy and all(entry[2] is False for entry in busy), (
+        f"{scene.case}: its join answered True while this file still held the gate"
+    )
+    for name in OWNER_NAMES:
+        if name == scene.owner:
+            continue
+        answers = [entry[2] for entry in joins if entry[1] == name]
+        assert answers and all(answers), (
+            f"{scene.case}: {name} answered {answers} though nothing of its own was running"
+        )
+    for name, spy in scene.calls.items():
+        assert spy.asked_to_stop == 1, (
+            f"{scene.case}: this window asked {name} to stop {spy.asked_to_stop} times"
+        )
+    # the window's own stop requests all come before its first join; the stops recorded
+    # after that are the owners' own contract (``join`` implies the stop), not a second ask
+    explicit = [
+        position
+        for position, entry in enumerate(trace)
+        if entry[0] == "stop" and not entry[2]
+    ]
+    assert len(explicit) == len(OWNER_NAMES), f"one ask per owner, not {explicit}"
+    first_join = min(position for position, entry in enumerate(trace) if entry[0] == "join")
+    assert max(explicit) < first_join, f"a join happened before every owner was stopped: {trace}"
+    for entry in joins:
+        assert all(entry[3]), (
+            f"{entry[1]} joined while this window's owned files were gone: {entry}"
+        )
+    assert scene.late == [], f"the job answered before its owner had joined: {scene.late}"
+    assert scene.cache_entry.exists() and scene.preview_file.exists(), (
+        f"{scene.case}: owned output was removed while an owner had not joined"
+    )
+    assert win._shutdown_retry_timer.isActive(), "no retry timer was armed for the wind-down"
+
+    # 3. open the barrier: the window's own retry timer completes the close
+    scene.release()
+    assert wait_for(qapp_instance, lambda: win._media_released, 15.0), (
+        f"{scene.case}: the retry timer never completed the shutdown after the barrier opened"
+    )
+    assert not win.isVisible(), f"{scene.case}: the refused close was never granted"
+    assert not win._close_requested
+    again = [entry for entry in trace if entry[0] == "join" and entry[1] == scene.owner]
+    assert any(entry[2] for entry in again), f"{scene.owner} was never re-joined to True"
+    for name, spy in scene.calls.items():
+        assert spy.joined_now(0) is True, f"{name} still owns a thread or a child after the close"
+
+    # 4. the output this window owns is gone, and the answer that arrives afterwards changes
+    #    nothing the user is looking at
+    for path in scene.owned():
+        assert not path.exists(), f"{path} outlived the window that made it"
+    before = scene.witness()
+    for _ in range(10):
+        qapp_instance.processEvents()
+    after = scene.witness()
+    assert after == before, (
+        f"{scene.case}: a late {scene.owner} answer changed the UI: {before!r} -> {after!r}"
+    )
+    assert tuple(scene.late) == scene.expected_late, (
+        f"{scene.case}: {scene.owner} emitted {scene.late}, its contract promises "
+        f"{scene.expected_late}"
+    )
+    scene.final(scene)
+
+
+def test_a_slow_export_defers_the_close_until_its_barrier_opens(
+    qapp_instance, monkeypatch, tmp_path
+):
+    """Acceptance 2: an owner that will not join keeps the window alive; none of it is released."""
+    monkeypatch.setattr(MainWindow, "SHUTDOWN_JOIN_MS", 200)
+    with export_case(qapp_instance, monkeypatch, tmp_path) as scene:
+        win, trace = scene.window, scene.trace
+        assert win.close() is False
+
+        # the window asks again and again on its own timer, and each time this owner, and
+        # only this owner, is the one that has not joined
+        def three_more_passes() -> bool:
+            asked_again = [
+                entry for entry in trace if entry[0] == "join" and entry[1] == "export"
+            ]
+            return len(asked_again) >= 4
+
+        assert wait_for(qapp_instance, three_more_passes, 15.0), (
+            "the retry timer stopped asking an owner that had not joined"
+        )
+        deferred = [entry for entry in trace if entry[0] == "join" and entry[1] == "export"]
+        assert all(entry[2] is False for entry in deferred), (
+            f"an export still at its gate answered {deferred}"
+        )
+        assert win.isVisible() and not win._media_released, "the window closed around live work"
+        assert win.render_controller.running, "the export was dropped rather than stopped"
+        assert win._shutdown_outstanding == ["export"]
+        assert win.source_viewer.preview is not None, (
+            "the viewer's stream preview was released while an owner had not joined"
+        )
+        for path in scene.owned():
+            assert path.exists(), f"{path} was removed while its owner was still running"
+
+        scene.release()
+        assert wait_for(qapp_instance, lambda: win._media_released, 15.0)
+        assert not win.isVisible()
+        assert win.source_viewer.preview is None, (
+            "the close released its joins but never gave the viewer's preview file back"
+        )
+        for path in scene.owned():
+            assert not path.exists(), f"{path} outlived the deferred close"
