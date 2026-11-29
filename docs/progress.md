@@ -5926,6 +5926,202 @@ DONE
 
 ---
 
+## TASK_22a7 — Give ClipDecorations an explicit stop/join contract — DONE
+
+**Single outcome.** `ui/decorations.py::ClipDecorations` now answers the same shutdown pair its
+owner was given for imports (TASK_22), exports (TASK_22a1), composition previews (TASK_22a2),
+still frames (TASK_22a3), source steps (TASK_22a4), relink probes (TASK_22a5) and selected-stream
+extraction (TASK_22a6), and it never destroys a running `QThread`. `request_stop() -> None` is
+idempotent, never waits, and is one-way: from that instant `request()` refuses every scheduling
+pass **before** anything is queued — no key listed in `_queued`, no job published to the worker, no
+wake-up of its loop, no decode and no thread — and answers `0`; the worker's mailbox is closed
+(`DecorationWorker.submit` now refuses a stopped worker; `DecorationWorker.stop()` drops what was
+queued) and the per-job token of the decoration running on that thread is set — the very
+`threading.Event` that `media/thumbnails.video_strip` and `media/waveform.audio_envelope` hand to
+the TASK_13 runner (TASK_17b, TASK_17b2), so setting it terminates the FFmpeg child instead of
+merely ignoring its answer. Flag, mailbox and pending keys change in one critical section (one
+`threading.Lock` guards them together with the refusal in `request`), so a stop can neither be raced
+by a pass already in progress nor miss one queued a moment earlier. This thread is **persistent and
+started in the constructor**, and the worker's polling loop is the body that the thread's `exec()`
+follows, so stopping means closing the mailbox, setting the token, waking the loop (`_wake`) **and**
+`QThread.quit()`; `join(timeout_ms: int) -> bool` validates first (a non-integer, boolean or
+negative `timeout_ms` is refused with `ValueError` before anything is asked to stop, as in
+`ImportController.join`), implies that request, then plain-`QThread.wait`s on the calling thread —
+no `processEvents` loop, no Qt object destroyed, nothing dependent on GUI event delivery — and
+answers `True` only once that thread has exited, which is also the child half of the contract: the
+runner terminates and reaps every child **before** the extraction returns, so a thread that has
+ended owns no `ffmpeg`/`ffprobe` process. A timeout answers `False` and keeps thread, worker, child
+and everything already decoded exactly as they were; a running `QThread` is never let go of.
+
+**The defect this closes (the finding TASK_21b deferred).** `shutdown()` and `__del__` used to
+`wait(5_000)` and then let go of the `QThread` whether or not that wait had ended it, so a decode
+still inside when that expired left a running thread being destroyed. Reproduced on the pre-change
+tree by this task's own subprocess check: stderr carried `QThread: Destroyed while thread
+'clip-decorations' is still running` and the process died. Now `shutdown()` is `request_stop()`
+followed by `join(5_000)`, and `__del__` makes the same bounded stop-and-wait and, when it has
+**not** ended the thread, parks that thread and its worker in the module list `_STILL_RUNNING`
+instead of destroying them — a leak of a layer nobody uses rather than a dead application.
+`_STILL_RUNNING` is deliberately never drained: it is bounded by how many layers are dropped with a
+decode still inside. Observation made while choosing the mechanism (a throwaway probe, not a test):
+a `quit()` issued before that thread's loop is entered is remembered and ends it when it does start
+(`wait(2000)` → `True`), which is why no extra interruption polling was added.
+
+**Owner API recorded for TASK_22b** (no owner was changed here): `request_stop()`,
+`join(timeout_ms)`, the `stopping` property, and `request(...)`, which now answers `0` for a stopped
+layer. `join` proves the work stopped; it does **not** deliver that thread's queued answers and
+never waits for the delivery. Notification contract: a job whose token the stop set, a job dropped
+from the closed mailbox and a pass refused after the stop together answer **nothing** — no
+`changed`, no `complained`, and no cache entry even when the extraction answers successfully
+afterwards — while a decoration delivered while the layer was open is announced exactly once and
+keeps its entry; `join` itself delivers nothing. Cache ownership is unchanged: `request_stop`
+clears only `_queued`, `invalidate()` stays the call that discards decoded bytes, and no new
+retention or eviction rule was introduced. Untouched and still used by the existing callers:
+`request` (`ui/timeline.py:160`), `clear_pending` (`ui/timeline.py:157`), `invalidate`
+(`ui/main_window.py:1665`), `shutdown` (`ui/main_window.py:3290`, still returns `None`),
+`envelope_for`/`strip_for` (`ui/timeline.py:461`, `:464`), `plan`, `pending`, `cached_bytes`,
+`reason_for`, the `changed`/`complained` signals, `shutdown_all()` (whose docstring now says what a
+timed-out wait leaves behind) and the `__del__` guard. `DecorationWorker` gained only the
+closed-mailbox refusal in `submit`; `_DecorationThread`, the ladder, the planning arithmetic, the
+caches and the TASK_21b delivery gating are unchanged. `docs/architecture.md` needed no correction:
+its decoration section and the "A window owns its background work" invariant stay true as written.
+
+**Observation.** Before the change an owner had no way to stop this layer for good:
+`shutdown()` closed the mailbox and waited a fixed 5 s without saying whether the thread had ended,
+there was no way to refuse a later pass, and the destructor let go of a running thread. Red baseline
+for the new file, measured on the pre-change tree —
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_decoration_stop.py tests/test_ui_decorations.py`
+→ **12 failed / 27 passed / 0 skipped / 12 errors in 7.70 s (exit 1)**; all twelve new checks were
+red and **none was already green**: eleven at their first call into the missing contract
+(`AttributeError: 'ClipDecorations' object has no attribute 'request_stop'` or `… has no attribute
+'join'`, the errors all from this file's own fixture teardown calling `request_stop()`), and the
+hazard check red at the symptom itself — `AssertionError: dropping the layer destroyed a running
+QThread: QThread: Destroyed while thread 'clip-decorations' is still running`. The 12 errors are the
+teardown of those same checks, not extra cases. `tests/test_ui_decorations.py`'s 27 checks passed
+there and **none of its expectations needed adapting**: this change touches no planning, cache,
+identity or delivery rule, and only one of its assertions was ever at risk (`layer.pending` after a
+superseding pass, which TASK_21b already defines — that expectation was corrected **in the new
+file**, not in theirs).
+
+**Change.** `ClipDecorations` and its own worker in `ui/decorations.py` only: the `_guard` lock, the
+`_stopping` flag and the `stopping` property, the refusal in `request` (its body now runs inside
+that critical section, unchanged otherwise), `request_stop()`, `join()`, `shutdown()` restated on
+the pair, `__del__` retaining a still-running thread instead of destroying it, `_STILL_RUNNING`, and
+the closed-mailbox refusal plus docstrings. No cancellation token, generation rule, cache policy or
+delivery rule was altered — the stop reuses the job's own token, so TASK_17b/17b2's "a stopped
+extraction terminates and reaps its child" and TASK_21b's "an answer nobody waits for is refused"
+stay exactly where they were, now asserted from the owner. No child registry was added: the runner
+owns each child and reaps it before returning. Tests: **new** `tests/test_decoration_stop.py`
+(+12 checks), reusing `tests/gui_helpers.py`'s `parked_decoration_decoding`/`ParkedDecoding` as the
+barrier, `tests/test_ui_decorations.py`'s `audio_project`/`spaced_clips`/`wait_for`, and
+`tests/test_picture_cancellation.py`'s `FakeTools`, `pid_alive`, `wait_until_gone`, `assert_reaped`,
+`live_children` and `live_runner_threads`, rather than adding a second harness. No owner, and no
+other file under `src/`, was touched.
+
+**Acceptance and evidence.**
+1. *Barrier-controlled blocked worker: `request_stop()` returns without waiting, a new submission is
+   rejected, active cancellation is observed, a short `join()` reports `False` and the worker remains
+   owned* —
+   `test_request_stop_never_waits_and_a_short_join_reports_false`: one decoration held inside the
+   TASK_21b barrier at a gate only this file opens; `request_stop()` returned inside the **1 s**
+   bound with that gate still closed (`gate.release.is_set()` false) and `QThread.isRunning()` still
+   true (the barrier is held for as long as this file likes, so no waiting implementation can pass
+   that bound); the worker's claimed job and the token the extractor was handed are the same object
+   (`layer._worker._active[1] is gate.token(0)`, `clip_id == "a1"`) and that token **was set**,
+   `stopping` was true; `request()` then returned `0` with `pending == 0`, `_queued == set()`,
+   `len(gate.calls) == 1` and `layer._thread is owned` (nothing queued, no new thread);
+   `join(200)` returned `False` with the owned thread still running and still owned,
+   `gate.answered == 0`, `cached_bytes == 0` and, after 5 pumps, no `changed` and no `complained`.
+   `test_a_join_implies_the_stop_and_keeps_the_thread_owned`: the same blocked pass with no explicit
+   stop first — `join(200)` is `False`, that join set the pass's own token, `stopping` true, the
+   thread still owned and running, nothing queued, nothing delivered.
+   `test_join_refuses_an_unusable_timeout_before_it_stops_anything`: `-1`, `True`, `False`, `1.5`,
+   `"1000"` and `None` each raise `ValueError` and leave `stopping` false, the thread running and no
+   extraction started, so the next `request()` is accepted and a following `request_stop()` sets that
+   pass's own token and ends it (`join(30_000) is True`, `isFinished()`).
+   `test_a_layer_with_no_decode_joins_at_once_and_stays_shut`: two `request_stop()` calls are
+   idempotent, `join(30_000) is True` for a thread that was never given work, `isFinished()` true, a
+   later `request()` is refused with no call into an extractor (`gate.calls == []`), `join(0)` is
+   `True` again, the thread stays finished, `live_runner_threads() == []`, `live_children() == set()`
+   and `threading.enumerate()` gains no name (a `QThread`'s thread is native; that claim is carried
+   by `isRunning()`/`isFinished()` on the retained object).
+2. *Release the barrier: `join()` returns `True`, no owned child/thread remains, repeated stop/join
+   is safe; accepted active/pending jobs have at most one terminal notification, with exactly one
+   where the public API promises it* —
+   `test_join_after_the_barrier_is_true_and_leaves_nothing_owned`: `join(200)` is `False` while the
+   barrier holds the pass, the gate opens, `join(30_000) is True`, then `request_stop()` twice and
+   `join(0) is True` twice; `owned.isRunning()` is false and `isFinished()` true on the retained
+   `QThread`, `live_runner_threads() == []`, `live_children() == set()` and `threading.enumerate()`
+   unchanged; that pass answered **successfully after** the stop, so it left no half-written entry
+   (`cached_bytes == 0`, `pending == 0`) and no later request reached an extractor (`len(gate.calls)`
+   still 1, thread still finished); after 5 pumps `changed == []` and `complained == []`.
+   `test_a_dropped_queued_job_and_a_refusal_answer_nothing` pins the "at most one" half over four
+   accepted keys: with one decode in flight and three jobs queued (`pending == 3`, the superseded
+   key already dropped by TASK_21b), the stop closes the mailbox (`pending == 0`), sets the live
+   token, refuses the next pass, and after `join(30_000) is True` exactly **one** extraction ever
+   started and nothing was reported or cached for the other three.
+   `test_the_stop_ends_a_parked_decode_that_honours_its_token` measures the join terminating a
+   decode that is still inside at stop time: the barrier is **never** opened
+   (`gate.release.is_set()` false), `join(30_000) is True`, `gate.answered == 1`, the thread is
+   finished and nothing was cached.
+   `test_a_stopped_layer_terminates_and_reaps_the_real_child_it_owns` measures the same against a
+   **real** `audio_envelope` with the hanging fake `ffmpeg` of `tests/test_picture_cancellation.py`
+   on `PATH` (role `ffmpeg_other`): that child's own recorded pid answers `os.kill` while the decode
+   runs, `request_stop()` returned inside the **1 s** bound with the thread still running, the pid
+   was gone inside the shared **1.0 s** runner bound (`wait_until_gone`), `join(30_000) is True` and
+   the pid then answers `ProcessLookupError` (`assert_reaped`: terminated **and** reaped, not a
+   zombie), with `/proc/self/task/*/children` empty, no `process-runner-*` thread left and
+   `tools.call_count("ffmpeg_other") == 1`; after pumping, no `changed`, no `complained` and no
+   cached entry.
+   `test_dropping_the_layer_while_a_decode_is_parked_does_not_abort_the_process` is the hazard
+   itself, measured on captured stderr in a child process running only the pre-task public API: with
+   a token-ignoring decode parked for 8 s, the program reaches `PARKED`, `DROPPED` and `DONE` and
+   exits **0** with no `QThread: Destroyed while thread` in its stderr, where the same program on the
+   pre-change tree aborted with exactly that message.
+   `test_an_answer_delivered_before_the_stop_arrives_exactly_once` is the "exactly one where the
+   public API promises it" case: the pass answers while the layer is open, so exactly one `changed`
+   (`["a1"]`) and one cache entry arrive; after `request_stop()`, `join(30_000) is True`, another
+   `request_stop()` and `join(0) is True`, five more pumps add nothing (`changed` is still `["a1"]`,
+   `complained == []`) and the entry the owner already holds is still cached — the stop discards no
+   decoration its owner was given.
+   `test_the_ordinary_shutdown_call_still_ends_the_decode_it_is_handed` and
+   `test_invalidate_and_clear_pending_still_work_after_a_stop` keep the old callers honest:
+   `shutdown()` handed a decode that is still running stops it through its token, returns with the
+   thread finished, leaves `join(0) is True` and `stopping` true and refuses the next pass;
+   `invalidate()` and `clear_pending()` after a `True` join change nothing that is owned, wake
+   nothing and report nothing.
+
+**Checks.** Red baseline before any source edit — the command exactly as named → **12 failed / 27
+passed / 0 skipped / 12 errors in 7.70 s (exit 1)**; the new file alone with `--tb=line`, to capture
+the quoted error forms → the same 12 failures (6.3 s wall). After the change, the named command →
+**39 passed / 0 failed / 0 skipped in 15.97 s**, and once more with the exit status captured →
+**39 passed / 0 failed / 0 skipped in 15.71 s (exit 0)**. No other test file, no
+full suite, no extra suite, no desktop script, no mutation runs, no further repeated green runs.
+`.venv/bin/python -m ruff check src/video_editor/ui/decorations.py tests/test_decoration_stop.py` →
+All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 on `PATH` **were** used — the real-child check
+drives the real extractor against the hanging fake `ffmpeg` and the subprocess check runs the real
+layer in a second process, so nothing was skipped. A `QThread`'s thread is a native Qt thread, so
+thread liveness is asserted with `isRunning()`/`isFinished()` on the object the fixtures keep, while
+`threading.enumerate()` and `/proc/self/task/*/children` carry the Python-thread and child claims.
+The known `tests/test_still_mailbox.py:205` take-pause shape did not appear (neither named file
+contains it). The 18-vs-16 `scripts/long_project_check.py` thread budget was **not** run (TASK_22c),
+and none of this is a claim about a real window closing.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. No owner calls the new pair yet: `ui/main_window.py:3290` still shuts the decorations down with
+   `decorations.shutdown()`, whose bounded wait nobody reads the answer of, and nothing in `src/`
+   calls `ClipDecorations.request_stop`/`join` — so a window that drops its decoration layer without
+   closing it still relies on the destructor's retention. Belongs to TASK_22b (owner wiring) and
+   TASK_22c; this task's brief forbids touching owners.
+2. `ui/timeline.py:157-160` ignores `request()`'s answer, so after an owner has stopped this layer a
+   repaint still calls it and the new refusal (`0`) is indistinguishable there from "this view needs
+   nothing" — the same shape as the deferred `SourceViewer._submit_stream_preview` item recorded at
+   TASK_22a6. Reading of the sequence, not reproduced; the owner-side decision is TASK_22b's.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

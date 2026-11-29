@@ -23,11 +23,22 @@ The same :meth:`ClipDecorations.plan` computes both the request and the lookup,
 which is what makes a hit possible: a decoration is asked for and drawn on
 identical terms — same asset, same stream, same file identity, same anchored
 grid, same step.
+
+Shutdown is the same pair every other owner of background media work answers
+(TASK_22, TASK_22a1-22a6): :meth:`ClipDecorations.request_stop` is one-way and
+never waits, and :meth:`ClipDecorations.join` waits on the calling thread and
+answers ``True`` only once the thread started in the constructor has actually
+exited — which is also the child half of that answer, because the subprocess
+runner terminates and reaps every FFmpeg child **before** the extraction returns
+(TASK_13, TASK_17b, TASK_17b2). Nothing here destroys a running ``QThread``, which
+is the one way this component can damage the application.
 """
 
 from __future__ import annotations
 
+import contextlib
 import threading
+import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -64,12 +75,21 @@ MAX_TRACKED_FAILURES = 64
 #: outside (application exit, test session) even if nobody kept a reference
 _LIVE: weakref.WeakSet[ClipDecorations] = weakref.WeakSet()
 
+#: a ``QThread`` and its worker that an owner dropped while the thread was still
+#: running. Destroying a running ``QThread`` aborts the process, so an owner whose
+#: bounded wait did not end its thread must keep it alive instead of letting it go:
+#: this list holds the pair until the decode inside that thread finishes and the loop
+#: leaves by itself. A layer nobody uses any more is a leak; a dead application is not.
+_STILL_RUNNING: list[tuple[QThread, QObject]] = []
+
 
 def shutdown_all() -> int:
-    """Stop every running extraction thread. Returns how many were stopped.
+    """Ask every running extraction thread to stop. Returns how many layers were.
 
     Destroying a live QThread aborts the process, and a decoration layer is
-    easily forgotten: it is owned by a window nobody is holding any more.
+    easily forgotten: it is owned by a window nobody is holding any more. A layer
+    whose wait timed out keeps its live thread rather than destroying it, exactly
+    as :meth:`ClipDecorations.join` does (TASK_22a7).
     """
     stopped = 0
     for layer in list(_LIVE):
@@ -196,8 +216,14 @@ class DecorationWorker(QObject):
         job for a stale key is dropped here, and the decode running on a stale key
         has its token set, so a scroll does not leave a backlog of obsolete decodes
         behind it. A job whose key is still wanted is left running untouched.
+
+        A worker whose owner has shut it down (:meth:`stop`) accepts nothing at all: its
+        mailbox is closed, so a pass arriving afterwards is refused there rather than
+        decoded into a cache nobody is waiting for.
         """
         with self._mailbox:
+            if self._stopping.is_set():
+                return  # the mailbox is closed: this worker's owner has stopped for good
             for job in jobs:
                 self._jobs.pop(job.key, None)  # the newest ask for a key wins
                 self._jobs[job.key] = job
@@ -208,7 +234,13 @@ class DecorationWorker(QObject):
                 self._wake.set()
 
     def stop(self) -> None:
-        """Close this worker down: no more jobs, and the running one is stopped."""
+        """Close this worker down: no more jobs, and the running one is stopped.
+
+        This is the mailbox half of :meth:`ClipDecorations.request_stop` (TASK_22a7):
+        the queued jobs are dropped, the per-job token of the one running is set, and
+        the parked loop is woken so it can see the closing and leave.  Ending the
+        thread itself is that method's ``QThread.quit()``.
+        """
         self._stopping.set()
         with self._mailbox:
             self._jobs.clear()
@@ -344,6 +376,10 @@ class ClipDecorations(QObject):
     repaint it. ``complained`` carries the reason a decoration could not be
     produced, which the window shows rather than hides: a missing waveform must
     be visible as missing, not silently drawn as something else.
+
+    This layer owns the one thread it starts, and it answers the shutdown pair
+    every other owner of media work answers: :meth:`request_stop` and
+    :meth:`join` (TASK_22a7).
     """
 
     changed = Signal(str)  # clip id
@@ -351,6 +387,14 @@ class ClipDecorations(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        #: guards the one-way shutdown flag together with the refusal in
+        #: :meth:`request`, so a stop can never be raced by a scheduling pass that
+        #: queues and wakes the thread anyway, and a stop can never miss a pass that
+        #: queued a moment earlier
+        self._guard = threading.Lock()
+        #: set once by :meth:`request_stop`: nothing further is queued, the worker's
+        #: mailbox is closed, and this thread is asked to leave its loop
+        self._stopping = False
         self._thread = _DecorationThread()
         self._worker = DecorationWorker()
         self._worker.moveToThread(self._thread)
@@ -376,10 +420,12 @@ class ClipDecorations(QObject):
         Destroying a QThread that is still running aborts the process — and a
         decoration layer is exactly the kind of object that can be dropped without
         anyone calling ``shutdown()`` first, because forgetting it is harmless
-        everywhere except here. At interpreter teardown the worker may already be
-        unreachable, so the thread is stopped on its own: `quit()` ends its event
-        loop and `wait()` makes sure it has really finished before the C++
-        `QThread` goes away.
+        everywhere except here. So this guard asks the worker to stop and waits the
+        same bounded time ``shutdown()`` waits. If that wait has **not** ended the
+        thread, nothing is let go of: the thread and its worker go to
+        :data:`_STILL_RUNNING`, which keeps them alive until the decode inside them
+        finishes and the loop leaves by itself. At interpreter teardown the worker may
+        already be unreachable, so the thread is stopped on its own.
         """
         thread = getattr(self, "_thread", None)
         if thread is None:
@@ -387,20 +433,105 @@ class ClipDecorations(QObject):
         try:
             if not thread.isRunning():
                 return
-            self._worker.stop()
-            thread.requestInterruption()
-            thread.quit()
-            thread.wait(5_000)
+            with contextlib.suppress(RuntimeError, AttributeError):
+                self.request_stop()
+            if not thread.wait(5_000):
+                # still decoding: keep the live objects rather than abort the process
+                _STILL_RUNNING.append((thread, getattr(self, "_worker", None)))
         except (RuntimeError, AttributeError):  # Qt objects already gone
             pass
 
     # ------------------------------------------------------------------ shutdown
+    @property
+    def stopping(self) -> bool:
+        """True once this layer has been asked to stop for good (TASK_22a7)."""
+        with self._guard:
+            return self._stopping
+
+    def request_stop(self) -> None:
+        """Ask this layer to stop for good.  Idempotent, and it never waits.
+
+        From this instant :meth:`request` refuses every pass **before** anything is
+        queued (no job, no wake-up of the worker's loop, no decode and no thread), the
+        worker's mailbox is closed - what it had queued is dropped rather than decoded
+        into a cache nobody is waiting for - and the per-job token of the decoration
+        running on that thread is set: the very ``threading.Event``
+        :func:`~video_editor.media.thumbnails.video_strip` and
+        :func:`~video_editor.media.waveform.audio_envelope` hand to the TASK_13 runner
+        (TASK_17b, TASK_17b2), so setting it terminates the FFmpeg child instead of
+        merely ignoring its answer.  Flag, mailbox and pending keys change in one step,
+        so a scheduling pass can never slip a queued wake-up past this one.
+
+        This layer's thread is **persistent**: it is started in the constructor and
+        parks in the worker's polling loop, so closing the mailbox cannot end it.
+        ``QThread.quit()`` is the wake-up that makes that parked loop leave; it never
+        waits, and a stop that arrives before the loop ever began is remembered and
+        ends it when it does start.
+
+        The caches deliberately survive this: :meth:`invalidate` is the call that
+        discards what has been decoded, and a layer keeps its decoration bytes until it
+        is replaced or dropped.  What the stop does **not** do is wait for the thread or
+        the decode; :meth:`join` is how the owner waits, and how it learns whether that
+        succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            self._queued.clear()  # nothing will answer these keys now
+            self._worker.stop()  # mailbox closed, active token set, parked loop woken
+        thread = self._thread
+        if thread is not None:
+            thread.quit()  # idempotent, and it never waits for the loop to leave
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the decoration thread to end.  True only when this layer owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a layer that is
+        shutting down.  The wait is a plain ``QThread.wait`` on the calling thread: no
+        ``processEvents`` loop, no Qt object destroyed, and nothing dependent on GUI
+        event delivery.
+
+        ``True`` means the thread this layer started in its constructor has exited, and
+        that is also the child half of the contract: the subprocess runner terminates and
+        reaps every child **before** the extraction returns (TASK_13, TASK_17b,
+        TASK_17b2), so a thread that has ended owns no ``ffmpeg`` or ``ffprobe`` process.
+        ``False`` means *timeout_ms* passed with a decode still winding down: the thread,
+        the worker, the child it owns and everything already decoded are kept exactly as
+        they were, so the owner may ask again - a running ``QThread`` is never simply let
+        go of, from here or from ``__del__``.
+
+        The answers of that thread are queued signals like every other one: a join proves
+        the work stopped, it does not deliver them, and nothing it waits for depends on
+        the delivery having happened.  A ``timeout_ms`` that is not a non-negative
+        ``int`` is refused with ``ValueError`` before anything is asked to stop.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        thread = self._thread
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while thread.isRunning():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False  # still decoding: thread, worker and its child are kept
+            if not thread.wait(max(1, int(remaining * 1000))):
+                continue  # re-read the clock and whether the thread is still there
+        return True
+
     def shutdown(self) -> None:
-        """Stop the worker and wake it so its thread can actually exit."""
+        """Stop the worker and wake it so its thread can actually exit.
+
+        The call ``MainWindow.closeEvent`` still makes, kept working while its owner is
+        rewired (TASK_22b): it is now :meth:`request_stop` followed by :meth:`join`, so
+        it also refuses anything later and closes the mailbox.  Unlike the bounded wait
+        it replaces, a wait that times out keeps the live thread instead of letting go of
+        a running ``QThread``; :meth:`join` is the call that answers whether the thread
+        and its child are gone, and this one keeps its old ``None`` for the callers it
+        already has.
+        """
         _LIVE.discard(self)
-        self._worker.stop()
-        self._thread.quit()
-        self._thread.wait(5_000)
+        self.request_stop()
+        self.join(5_000)
 
     # ---------------------------------------------------------------- planning
     def plan(
@@ -489,55 +620,64 @@ class ClipDecorations(QObject):
 
         A pass that reaches the queue cap did not see every visible clip, so it drops
         nothing: the cap already bounds what is outstanding.
+
+        A layer that has been asked to stop (:meth:`request_stop`) refuses the pass here,
+        **before** anything is queued: no key is listed, no job is published, the
+        worker's loop is not woken, and no decode or thread follows.  The flag and this
+        submission change in one critical section, so a stop can neither be raced by a
+        pass already in progress nor miss one queued a moment earlier.
         """
-        queued = 0
-        jobs: list[Job] = []
-        wanted: set[tuple] = set()
-        capped = False
-        for clip in project.clips:
-            # Cheap interval test first. A feature-length timeline has hundreds of
-            # clips and only a handful are on screen; deciding that by comparison
-            # costs nothing, whereas reaching the file-system check and the plan
-            # arithmetic below for every clip in the project cost ~9 ms per view
-            # change at 843 clips.
-            if clip.output_end <= out_from or clip.output_start >= out_to:
-                continue
-            if (clip.output_end - clip.output_start) * pixels_per_second < MIN_CLIP_PIXELS:
-                continue
-            matter = material.get((clip.asset_id, clip.stream_index))
-            if matter is None or matter.source.stream_position is None:
-                continue  # not readable material: the clip is drawn as a shape
-            if not matter.path.is_file():
-                continue  # gone since the last refresh: there is nothing to decode
-            planned = self.plan(clip, matter, out_from, out_to, pixels_per_second, box)
-            if planned is None:
-                continue
-            if planned.key in self._abandoned:
-                continue  # this plan already failed: not decoded again on a repaint
-            if planned.key in self._queued:
-                # still wanted: the work already queued for this key keeps its place,
-                # and cancelling it would decode the same pictures all over again
+        with self._guard:
+            if self._stopping:
+                return 0  # refused before anything was queued or started
+            queued = 0
+            jobs: list[Job] = []
+            wanted: set[tuple] = set()
+            capped = False
+            for clip in project.clips:
+                # Cheap interval test first. A feature-length timeline has hundreds of
+                # clips and only a handful are on screen; deciding that by comparison
+                # costs nothing, whereas reaching the file-system check and the plan
+                # arithmetic below for every clip in the project cost ~9 ms per view
+                # change at 843 clips.
+                if clip.output_end <= out_from or clip.output_start >= out_to:
+                    continue
+                if (clip.output_end - clip.output_start) * pixels_per_second < MIN_CLIP_PIXELS:
+                    continue
+                matter = material.get((clip.asset_id, clip.stream_index))
+                if matter is None or matter.source.stream_position is None:
+                    continue  # not readable material: the clip is drawn as a shape
+                if not matter.path.is_file():
+                    continue  # gone since the last refresh: there is nothing to decode
+                planned = self.plan(clip, matter, out_from, out_to, pixels_per_second, box)
+                if planned is None:
+                    continue
+                if planned.key in self._abandoned:
+                    continue  # this plan already failed: not decoded again on a repaint
+                if planned.key in self._queued:
+                    # still wanted: the work already queued for this key keeps its place,
+                    # and cancelling it would decode the same pictures all over again
+                    wanted.add(planned.key)
+                    continue
+                if self._cache_for(planned.kind).get(planned.key) is not None:
+                    continue
+                if len(self._queued) >= MAX_QUEUED_JOBS:
+                    capped = True
+                    break  # the view keeps moving; a capped queue keeps it responsive
+                self._queued.add(planned.key)
                 wanted.add(planned.key)
-                continue
-            if self._cache_for(planned.kind).get(planned.key) is not None:
-                continue
-            if len(self._queued) >= MAX_QUEUED_JOBS:
-                capped = True
-                break  # the view keeps moving; a capped queue keeps it responsive
-            self._queued.add(planned.key)
-            wanted.add(planned.key)
-            jobs.append(Job(
-                clip_id=clip.id, source=matter.source, path=matter.path,
-                width=box[0], height=box[1], recorded=matter.recorded, **{
-                    "kind": planned.kind, "key": planned.key, "start": planned.start,
-                    "duration": planned.duration, "step": planned.step,
-                },
-            ))
-            queued += 1
-        stale = frozenset() if capped else frozenset(self._queued - wanted)
-        self._queued -= stale
-        self._worker.submit(tuple(jobs), stale)
-        return queued
+                jobs.append(Job(
+                    clip_id=clip.id, source=matter.source, path=matter.path,
+                    width=box[0], height=box[1], recorded=matter.recorded, **{
+                        "kind": planned.kind, "key": planned.key, "start": planned.start,
+                        "duration": planned.duration, "step": planned.step,
+                    },
+                ))
+                queued += 1
+            stale = frozenset() if capped else frozenset(self._queued - wanted)
+            self._queued -= stale
+            self._worker.submit(tuple(jobs), stale)
+            return queued
 
     def _cache_for(self, kind: str) -> _Cache:
         return self._envelopes if kind == "envelope" else self._strips
