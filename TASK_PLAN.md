@@ -23,7 +23,7 @@ do not revise this plan as tasks finish.
 | B (complete pilot) | Former TASK_13 | 13–17, 17b, 17b2, 17c, 18, 18b, 19 | Bounded media primitives and individual jobs |
 | B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
 | C | Former TASK_14 | 24, 24a, 24b, 25, 25b, 26, 26b, 27, 28, 28a, 28b, 28b2, 28c, 28d, 29, 29b, 30, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
-| D | Former TASK_15 | 33, 34, 34b, 35, 35b, 36, 36b, 36c, 37, 37b, 37c | Small orchestration seam, stale-safe edit proposals, recovery and human approval |
+| D | Former TASK_15 | 33, 34, 34b, 35, 35b, 36, 36b, 36c, 37, 37b, 37c, 37d | Small orchestration seam, stale-safe edit proposals, recovery, successful full-film mix and human approval |
 
 ## Reviewer decisions carried across the assignments
 
@@ -33,6 +33,41 @@ do not revise this plan as tasks finish.
 - Establish simple correct reference behaviour on small fixtures before optimising. A bounded/explicitly refused pathological workload is better than a wrong result or invisible full-film decode.
 - Keep one persistent document/session transaction boundary. Never introduce a preferred movie edition.
 - End at the same gate as former TASK_15: the human must still try representative real films. No assisted matching just because tests are green.
+
+## Concrete manual-editor readiness target
+
+The goal is not to accept a collection of components in isolation. A human
+must be able to assemble and verify a feature-length film by manually mixing
+arbitrary picture and sound streams from two editions, regardless of which
+edition supplies picture or sound. A representative baseline is a roughly
+90–120 minute timeline, 3840×2160 progressive SDR output, a 4K picture source
+and a DVD-quality alternate edition, with a real cut/offset and a 24/25
+rate discrepancy. The actual editions and output settings are chosen by the
+human, not inferred by the program.
+
+Normal supported clips spanning much of a film must remain inspectable and
+previewable near their end. A refusal is appropriate for pathological
+workloads, unsupported formats or genuinely insufficient disk, but is not
+evidence that this baseline workflow works. Assess measured latency, peak
+staging space and export time against the user's actual workstation and
+agreed resource budget. If a normal case fails, record the precise blocker
+and request a small corrective assignment; never silently lower resolution,
+change timeline/stream choices or relax timing and media safety.
+
+Some formats (e.g. HDR picture, interlaced picture) are explicitly unsupported
+after TASK_12l. If the chosen editions need such picture processing, the
+human readiness gate remains blocked until a separately scoped correction
+or an explicitly approved, validated preparation workflow meets the need.
+An unused unsupported stream need not block a valid audio-only use. Merely
+documenting a refusal, or replacing the representative films with easier
+ones, does not establish readiness for the intended films.
+
+TASK_37c verifies the manual workflow on real editions. TASK_37d requires an
+actual full-duration 4K export of the representative project and human
+approval of the resulting file, responsiveness and resource use. No such
+long encode is required in ordinary tests or CI. If the real media or human
+is unavailable, mark PENDING HUMAN and stop; synthetic success is not a
+substitute. No matching or alignment assistance until both gates pass.
 
 ## Exact assignment list
 
@@ -135,7 +170,8 @@ do not revise this plan as tasks finish.
 - [TASK_36c.md](TASK_36c.md) — Handle discard and invalid recovery snapshots
 - [TASK_37.md](TASK_37.md) — Run the final automated manual-editor gate
 - [TASK_37b.md](TASK_37b.md) — Compare final scaling against the measured baseline
-- [TASK_37c.md](TASK_37c.md) — Prepare and conduct the human real-film readiness gate
+- [TASK_37c.md](TASK_37c.md) — Verify the manual workflow on real film editions
+- [TASK_37d.md](TASK_37d.md) — Successfully export and review the full-length 4K mix
 
 ## Execution notes
 
@@ -148,4 +184,4 @@ do not revise this plan as tasks finish.
   a measured bottleneck, retain the behavior and provide the named evidence.
   Refusal of an expensive workload is explicitly allowed where accurate,
   bounded processing is not established. No unproven shortcut to media correctness.
-- TASK_37c is a human gate; no assisted matching until human acceptance.
+- TASK_37c and 37d are complementary human gates; no assisted matching until both pass and the user approves readiness.

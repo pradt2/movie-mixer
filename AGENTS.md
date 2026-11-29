@@ -118,7 +118,7 @@ or implement future work. Record unrelated defects rather than solving them.
 The pilot TASK_17b–19 is complete. Next assignment is TASK_19b. Execute only
 the currently assigned task; if assigned the batch, advance through the active
 sequence in TASK_PLAN.md one verified commit at a time. Stop on a blocked task
-or at the final human readiness gate.
+or at either human readiness gate (TASK_37c and TASK_37d); continue only after the required human evidence is recorded. Both must pass before assisted alignment.
 Preserve TASK_09–11 safety/document/audio behaviour and the picture contracts
 completed in TASK_12b–12n. The existing 18-versus-16 thread-budget failure
 belongs to TASK_22. Never overwrite or delete imported media, or overwrite an

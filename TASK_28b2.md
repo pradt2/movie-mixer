@@ -9,6 +9,7 @@ Use 28a cost measurement; where existing exact processing is already bounded, do
 ## Acceptance
 
 - Cheap preview renders and matches contiguous reference; known costly case returns promptly with refusal or verified bounded processing (assert actual processed extent, not only elapsed time).
+- A normal supported long film clip (including 24/25 or 25/24 rate correction and a lossy source) yields a correct short preview near the end, with measured processed extent and latency. Reuse or extend 28a's inexpensive long audio fixture; no long video encoding. Refusal for a normal case is BLOCKED, not acceptance; report cost and request a narrow strategy correction.
 - Cancellation preserved; no silent approximation to fades or sync.
 
 Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_audio_preview_bounds.py tests/test_render_preview.py` and lint changed Python files.
