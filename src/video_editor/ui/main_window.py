@@ -1693,11 +1693,18 @@ class MainWindow(QMainWindow):
     def _on_bin_selection(self) -> None:
         selected = self.media_bin.selected_stream()
         asset = self.media_bin.selected_asset()
+        if selected is None and asset is None:
+            return  # nothing selected: the source viewer keeps showing what it was
+        # the source or stream being inspected has changed: a source step asked for the
+        # picture being left answers a question nobody is asking now, so it is withdrawn
+        # here and its index read and decode stopped through the step mailbox, exactly as
+        # an abandoned source extraction is (TASK_19, TASK_20d)
+        self._void_source_step()
         if selected is not None:
             sel_asset, stream = selected
             self.source_viewer.set_source(sel_asset, stream)
             self.inspector.show_asset(sel_asset)
-        elif asset is not None:
+        else:
             self.source_viewer.set_source(asset, None)
             self.inspector.show_asset(asset)
 
@@ -1710,8 +1717,12 @@ class MainWindow(QMainWindow):
         if mode == "source":
             # the composition viewer is off the screen: nothing is waiting for its
             # picture any more, so an answer still being decoded for it is refused
-            # rather than left to arrive at a viewer nobody is looking at (TASK_20b)
+            # rather than left to arrive at a viewer nobody is looking at (TASK_20b). A
+            # source step asked for that viewer is withdrawn the same way, and its decode
+            # stopped: the frame it was heading for is not one anybody will look at, and
+            # its measured PTS is what the cut buttons act on when they come back (TASK_20d)
             self._void_still_request()
+            self._void_source_step()
             self.viewer_stack.setCurrentIndex(0)
         else:
             self.viewer_stack.setCurrentIndex(1)
@@ -2549,16 +2560,24 @@ class MainWindow(QMainWindow):
         self.still_controller.invalidate()
 
     def _void_source_step(self) -> None:
-        """Forget the source step being waited for; nothing may replace the picture.
+        """Forget the source step being waited for, and stop asking for it.
 
-        The requested target (``_source_step_base`` plus the accumulated frame
-        count) and the request's identity are dropped together, so a result that
-        arrives afterwards — success or failure — is dropped rather than presented
-        as the frame the user asked for.
+        The requested target (``_source_step_base`` plus the accumulated frame count) and
+        the request's identity are dropped together, so a result that arrives afterwards —
+        success or failure — is dropped rather than presented as the frame the user asked
+        for. The worker half of the same decision goes through the step mailbox (TASK_20c's
+        lock): the step that has not started is refused and the one that has is cancelled, so
+        an abandoned step pays for neither its bounded index read nor its decode, and the
+        one step thread is free for the request the user does still want (TASK_20d). The
+        picture that was on screen when the step was withdrawn stays on screen and stays the
+        frame a cut may be taken from; nothing here changes it.
         """
         self._source_request = None
         self._source_step_base = None
         self._source_step_target = 0
+        if not hasattr(self, "source_step_controller"):
+            return  # preview panel not built yet: nothing was ever asked for
+        self.source_step_controller.invalidate()
 
     def _still_cache_index(self, output_time: Fraction) -> int:
         """The decoded-frame cache key for a playhead: the frame **it shows**.
@@ -3088,12 +3107,14 @@ class MainWindow(QMainWindow):
         """
         if self._media_released:
             return
-        # Withdraw the composition still this window is waiting for **first**, before
-        # anything below pumps the event loop: the relink and stream-preview waits spin
-        # the loop, so an answer that is on its way can be delivered during them. Once
-        # this window is going away, no picture, failure or measured source position is
-        # anybody's to show (TASK_20b). The worker's own stop/join is the last line.
+        # Withdraw the composition still and the source step this window is waiting for
+        # **first**, before anything below pumps the event loop: the relink and
+        # stream-preview waits spin the loop, so an answer that is on its way can be
+        # delivered during them. Once this window is going away, no picture, failure or
+        # measured source position is anybody's to show (TASK_20b, TASK_20d). The workers'
+        # own stop/join is the last line.
         self._void_still_request()
+        self._void_source_step()
         self.bin_controller.close_session()
         self._invalidate_relink_request()
         self.relink_controller.wait_finished(5_000)  # no probe thread outlives the window

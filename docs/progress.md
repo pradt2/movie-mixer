@@ -4023,6 +4023,205 @@ DONE
 
 ---
 
+## TASK_20d — Gate the source-step image and marking state — DONE
+
+**Single outcome.** `src/video_editor/ui/render_worker.py` (`SourceStepWorker.invalidate()`
+and `SourceStepController.invalidate()` — TASK_20b's "the caller has stopped waiting" half,
+independently for this worker, through TASK_20c's mailbox lock) and
+`src/video_editor/ui/main_window.py` (`_void_source_step()` now carries that worker half, and
+the two paths that never withdrew the step at all — leaving the composition viewer, and a
+bin **source/stream** selection — withdraw it, as does window shutdown) and
+`tests/test_source_step_generation.py` (new: 22 checks; the picture decode reports on itself,
+the frame on screen and its measured PTS come from the product's own still decodes, and every
+expected target PTS is a `picture_facts` measurement of the fixture) and
+`tests/test_preview_gui.py` (its two source-step checks adapted to the corrected contract: an
+abandoned step is stopped rather than merely refused, so it produces no picture and no
+failure at all — see the consequence note below). Untouched:
+`StillWorker`/`StillController`, TASK_20/20b/20c's locking and cancellation,
+`SourceStepWorker._advance`, `_accept_source_delivery`, the viewer's own source-step hooks
+(`source_step_pending`/`_failed`/`_abandoned`, `_update_source_buttons`) and TASK_12h's
+marking semantics, `media/framegrab.py`, `media/frameindex.py`.
+
+**Observation.** Two halves of the same gap, both measured on the pre-change tree.
+(1) Every path that *did* withdraw the window's wait — edit, relink, New, Open, cache freed —
+left the step in the worker's mailbox: red as
+`the queued step is still in the worker's mailbox, so it will be read and decoded for a
+picture nobody is waiting for (pending=True)` and as
+`_edit left the controller holding generation 1 as an unanswered request` (10 of the 16
+late-answer cases failed this way, for both a late picture and a late failure). The obsolete
+step paid for its bounded index read and its decode and kept the one step thread busy.
+(2) Three paths never withdrew it at all — leaving the composition viewer, selecting another
+source or stream, closing — and there the late answer really was applied:
+`a late finished answer for generation 1 (('vid', Fraction(26, 25))) reached what this window
+presents: ('Decoding the source frame 1 frame(s) later …', …, (128, 96, '#007f00', '#007f00'),
+Fraction(1, 1), …)` and the same with `a late failed answer`: the viewer's pixels, its frame
+line, the PTS a cut would use and the state of the two cut buttons were replaced by a step
+that had been abandoned. Red baseline for the new file alone, before any source edit (the
+task's own command, one file): **19 failed / 3 passed / 0 skipped in 32.31 s, exit 1**. Two
+earlier runs of the same file while the checks were still being shaped (20 failed / 2 passed
+in 30.72 s; 19 failed / 3 passed in 92.42 s) carried two defects of the **test**, not the
+product — one case asserted the window's own slot state without pumping the queued delivery,
+and the close trigger opened the decode's gate before the test had chosen the answer kind, so
+a `fail` case answered with a picture and then waited out a 60 s rendezvous; both were
+corrected before the baseline above, so that baseline is not to be misread as a product claim.
+
+**Change.** `SourceStepWorker.invalidate()` empties the mailbox and supersedes the running
+step in one step under `_mailbox` — exactly `stop()`'s shape without `_stopping`, so the
+thread keeps serving; `SourceStepController.invalidate()` clears `_settled` (a stopped step
+answers nothing, so nothing would otherwise clear it) and calls it. `MainWindow._void_source_step()`
+drops the request identity and the accumulated target as before and then calls
+`source_step_controller.invalidate()` (guarded for a window whose preview panel is not built),
+so every existing caller — `_invalidate_stills` (composition edits, relink, New, Open, undo),
+`_free_preview_cache`, `_show_still`, and a burst that nets back to the frame already shown —
+now stops the work as well as refusing its answer. Two callers were added where no withdrawal
+happened at all: `_on_viewer_mode` leaving output mode (next to TASK_20b's
+`_void_still_request`) and `_on_bin_selection` selecting another source or stream (the same
+event that abandons a source extraction, TASK_19); `_shutdown_preview` withdraws the step
+first, before the relink and stream-preview waits pump the loop, and the worker's own
+`shutdown()` stays the last line. New requests and step supersession keep invalidating through
+the controller's own `request()` (generation plus token), which is unchanged. Nothing in the
+viewer or in the marking rules moved: while a step is outstanding the cut buttons stay
+disabled and the window refuses the edit, and the frame a mark acts on is still the visible
+verified one.
+
+**Checks** (the task's own command, then `tests/test_preview_gui.py` — first the two
+existing checks whose assertions this change invalidated, then that file whole — offscreen,
+wrapped in `{ time … }`, output captured to a file and the exit status echoed separately):
+
+- red baseline — the new file alone against the pre-change tree:
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_source_step_generation.py` → **19 failed / 3 passed / 0 skipped in 32.31 s,
+  exit 1** (`/tmp/opencode/t20d_red4.txt`), the three green being the checks that pin the
+  behaviour the change must preserve. `tests/test_viewer.py` before the change:
+  9 passed / 0 failed / 0 skipped in 2.78 s, exit 0.
+- after the change, the task's own command —
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_source_step_generation.py tests/test_viewer.py` → **31 passed / 0 failed /
+  0 skipped in 40.44 s, exit 0** (22 new checks + the 9 in `tests/test_viewer.py`). ffmpeg
+  8.1.3 and ffprobe 8.1.3 present, PySide6 6.12.0 / pytest 9.2.0 from `.venv`, so no case
+  was skipped.
+- `.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py
+  src/video_editor/ui/main_window.py tests/test_source_step_generation.py` →
+  `All checks passed!`, exit 0.
+- The two existing checks whose assertions this change invalidated, run before adapting them
+  (reviewer follow-up) — `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m
+  pytest -q tests/test_preview_gui.py::test_rapid_source_steps_accumulate_and_only_the_newest_lands
+  tests/test_preview_gui.py::test_a_late_step_result_never_replaces_a_changed_clip` →
+  **2 failed / 0 passed / 0 skipped in 4.36 s, exit 1** (`/tmp/opencode/t20d_pg_red.txt`:
+  `assert [Fraction(2, 25)] == [Fraction(2, 25), Fraction(3, 25)]` and
+  `assert [] == [Fraction(1, 25)]`), and the same command after adapting them →
+  **2 passed / 0 failed / 0 skipped in 5.50 s, exit 0**.
+- `.venv/bin/python -m ruff check tests/test_preview_gui.py` → `All checks passed!`, exit 0.
+- `tests/test_preview_gui.py` then run whole, so the adapted checks and the new
+  `ParkedStepWorker.left` event are not left unexamined —
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_preview_gui.py` → **31 passed / 0 failed / 0 skipped in 43.17 s, exit 0**
+  (`/tmp/opencode/t20d_pg_full.txt`; 31 tests collected, none skipped, no warnings). No
+  other check in that file carried the superseded expectation, and no unrelated failure
+  appeared — so nothing in it was deferred as an unrelated finding.
+- Not run: the full suite, any other test file, any other suite, the desktop harness, any
+  real film.
+
+**Acceptance → evidence.**
+
+1. *Delayed old steps (success **and** failure) cannot change the visible image, status or
+   PTS after each representative invalidation* —
+   `test_a_late_step_answer_cannot_change_the_picture_status_or_cutting_position`, 16 checks:
+   `{frame, fail} × {edit, relink, new, open, mode, source-stream, free-cache, close}` (all
+   red pre-fix). Each asks one step, waits for it to be **inside** the decoder
+   (`decode.entered == ("vid", 26/25)` — a target measured from this file by the real bounded
+   index read), invalidates, then releases the decoder with `honours_token = False` so the
+   answer is handed over whether or not its token was set; the answer's departure from the
+   worker is proved on the **worker's** signals and handed to the window's thread by
+   `DELIVERY_TURNS` event-loop turns. Nothing may have moved afterwards: the two status lines,
+   the actual pixels of the pixmap (`_pixels`: real fixture green `#007f00` before the answer,
+   the step's own marker bytes if it leaked), the PTS the viewer would cut at, the shown
+   frame's stamp, `_source_block`, `_source_mark_block()` and both cut buttons — asserted
+   against the snapshot taken after the invalidation, plus `window._source_shown is
+   shown_after`. Two more claims are read *before* anything is pumped: the controller no
+   longer holds the withdrawn generation as an unanswered request, and this window no longer
+   waits for it. The abandoned-step half is
+   `test_an_invalidation_stops_the_step_in_flight_and_drops_the_queued_one[edit]`, `[mode]`,
+   `[source-stream]` (all red pre-fix): one step demonstrably inside the decoder and a second
+   press demonstrably queued (`worker.pending`), then after the invalidation — `not
+   worker.pending`, the running step's token set within `CANCEL_BOUND_SECONDS`,
+   `not controller.busy`, the released step settling `("cancelled", ("vid", 26/25))` rather
+   than completed, a bounded wait proving the dropped step never reached a decoder
+   (`decode.started == [running]`), and zero emissions to the controller.
+   `test_a_superseding_step_replaces_the_one_in_flight_and_only_the_newest_lands` (green
+   pre-fix, pinned so this change cannot disturb it) measures the newest-request invalidation
+   at the window: the first step's token set and `("cancelled", 26/25)`, the accumulated move
+   running once at `27/25` s — the fixture's own picture — one emission `("finished", newest)`,
+   and the viewer moved exactly once.
+2. *The current step completes with a verified PTS; the actual Mark In/Out controls stay safe
+   while pending and mark the visible frame on completion* —
+   `test_the_current_step_lands_on_a_measured_frame_and_its_cut_buttons_act_on_it[in]` and
+   `[out]` (green pre-fix: they pin the semantics this change must keep). Both start on a
+   product-decoded frame at `facts.pictures[25] == 1s` with the buttons enabled and
+   `_source_mark_block() is None`; after one click, while the step is inside the decoder,
+   `mark_in_button`/`mark_out_button` are asserted disabled with "not the one" in the tooltip
+   and "still being decoded" in the window's block, both buttons are clicked and the keyboard
+   route is called, and the project must be **unchanged** in every case; the landed frame must
+   carry `decoded_source_pts == facts.pictures[26]` with `source_only and grid_exact and not
+   black` and the viewer's `shown_source_pts()` agreeing. Then the real button is clicked and
+   TASK_12h's semantics are asserted on the model: `source_in == 26/25` with
+   `source_in <= 26/25 < source_out` ("first frame"), or `source_out == 26/25` with
+   `not (source_in <= 26/25 < source_out)` ("**excludes** the picture on screen"), the clip
+   identified as the same clip, one clip in the project, and the edit undone as one
+   transaction.
+
+**Consequence of this change, corrected in the same commit (reviewer follow-up).** Two
+existing assertions in `tests/test_preview_gui.py` encoded the superseded "an abandoned step
+still pays for its decode" behaviour and were red against it:
+`test_rapid_source_steps_accumulate_and_only_the_newest_lands` (`assert calls ==
+[facts.pictures[2], facts.pictures[3]]`, "expected the landed step plus the cancelled one")
+and `test_a_late_step_result_never_replaces_a_changed_clip` (`assert calls ==
+[facts.pictures[1]], "the worker never produced the stale picture"`). Both park the step
+*before* the mailbox take, so the withdrawal now empties `_pending` and the parked call
+returns without an index read or a decode. They now assert the corrected contract and were
+run to that end:
+
+- `test_rapid_source_steps_accumulate_and_only_the_newest_lands` still measures the
+  accumulation intent unchanged (three forward clicks plus one back = `_source_step_target
+  == 2`, one decode at `facts.pictures[2]`, that picture and only it on screen, no cut while
+  outstanding) and now asserts `calls == [facts.pictures[2]]` — "the step this window
+  stopped waiting for paid for a decode" — with `not worker.pending`, plus that the shown
+  frame is still the one the Mark Out cut asked for.
+- `test_a_late_step_result_never_replaces_a_changed_clip` keeps its user-visible intent in
+  every phase (no picture of a removed clip, no re-captioning or disabling by an obsolete
+  failure, no picture from the file a relink left behind, the document unchanged) and now
+  also asserts `calls == []` / `calls == [facts.pictures[2]]` for those withdrawn steps.
+- Determinism for both: `ParkedStepWorker` gained a third event, `left`, set once the parked
+  call has returned from the mailbox take, so "nothing was decoded" is read off the worker
+  instead of being a race with a thread that has not been released yet (a check that a
+  parked-but-unreleased step produced nothing would prove nothing). Purely additive: the
+  other checks in that file, all of which pass (the whole-file run below), only ever read
+  `entered`/`release`.
+- Because the mailbox now empties first, the *window's identity gate* — refusing an answer
+  that carries the still-current generation for a clip or file that is gone — is no longer
+  reached through this parked worker. That half is measured deliberately in
+  `tests/test_source_step_generation.py`, whose decode answers whether or not its token was
+  set (`honours_token = False`) for both a picture and a failure across eight triggers; each
+  adapted docstring names that file so neither half reads as if it were untested here.
+
+**Deferred findings, recorded not fixed.**
+
+1. `OutputViewer` keeps its step-in-flight wording after a withdrawal that does not re-request
+   a still: on a bin source/stream selection or a mode switch the frame line still reads
+   "Decoding the source frame N frame(s) later …" and `_pending_step` stays True, so the cut
+   buttons stay disabled with "A source frame is being decoded" until the next still or step
+   re-captioned it. Conservative (it never enables an unsafe cut — the window's own gate is
+   what protects the cut), unchanged by this task because the viewer's source-step hooks are
+   deliberately left alone; observed while wiring `_on_bin_selection`, no existing task names it.
+2. The TASK_20c finding that `docs/architecture.md:378` still says "A decode already in flight
+   cannot be interrupted" is untouched (explicitly not this task's to fix) and now understates
+   the source-step worker as well. Closed from TASK_20c: "`SourceStepController` has no
+   `invalidate()` counterpart … belongs with TASK_20d."
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

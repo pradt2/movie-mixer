@@ -769,14 +769,19 @@ MOCK_RGB = b"\x7f" * (8 * 8 * 3)
 
 
 class ParkedStepWorker(worker_module.SourceStepWorker):
-    """The real stepping worker, its work parked behind two events.
+    """The real stepping worker, its work parked on the worker thread until released.
 
     ``entered`` is set when a request reaches the worker's own thread and ``release``
     lets it finish, so a test can pile requests up while a decode is in flight exactly
-    as rapid clicking does. The worker's mailbox keeps only the newest request — that
+    as rapid clicking does. ``left`` is set once that parked call has returned: it is
+    what separates "this withdrawn step produced nothing" from "the parked call has not
+    been released yet", without which a check that nothing was decoded proves nothing.
+    The worker's mailbox keeps only the newest request — that
     is production behaviour, under test here — so a burst of clicks costs one decode
     at the accumulated target, and the parked decode answers with whatever the
     document looks like *when it is released*, which is how a stale result is made.
+    A step the window has stopped waiting for is taken out of that mailbox before this
+    parked call reaches it (TASK_20d), so it costs no index read and no decode.
     """
 
     #: replaced per test: a hand-written answer to the neighbour questions
@@ -786,6 +791,7 @@ class ParkedStepWorker(worker_module.SourceStepWorker):
         super().__init__()
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.left = threading.Event()
 
     def _index_for(self, path: Path, stream_index: int):
         index = type(self).INDEX
@@ -797,6 +803,7 @@ class ParkedStepWorker(worker_module.SourceStepWorker):
         self.entered.set()
         assert self.release.wait(30), "the test never released the parked decode"
         super().process_request()
+        self.left.set()  # this call has now taken (or no longer finds) the mailbox slot
 
 
 class _ScriptedIndex:
@@ -879,9 +886,12 @@ def test_rapid_source_steps_accumulate_and_only_the_newest_lands(
     decode, and the viewer shows the net target — not the answer to any earlier click.
     While a step is outstanding no cut may be set, because the picture on screen is
     not the picture being asked for. A burst that cancels itself decodes nothing and
-    puts the frame already on screen back in play for cutting; and a decode the window
-    has stopped waiting for never replaces what is shown, not even when it answers
-    with the current generation.
+    puts the frame already on screen back in play for cutting; and a step the window has
+    stopped waiting for is taken out of the worker's mailbox as well (TASK_20d), so the
+    one already on the worker thread never reaches its index read or its decode and
+    cannot replace what the cut put on screen. A decode that answers anyway, carrying the
+    still-current generation, is refused by the window's own gate in
+    ``tests/test_source_step_generation.py``.
     """
     win, steps_path = _parked_window(qapp_instance, monkeypatch, tmp_path)
     calls: list[Fraction] = []
@@ -927,12 +937,15 @@ def test_rapid_source_steps_accumulate_and_only_the_newest_lands(
 
         # a burst that cancels itself: one forward, one back, net nothing asked for.
         # Nothing is decoded, the picture does not move, and because this window is
-        # waiting for no picture, the frame on screen can be cut at again - even
-        # though the forward decode it no longer wants is still running.
+        # waiting for no picture, the frame on screen can be cut at again - the forward
+        # step it no longer wants is still parked on the worker thread, but the burst
+        # that cancelled it took it out of the mailbox (TASK_20d).
         worker.entered.clear()
         worker.release.clear()
+        worker.left.clear()
         win.output_viewer.source_fwd_button.click()
         assert win._source_step_target == 1
+        assert worker.entered.wait(5), "the forward step never reached the worker thread"
         win.output_viewer.source_back_button.click()
         assert win._source_step_target == 0
         assert win._source_request is None, "the window still waits for a cancelled step"
@@ -949,19 +962,22 @@ def test_rapid_source_steps_accumulate_and_only_the_newest_lands(
         )
         assert win.session.project.clip("aud") == other, "marking moved another clip"
 
-        # the cancelled forward decode answers now (it was already running): its
-        # picture must not reach the viewer, which is showing the frame the mark cut
-        # asked for instead
+        # the cancelled forward step answers now (it was already on the worker thread):
+        # withdrawing it took it out of the mailbox, so it never reached its index read
+        # or its decode, and no picture of it can reach the viewer, which is showing the
+        # frame the mark cut asked for instead
         assert win.still_controller.wait_idle(60_000)
         landed = win._source_shown
         assert landed is not None and landed.rgb != MOCK_RGB
         assert landed.decoded_source_pts == facts.pictures[0]  # playhead 0, source 0
 
         worker.release.set()
+        assert worker.left.wait(30), "the cancelled step never finished its mailbox take"
         assert win.source_step_controller.wait_idle(60_000)
-        assert calls == [facts.pictures[2], facts.pictures[3]], (
-            f"expected the landed step plus the cancelled one, got {calls}"
+        assert calls == [facts.pictures[2]], (
+            f"expected only the landed step, the withdrawn one paid for a decode: {calls}"
         )
+        assert not worker.pending, "the withdrawn step is still in the worker's mailbox"
         assert win._source_shown is landed, "a cancelled step's late answer replaced it"
         assert "Source step" not in win.output_viewer.time_label.text()
     finally:
@@ -972,13 +988,18 @@ def test_rapid_source_steps_accumulate_and_only_the_newest_lands(
 def test_a_late_step_result_never_replaces_a_changed_clip(
     qapp_instance, monkeypatch, tmp_path
 ):
-    """A step whose clip is gone is dropped — whether it comes back good or bad.
+    """A step whose clip is gone is dropped — and now stopped before it can answer.
 
-    Both a **success** and a **failure** are delivered after the document moved, and
-    each carries the still-current generation, so the controller alone would let them
-    through: it is the window's identity gate that must refuse a picture of a clip
-    that no longer exists, and refuse to blame the current frame for a failure that
-    belongs to the old one.
+    The document change that removes or moves the clip also withdraws the step this window
+    was waiting for, and TASK_20d carries that withdrawal into the worker's mailbox: the
+    step parked on the worker thread finds no request when it is released, so neither the
+    picture of a clip that no longer exists nor the failure of a walk over a file this
+    project left behind is ever produced, and nothing can be blamed on the frame now on
+    screen. Each phase reads the worker's own record of that — the parked call finished
+    its mailbox take, the slot is empty and no decode ran — so "nothing was applied" is
+    not a vacuous pass. A step that is already inside a decode which does not stop for its
+    cancellation token, and so really is handed over with the still-current generation, is
+    refused by the window's identity gate in ``tests/test_source_step_generation.py``.
     """
     win, steps_path = _parked_window(qapp_instance, monkeypatch, tmp_path)
     calls: list[Fraction] = []
@@ -988,7 +1009,7 @@ def test_a_late_step_result_never_replaces_a_changed_clip(
     try:
         facts = picture_facts(steps_path)
 
-        # ---- a stale success: the clip it was decoding is removed while it runs
+        # ---- a stale success: the clip it was asked for is removed while it is parked
         win.output_viewer.source_fwd_button.click()
         worker = win.source_step_controller._worker
         assert worker.entered.wait(5)
@@ -1001,10 +1022,15 @@ def test_a_late_step_result_never_replaces_a_changed_clip(
         landed = win._source_shown
         assert landed.clip_id == "vid2"
         assert landed.rgb != MOCK_RGB, "the viewer should be showing real fixture bytes"
+        assert win._source_request is None, "the window still waits for the removed clip"
 
         worker.release.set()
+        assert worker.left.wait(30), "the withdrawn step never finished its mailbox take"
+        assert not worker.pending, "the step for a deleted clip is still in the mailbox"
         assert win.source_step_controller.wait_idle(60_000)
-        assert calls == [facts.pictures[1]], "the worker never produced the stale picture"
+        assert calls == [], (
+            f"a step for a clip this project no longer has paid for a decode: {calls}"
+        )
         assert win._source_shown is landed, "a step for a deleted clip replaced the frame"
         assert win._source_shown.rgb != MOCK_RGB
         assert win._source_shown.clip_id == "vid2"
@@ -1012,6 +1038,7 @@ def test_a_late_step_result_never_replaces_a_changed_clip(
         # ---- a stale failure: it must not disable or re-caption the current frame
         worker.entered.clear()
         worker.release.clear()
+        worker.left.clear()
         win.output_viewer.source_back_button.click()
         assert worker.entered.wait(5)
         # refused while in flight, and said to be refused for being in flight
@@ -1032,8 +1059,11 @@ def test_a_late_step_result_never_replaces_a_changed_clip(
         assert win.output_viewer.mark_in_button.isEnabled()
         caption = win.output_viewer.time_label.text()
 
-        worker.release.set()  # the answer to the abandoned step arrives now
+        worker.release.set()  # the abandoned step is released now, and finds no request
+        assert worker.left.wait(30), "the abandoned step never finished its mailbox take"
+        assert not worker.pending, "the abandoned step is still in the worker's mailbox"
         assert win.source_step_controller.wait_idle(60_000)
+        assert calls == [], f"the abandoned step paid for a decode anyway: {calls}"
         assert "not read far enough" not in win.statusBar().currentMessage()
         assert "No neighbouring source frame" not in win.statusBar().currentMessage()
         assert win.output_viewer.time_label.text() == caption, (
@@ -1054,10 +1084,11 @@ def test_a_late_step_result_never_replaces_a_changed_clip(
 
         # ---- the asset no longer names the file the step was asked against: what a
         # relink publishes (new path, new recorded identity) in one transaction. A
-        # picture decoded from the old file is not a frame of this composition, even
-        # though its generation is the newest.
+        # picture decoded from the old file is not a frame of this composition, and the
+        # withdrawal TASK_20d carries into the mailbox means it is never decoded at all.
         worker.entered.clear()
         worker.release.clear()
+        worker.left.clear()
         win.output_viewer.source_back_button.click()
         assert worker.entered.wait(5)
         relinked = tmp_path / "steps_relinked.mkv"
@@ -1077,8 +1108,13 @@ def test_a_late_step_result_never_replaces_a_changed_clip(
         landed_again = win._source_shown
         assert landed_again.rgb != MOCK_RGB
 
-        worker.release.set()  # the answer from the file this project left behind
+        worker.release.set()  # the file this project left behind is no longer asked for
+        assert worker.left.wait(30), "the withdrawn step never finished its mailbox take"
+        assert not worker.pending, "the step against the old file is still in the mailbox"
         assert win.source_step_controller.wait_idle(60_000)
+        assert calls == [facts.pictures[2]], (
+            f"the step left behind by the relink paid for a decode of that file: {calls}"
+        )
         assert win._source_shown is landed_again, (
             "a step decoded against the old file replaced the shown frame"
         )

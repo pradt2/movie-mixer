@@ -701,6 +701,20 @@ class SourceStepWorker(QObject):
             self._pending = None
             self._supersede()
 
+    def invalidate(self) -> None:
+        """Refuse the queued step and stop the running one; the thread keeps serving.
+
+        This is what a caller that has **stopped waiting** asks for — no new step, just no
+        more interest in the one in flight. Same mailbox, same one step as every other
+        change to it: the queued step is dropped and the token of the step that is running
+        is set, so the obsolete bounded index read and the obsolete decode are ended rather
+        than finished for a picture no caller will show. :meth:`stop` additionally closes the
+        worker down, which this is not: the next step is still wanted.
+        """
+        with self._mailbox:
+            self._pending = None
+            self._supersede()
+
     def _supersede(self) -> None:
         """Tell a step that is already running that it is no longer wanted.
 
@@ -851,7 +865,8 @@ class SourceStepController(QObject):
     decision, though: the window also has to know **which request it is still
     waiting for**, because a result for a clip or file that is no longer being
     inspected is worthless even when its generation is current. The window keeps
-    that identity alongside the generation (``MainWindow._SourceStepRequest``).
+    that identity alongside the generation (``MainWindow._SourceStepRequest``), and
+    :meth:`invalidate` is the worker half of a window that has stopped waiting.
     """
 
     finished = Signal(int, object)
@@ -912,6 +927,23 @@ class SourceStepController(QObject):
             self._worker, "process_request", Qt.ConnectionType.QueuedConnection
         )
         return self._generation
+
+    def invalidate(self) -> None:
+        """Nobody is waiting for the step this worker was asked for any more.
+
+        :attr:`generation` counts the steps that were **asked for**, and a caller can stop
+        waiting without asking for one: a composition edit, a relink, a replaced document, a
+        viewer mode switch, another source or stream selected, a closing window. There the
+        newest generation is still the step that is running, so generation equality cannot
+        tell that its answer is stale — the window keeps the identity of the request it is
+        waiting for and refuses the answer there. What belongs here is the worker half of the
+        same decision: the mailbox is emptied and a running step is stopped through
+        TASK_20c's lock, and :attr:`busy` is cleared again because nothing is coming to clear
+        it — a stopped step answers nothing. Without this the abandoned step still pays for
+        its index read and its decode, and holds the one worker thread while doing it.
+        """
+        self._settled = True
+        self._worker.invalidate()
 
     def _deliver_picture(self, generation: int, frame: object) -> None:
         if generation != self._generation:
