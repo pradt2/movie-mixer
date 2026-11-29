@@ -1270,8 +1270,12 @@ queuing it. A job's cancellation `Event` reaches the child process itself, and
 running" (terminated and reaped). `_finish` claims the completion and removes the registry
 entry in one critical section, so exactly one completion is emitted per job and the
 registry holds only live jobs; a worker catches every fault of its job. Nothing is
-published unless the probe answer is complete and error-free. `wait()` drains jobs; the
-worker threads' own stop/join contract belongs to TASK_22.
+published unless the probe answer is complete and error-free. `wait()` drains jobs and
+leaves the pool running for the next submission; an owner shutting down uses
+`request_stop()` — idempotent, never waits, refuses every later submission by name and
+asks every live job (running *or* queued) to stop — and `join(timeout_ms)`, which answers
+`True` only once every worker thread that controller started has exited and no job is
+live, and `False` after its timeout with the live worker and job retained (TASK_22).
 
 **A completion belongs to the session epoch that requested it (TASK_15).** The media bin
 owns a counter that moves only when the window's project is replaced (New, Open, restore,

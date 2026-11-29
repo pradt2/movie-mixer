@@ -4727,6 +4727,136 @@ DONE
 
 ---
 
+## TASK_22 — Give ImportController an explicit stop/join contract — DONE
+
+**Single outcome.** `media/importer.py::ImportController` now has a shutdown contract an
+owner can actually use. `request_stop() -> None` is idempotent, never waits, and is
+one-way: from that instant `import_paths()` refuses **every** path by name (no job, no
+completion, and no worker started to handle it) and every live job is asked to stop — the
+token of each live job is set **inside** the guard, so a queued job can never be handed to
+a worker after the request, and the queued ones are completed once on the requesting
+thread exactly as `cancel()` already did. `join(timeout_ms: int) -> bool` implies that
+request and then plain-joins the worker threads this controller started — no
+`processEvents` loop, no Qt object destroyed, nothing dependent on GUI event delivery —
+and answers `True` only once every such thread has exited **and** the job registry is
+empty, which means every accepted job has already emitted its one completion and the
+runner has already terminated and reaped its children; a timeout answers `False` and
+retains the live thread and its job unchanged, so the owner may ask again. Workers now
+exit their loop instead of parking on the queue (`_next_job` takes nothing once stopping,
+`_worker_loop` returns on that), so a joined controller owns no thread at all. A
+non-integer or negative `timeout_ms` is refused with `ValueError`, as the constructor's
+two bounds are.
+
+**Owner API recorded for TASK_22b** (no owner was changed here): `request_stop()` and
+`join(timeout_ms)`. Untouched and still used by the existing callers: `import_paths`,
+`cancel`, `cancel_all` (the user's "cancel these imports" — the jobs stop, the pool stays
+running for the next submission), `pending_count`, `wait`, `capacity`, `max_workers`,
+`max_pending`. `ui/media_bin.py::MediaBinController` still uses only `import_paths`, `cancel_all` and
+`capacity`, and `tests/test_import_session_isolation.py::FakeImportController` stands in
+for the real thing with only `import_paths`, `cancel_all`, `pending_count` and
+`capacity`, so both need the two new methods when TASK_22b wires window close.
+
+**Observation.** Before the change the pool could not be stopped: `wait()` drained **jobs**
+and the two `import-worker-*` daemon threads stayed parked on the queue for the life of the
+process, so nothing an owner did released them (the environment item "the import pool's
+parked threads break the long-project thread budget" — 18 OS threads against a bound of 16,
+the extra two named `import-worker-1`/`import-worker-2`). Red baseline for the new file,
+measured on the pre-change tree: every check stopped at `AttributeError: 'ImportController'
+object has no attribute 'request_stop'`.
+
+**Change.** `importer.py` only: the `_stopping` flag, the refusal at the top of
+`import_paths`, the two new methods, the stopping exits in `_next_job`/`_worker_loop`, and
+the module/method docstrings that promised TASK_22. No cancellation token, outcome,
+budget or callback rule was altered — `request_stop()` reuses `cancel()` and `_finish`, so
+"one job, one completion" is the same critical section, and no child handling was added:
+the running job's token is the existing one the TASK_13 runner already honours.
+`docs/architecture.md`'s "`wait()` drains jobs; the worker threads' own stop/join contract
+belongs to TASK_22" is corrected to state the contract. Tests: **new**
+`tests/test_import_stop.py` (+5 checks), reusing `tests/test_import_jobs.py`'s `Harness`,
+`files`, `child_body`/`child_probe`/`read_reported_pid`/`assert_reaped` fixtures rather than
+adding a second harness; none of that file's 16 expectations needed adapting.
+
+**Acceptance and evidence.**
+1. *Barrier-controlled blocked worker: `request_stop()` returns without waiting, a new
+   submission is rejected, active cancellation is observed, a short `join()` reports
+   `False` and the worker remains owned* —
+   `test_request_stop_never_waits_and_a_short_join_reports_false` (one worker, three
+   accepted jobs, the fake probe held at a gate only the test opens: `request_stop()`
+   returned in **< 0.5 s** while the probe was still inside (`probe.live == 1`), the running
+   job's own `cancel_event` is set and the parked call *on the worker thread* recorded
+   seeing it, and the probe was handed exactly that Event object; the two queued jobs were
+   each completed **once** as `(None, CANCELLED_MESSAGE)` with no probe started for them;
+   `join(200)` answered `False` after waiting its own ~0.2 s timeout, with
+   `pending_count() == 1`, the job still `ImportState.RUNNING` and exactly one of this
+   controller's threads still alive);
+   `test_a_stopped_controller_refuses_new_work_and_starts_no_thread` (both workers held
+   inside the fake with `max_pending=0`: a 3-path submission after the stop answers
+   `accepted == ()` naming all three paths in `refused`, no probe for them,
+   `completion_count() == 0`, still exactly 2 `import-worker-*` threads, and after the
+   successful join a further submission is refused again and still starts no thread);
+   `test_a_controller_that_never_probed_joins_at_once_and_stays_shut` (the pool starts
+   lazily, so a controller that never imported joins immediately: two `request_stop()`
+   calls, `join(0) is True`, no thread ever appeared, and later work is refused by name with
+   `join(0)` still `True`).
+2. *Release the barrier: `join()` returns `True`, no owned child/thread remains, repeated
+   stop/join is safe; accepted active/pending jobs have at most one terminal notification,
+   exactly one where the public API promises it* —
+   `test_join_after_the_barrier_is_true_and_each_accepted_job_answered_once` (6 accepted on
+   2 workers, `request_stop()` asked twice — idempotent, every accepted job's token set —
+   gate opened: `join(15_000) is True` and `join(0) is True` again; **no** `import-worker-*`
+   thread that was absent when the test started is left in `threading.enumerate()`;
+   `pending_count() == 0`; only 2 probes were ever started for the 6 jobs;
+   `assert_exactly_one_each` over all 6 — one completion each, all
+   `(None, CANCELLED_MESSAGE)`, every job `FINISHED`);
+   `test_join_stops_and_reaps_real_children_and_leaves_no_thread` (two **real** children that
+   ignore `SIGTERM`, 4 accepted jobs so 2 are queued: both children's own reported pids are
+   alive after `request_stop()`, `join(100)` is `False` and both pids are **still** alive
+   after it with both workers still retained — the runner's 2.0 s `DEFAULT_TERMINATE_GRACE`,
+   measured 2.008–2.020 s end-to-end in `tests/test_import_jobs.py`, is what makes 100 ms
+   deterministically false — then `join(30_000) is True`, both pids answer
+   `ProcessLookupError` to `os.kill(pid, 0)` (killed **and** reaped, no zombie), no owned
+   thread remains, exactly 2 children were started for 4 accepted jobs, and all 4 answered
+   once as cancelled). The "at most one" half is pinned from the other side by the refusal
+   checks of item 1: a refused path emits nothing at all.
+
+**Checks.** Red baseline before any source edit —
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_import_stop.py tests/test_import_jobs.py`
+→ **5 failed / 16 passed / 0 skipped in 2.89 s**, with 18 further errors: the five new checks
+all failed at the `AttributeError` quoted above, and those 18 errors are the two files'
+identical drain-thread guards firing at *teardown* on the children and threads the five red
+checks had just left behind (16 in `tests/test_import_jobs.py`, 2 in the new file — the
+real-child check's unreaped children also made the next check in the same file error) — its
+16 checks themselves passed. After the
+change, the same command → **21 passed / 0 failed / 0 skipped in 4.82 s**; it was run once more
+with `set -o pipefail` solely to capture the status the first run's pipe had masked:
+**21 passed in 4.82 s, exit 0**. No other test file, no full suite, no extra suite, no desktop
+script, no mutation runs.
+`.venv/bin/python -m ruff check src/video_editor/media/importer.py tests/test_import_stop.py`
+→ All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0,
+ruff 0.17.6, `QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 on `PATH` were not needed by
+the new file, whose children are `sys.executable` scripts through the TASK_13 runner, so
+nothing was skipped. The 18-vs-16 `scripts/long_project_check.py` thread budget was **not**
+run or attempted here (TASK_22c), and none of this is a claim about a real window closing.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. No owner calls the new contract yet: `ui/media_bin.py:172` and `:210` still use
+   `importer.cancel_all()` (and nothing calls `request_stop`/`join` anywhere in `src/`), so a
+   window's controller keeps its 2 parked `import-worker-*` threads until the process exits and
+   `scripts/long_project_check.py` still measures 18 threads against 16. Belongs to TASK_22b
+   (owner wiring) and TASK_22c (the shutdown proof); this task's brief forbids touching owners.
+2. `ImportController.cancel()` — and so `request_stop()` — emits a queued job's completion on
+   the **calling** thread, and `_finish` does not catch a callback fault there (only
+   `_worker_loop` does, for worker-emitted completions): a completion callback that raises
+   propagates out of `request_stop()` and leaves the jobs after it in the list un-cancelled, so
+   a following `join()` reports `False` instead of a stopped pool. Existing coverage
+   (`tests/test_import_jobs.py::test_a_completion_callback_that_raises_does_not_kill_the_worker`)
+   only exercises the worker-emitted path. Not fixed: no acceptance item covers an owner
+   callback that raises, and the bin's callback only emits a Qt signal.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

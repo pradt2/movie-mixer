@@ -18,9 +18,18 @@ The bounds, stated because a caller has to plan around them (TASK_14):
     the owner releases or reports those paths itself, because no job and therefore
     no completion ever exists for them.
 
-Workers are daemon threads parked on the queue. Their explicit stop/join contract
-belongs to TASK_22; until then :meth:`ImportController.wait` drains **jobs**, which
-is what an owner needs in order to close safely.
+The pool is stoppable (TASK_22)
+-------------------------------
+:meth:`ImportController.request_stop` is the owner's one-way shutdown request: it is
+idempotent, it never waits, from that instant every submission is **refused by name**
+and every live job - running *or* queued - is asked to stop.
+:meth:`ImportController.join` then waits (on the calling thread, with no GUI event
+delivery involved) and answers ``True`` only once every worker thread this controller
+started has exited and no job is live; a timeout answers ``False`` and keeps the live
+worker and its job exactly as they were, so the owner may ask again. Workers exit their
+loop instead of staying parked, so a joined controller owns no thread.
+:meth:`ImportController.wait` still drains **jobs** only - it is the ordinary
+"cancel these imports" wait and leaves the pool running for the next submission.
 
 Cancellation is per job and reaches the process
 -----------------------------------------------
@@ -132,6 +141,8 @@ class ImportController:
         self._jobs: dict[str, ImportJob] = {}  # every live (queued or running) job
         self._pending: deque[str] = deque()  # job ids waiting for a worker
         self._workers: list[threading.Thread] = []
+        #: set once by request_stop(): no work is accepted and no worker is started
+        self._stopping = False
 
     # ------------------------------------------------------------- properties
     @property
@@ -153,11 +164,15 @@ class ImportController:
         """Queue *paths* for probing, refusing any that do not fit the budget.
 
         Returns the accepted jobs in order plus the refused paths by name; a
-        refusal starts nothing and emits nothing.
+        refusal starts nothing and emits nothing.  A controller that has been
+        asked to stop refuses **all** of them, whatever the budget, and starts no
+        worker to handle them.
         """
         accepted: list[ImportJob] = []
         refused: list[Path] = []
         with self._guard:
+            if self._stopping:
+                return ImportSubmission((), tuple(paths))
             self._start_workers_locked()
             for path in paths:
                 if len(self._jobs) >= self.capacity:
@@ -194,11 +209,76 @@ class ImportController:
         return True
 
     def cancel_all(self) -> None:
-        """Ask every live job to stop: queued ones are dropped, running ones killed."""
+        """Ask every live job to stop: queued ones are dropped, running ones killed.
+
+        The pool keeps running: this is the user's "cancel these imports", and the
+        same controller may be given more work afterwards.  An owner that is going
+        away wants :meth:`request_stop` and :meth:`join` instead.
+        """
         with self._guard:
             ids = list(self._jobs)
         for job_id in ids:
             self.cancel(job_id)
+
+    # --------------------------------------------------------------- shutdown
+    def request_stop(self) -> None:
+        """Ask this controller to stop for good.  Idempotent, and it never waits.
+
+        From this instant the controller accepts nothing - every later
+        :meth:`import_paths` answer is a refusal by name, and no worker is started
+        to handle it - and every live job is asked to stop: a running job's own
+        cancellation token reaches its process, a queued job is taken out of the
+        queue and completed here as cancelled, exactly as :meth:`cancel` does.
+
+        It deliberately does not wait for a worker that is still inside a probe;
+        :meth:`join` is how the owner waits, and how it learns whether the wait
+        succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            ids = list(self._jobs)
+            # setting every token inside the guard closes the window in which a
+            # queued job could be handed to a worker after the request
+            for job_id in ids:
+                self._jobs[job_id].cancel_event.set()
+            self._guard.notify_all()  # wake the parked workers so they can exit
+        for job_id in ids:
+            # outside the guard: a queued job's completion is emitted here, and a
+            # completion is free to call back in
+            self.cancel(job_id)
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the pool to stop.  True only when this controller owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a controller
+        that is shutting down.  Waits on the calling thread with plain thread joins
+        - no Qt event delivery is needed, and nothing is destroyed.
+
+        ``True`` means every worker thread this controller started has exited and
+        no job is live, so every accepted job has already reached its one terminal
+        state and the probe children it was running have been terminated and reaped
+        by the runner.  ``False`` means *timeout_ms* passed with something still
+        live, which is kept exactly as it was so the owner may join again.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        with self._guard:
+            workers = list(self._workers)
+        for worker in workers:
+            if worker is threading.current_thread():
+                return False  # a worker cannot reap itself
+            remaining = deadline - time.monotonic()
+            worker.join(timeout=remaining if remaining > 0 else 0)
+            if worker.is_alive():
+                return False  # still inside a job: its child is still there too
+        with self._guard:
+            if self._jobs:
+                return False  # a job is live with no worker to finish it: not stopped
+            self._workers.clear()  # nothing owned any more; a repeat join says True
+            return True
 
     # ------------------------------------------------------------- observing
     def pending_count(self) -> int:
@@ -209,9 +289,9 @@ class ImportController:
     def wait(self, timeout: float | None = None) -> bool:
         """Block until no job is live.  True when drained, False if *timeout* passed.
 
-        The owner's join: :meth:`cancel_all` then :meth:`wait` means no worker is
-        still inside a probe.  Worker *threads* stay parked after that - their
-        stop/join contract is TASK_22's.
+        Drains **jobs**, not threads: the pool stays running so this controller can
+        be given more work.  An owner that is going away wants
+        :meth:`request_stop` and :meth:`join`, which also stop the threads.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._guard:
@@ -227,7 +307,12 @@ class ImportController:
 
     # ---------------------------------------------------------------- workers
     def _start_workers_locked(self) -> None:
-        """Start the pool on the first accepted job, never on construction."""
+        """Start the pool on the first accepted job, never on construction.
+
+        Never called once the controller is stopping: :meth:`import_paths` refuses
+        that work instead, so a stopped controller cannot grow a pool behind its
+        owner's back.
+        """
         while len(self._workers) < self._max_workers:
             worker = threading.Thread(
                 target=self._worker_loop,
@@ -241,6 +326,9 @@ class ImportController:
         while True:
             job = self._next_job()
             if job is None:
+                with self._guard:
+                    if self._stopping:
+                        return  # the pool is stopping and nothing more is coming
                 continue  # a job that finished while it waited: nothing to run
             try:
                 self._run_job(job)
@@ -248,15 +336,20 @@ class ImportController:
                 log.exception("import job %s could not be completed", job.id)
 
     def _next_job(self) -> ImportJob | None:
-        """Take the next job, or park until there is one.
+        """Take the next job, park until there is one, or end the worker.
 
         Marking it running here, under the guard, is what makes cancellation
         unambiguous: before this instant ``cancel`` can remove the job from the
-        queue, after it only the worker can finish the job.
+        queue, after it only the worker can finish the job.  A stopping controller
+        takes nothing more, whatever is still queued - those jobs were already
+        asked to stop, and :meth:`request_stop` completes the queued ones itself,
+        so no accepted job is left without its one completion.
         """
         with self._guard:
-            while not self._pending:
+            while not self._pending and not self._stopping:
                 self._guard.wait()
+            if self._stopping:
+                return None
             job_id = self._pending.popleft()
             job = self._jobs.get(job_id)
             if job is None or job.settled:
