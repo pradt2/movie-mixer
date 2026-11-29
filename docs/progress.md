@@ -5533,6 +5533,182 @@ DONE
 
 ---
 
+## TASK_22a5 — Give RelinkController an explicit stop/join contract — DONE
+
+**Single outcome.** `ui/relink_worker.py::RelinkController` now answers the same shutdown pair
+its owner was given for imports (TASK_22), exports (TASK_22a1), composition previews (TASK_22a2),
+still frames (TASK_22a3) and source steps (TASK_22a4), and it still never destroys a running
+`QThread`. `request_stop() -> None` is idempotent, never waits, and is one-way: from that instant
+`start()` refuses every request **before** anything is queued or started (no worker, no thread,
+no signal) and the probe that is live is asked to stop through the very `threading.Event` its
+cancellation token already is — the token `media.ffprobe.probe_file` hands to the TASK_13/TASK_14
+runner, which checks it **before launching a child** and again while waiting, so setting it ends
+the `ffprobe` child instead of merely ignoring it, and a request stopped before it read the file
+starts no child at all. Nothing is invented: the stopped probe's answer is the existing
+`RelinkCancelled` → `cancelled` emission, and the worker holds no session, no document and no
+history, so no part of a stopped relink can reach either. There is no waiting list to complete on
+the calling thread, because this controller never accepted a second request while one was live:
+the pending intent the stop discards is a request whose thread had started **without reaching the
+file yet**, and the same token closes it (`RelinkWorker.run` re-checks the token, and
+`run_process` refuses to launch for a set token). Flag, live worker and the thread being started
+change in one critical section (one `threading.Lock` guards them together with the refusal in
+`start()`), so a stop can never be raced by a submission that starts a thread anyway.
+`join(timeout_ms: int) -> bool` validates first (a non-integer, boolean or negative `timeout_ms`
+is refused with `ValueError` before anything is asked to stop, as in `ImportController.join`),
+implies that request, then plain-`QThread.wait`s the thread on the calling thread — no
+`processEvents` loop, no Qt object destroyed, nothing dependent on GUI event delivery — and
+answers `True` only once that thread has exited, which is also the child half of the contract: the
+runner terminates and reaps every child **before** the probe call returns, so a thread that has
+ended owns no `ffprobe` process, and only then does the controller let go of thread and worker. A
+timeout answers `False` and keeps the thread, worker and child exactly as they were, so the owner
+may ask again; a running `QThread` is never let go of. Unlike the still and source-step workers,
+this thread belongs to one request, so a controller that was never given one owns no thread and
+joins immediately.
+
+**Owner API recorded for TASK_22b** (no owner was changed here): `request_stop()`,
+`join(timeout_ms)` and the `stopping` property. `join` proves the work stopped; it does **not**
+deliver the request's queued answer — an owner that wants that answer still needs its event loop,
+and `join` never waits for it. Notification contract: the probe the stop cancels gets exactly one
+`cancelled` (its only emission point, unchanged since TASK_18b), a submission refused because
+another is live or because the controller has stopped gets none, and an accepted probe that is not
+stopped gets exactly one `finished` — which is the only route by which a relink ever changes a
+document. Untouched and still used by the existing callers: `start` (still `False` while one is in
+flight), `cancel` (the New/Open/close withdrawal, `ui/main_window.py:956`, leaves the controller
+able to take another), `running` (`ui/main_window.py:869`, `:984`), `wait_finished(5_000)`
+(`ui/main_window.py:3280`), the three signals and the `__del__` guard. `RelinkJob`,
+`RelinkWorker` and `RelinkProbeThread` are unchanged — the contract needed nothing in them, only
+the existing token.
+
+**Observation.** Before the change an owner had no way to stop this controller for good:
+`cancel()` only set one request's token and left `start()` accepting another, and the only wait,
+`wait_finished()`, is an event-pumping loop whose answer says nothing about the child the probe
+still owns; its docstring also claimed "The token is set first", which that method never does —
+the caller does — so that wording is corrected here and its behaviour is not. Red baseline for the
+new file, measured on the pre-change tree: **9 failed / 6 passed / 0 skipped / 0 errors in 7.12 s
+(exit 1)** — all nine new checks were red at their first call into the missing contract and
+**none was already green**: six at `AttributeError: 'RelinkController' object has no attribute
+'request_stop'` and three at `... has no attribute 'join'` (the blocked-`join` check at its
+`join(200)`, the timeout check at its first `join(bad)`, and the accepted-probe control check at
+its final `join(0)`, i.e. after its old-API expectations had run green there). `tests/test_relink_async.py`'s 6 checks passed there and none
+of its expectations needed adapting — this change touches no relink outcome or delivery rule.
+(The first baseline run of the new file was invalid: its own teardown abandoned a running
+`QThread`, and Qt aborted the process instead of reporting failures; the teardown was restated on
+the existing `cancel()` + `wait_finished()` pair and the red baseline re-measured.)
+
+**Change.** `RelinkController` in `ui/relink_worker.py` only: the `_guard` lock, the `_stopping`
+flag and the `stopping` property, the refusal in `start()`, `request_stop()`, `join()`, `_cleared`
+under the guard, and the docstrings. No cancellation token, signal, outcome kind or delivery rule
+was altered — the stop reuses `RelinkWorker.cancel()`, so TASK_18's "a stopped probe is its own
+outcome" and TASK_18b's session/epoch/document gating stay exactly where they were, now asserted
+from the controller. No child registry was added: the runner already owns each child and reaps it
+before returning. `docs/architecture.md` needed no correction (it makes no statement about the
+relink controller's shutdown; its `request_stop`/`join` paragraph is about `media/importer.py` and
+is still true as written). Tests: **new** `tests/test_relink_stop.py` (+9 checks), reusing
+`tests/test_relink_async.py`'s `GatedProbe` and `composition` (the gate wrapped only by a call log,
+because one entry Event and one token cannot count refusals) and
+`tests/test_picture_cancellation.py`'s `FakeTools`, `pid_alive`, `wait_until_gone`, `assert_reaped`,
+`live_children` and `live_runner_threads` rather than adding a second harness.
+
+**Acceptance and evidence.**
+1. *Barrier-controlled blocked worker: `request_stop()` returns without waiting, a new submission
+   is rejected, active cancellation is observed, a short `join()` reports `False` and the worker
+   remains owned* —
+   `test_request_stop_never_waits_and_a_short_join_reports_false`: the probe is held inside the
+   TASK_18b gate at an event only this file opens; `request_stop()` returned in **< 1 s** with the
+   gate still closed (`gate.gate.is_set()` false) and `QThread.isRunning()` still true (that gate
+   is held for as long as this file likes, up to 60 s, so no waiting implementation can pass this
+   bound); the token that live call was handed **is** the owner's own token and it was set
+   (`gate.calls == [(replacement, token)]`, `token.is_set()`), `stopping` was true; no `ffprobe`
+   child existed (`tools.call_count("other") == 0` with that role hanging, so a launched child
+   would have recorded its pid); a further `start()` returned `False` with `len(gate.calls) == 1`
+   and `controller._thread is owned` (nothing queued, no new thread); `join(200)` returned `False`
+   with `running` still `True`, the owned thread still running, nothing delivered and still no
+   child.
+   `test_a_join_implies_the_stop_and_delivers_nothing`: the same blocked request with no explicit
+   stop first — `join(200)` is `False`, that `join` set the request's own token, the request is
+   still owned, and it delivered nothing itself.
+   `test_join_refuses_an_unusable_timeout_before_it_stops_anything`: `-1`, `True`, `False`, `1.5`,
+   `"1000"` and `None` each raise `ValueError` and leave `stopping` false, `running` false and no
+   probe started, so the next `start()` is accepted and a following `request_stop()` sets that
+   probe's token, ending with exactly one `cancelled`.
+   `test_a_controller_that_never_probed_joins_at_once_and_stays_shut`: two `request_stop()` calls
+   are idempotent, `join(0) is True` with nothing ever started, a later `start()` is refused with
+   no probe call and no delivery, `join(0)` is `True` again, `live_runner_threads() == []`,
+   `live_children() == set()` and no new name in `threading.enumerate()`.
+2. *Release the barrier: `join()` returns `True`, no owned child/thread remains, repeated stop/join
+   is safe; accepted active/pending jobs have at most one terminal notification, with exactly one
+   where the public API promises it* —
+   `test_join_after_the_barrier_is_true_and_the_job_answers_exactly_once`: `join(200)` is `False`
+   while the barrier holds the probe, the gate opens, `join(30_000) is True`, then
+   `request_stop()` twice and `join(0) is True` twice; `owned.isRunning()` is false on the retained
+   `QThread`, `live_runner_threads() == []` and `live_children() == set()`; exactly one probe call
+   ever happened and it was the accepted request's, with **no** child launched for a request
+   stopped before it read the file; after 5 `processEvents()` pumps the controller emitted exactly
+   `["cancelled"]` — one terminal notification, no `finished`, no `refused`, no second
+   `cancelled`, and `join` itself delivered nothing.
+   `test_a_stopped_controller_terminates_and_reaps_the_real_probe_child` measures the same against
+   a **real** `probe_replacement` over a real fixture: the hanging child's own reported pid answers
+   `os.kill` while the probe runs, `request_stop()` returned in **< 1 s** with the thread still
+   running, that pid was gone within the runner's own 1 s bound (`wait_until_gone`),
+   `join(30_000) is True`, and the pid then answers `ProcessLookupError` (`assert_reaped`:
+   terminated **and** reaped, not a zombie) with `/proc/self/task/*/children` empty and no
+   `process-runner-*` thread left; the thread is not running, `join(0)` is still `True`, exactly
+   one child was started for the one accepted request, both films keep their SHA-256, and pumping
+   delivered exactly one `cancelled`.
+   `test_a_refused_submission_starts_no_probe_and_answers_nothing` pins the "at most one" half: the
+   submission refused while one was live and the one refused after the stop together started no
+   probe (`len(gate.calls) == 1`) and no child, and once the barrier opens and `join(30_000) is
+   True` the single accepted request has answered exactly once, `["cancelled"]`.
+   `test_a_stopped_relink_leaves_the_document_and_its_history_untouched` is the document half: with
+   the window's own publishing route live (`RelinkDocumentCommand` applied to a real
+   `DocumentSession`), the stopped request leaves `session.document` equal, `saved_bytes()`
+   **byte-for-byte equal** (the JSON a project file would hold), the catalogue still naming the
+   original film, and `(can_undo, can_redo, is_dirty)` unchanged; one undo still lands on the state
+   before the only prior transaction and leaves nothing further to undo, and redo restores exactly
+   that history state. Both media files keep their digest and still exist.
+   `test_an_accepted_probe_answers_once_and_is_exactly_one_undoable_edit` is the "exactly one where
+   the public API promises it" case, with nothing gated: the real probe of the real replacement
+   delivers exactly `["finished"]`, that answer becomes exactly one transaction (undo lands back on
+   the original document with nothing left to undo), a **successful** relink still leaves both
+   films' bytes unchanged, and afterwards `join(0) is True`.
+
+**Checks.** Red baseline before any source edit —
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_relink_stop.py tests/test_relink_async.py`
+→ **9 failed / 6 passed / 0 skipped / 0 errors in 7.12 s (exit 1)**; the same command captured
+again with `--tb=line` for the quoted error forms → the same **9 failed / 6 passed in 6.90 s**.
+After the change the named command → **15 passed / 0 failed / 0 skipped in 7.51 s (exit 0)**, and
+once more on the tree as committed → **15 passed / 0 failed / 0 skipped in 7.39 s (exit 0)**. No
+other test file, no full suite, no extra suite, no desktop script, no mutation runs.
+`.venv/bin/python -m ruff check src/video_editor/ui/relink_worker.py tests/test_relink_stop.py` →
+All checks passed (exit 0). Environment: `.venv/bin/python` 3.14.10, pytest 9.2.0, ruff 0.17.6,
+`QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 on `PATH` **were** used — every check builds two
+real 6 s fixtures and the real-child and accepted-probe checks drive the real `ffprobe`, so nothing
+was skipped. A `QThread`'s thread is a native Qt thread, so thread liveness is asserted with
+`isRunning()` on the object the fixture keeps, while `threading.enumerate()` and
+`/proc/self/task/*/children` carry the runner-thread and child claims. The known
+`tests/test_still_mailbox.py:205` take-pause shape did not appear (that file was not run). The
+18-vs-16 `scripts/long_project_check.py` thread budget was **not** run (TASK_22c), and none of this
+is a claim about a real window closing.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. No owner calls the new pair yet: `ui/main_window.py:3279-3280` still shuts the relink down with
+   `_invalidate_relink_request()` (→ `relink_controller.cancel()`) followed by
+   `relink_controller.wait_finished(5_000)`, whose answer nobody reads, and nothing in `src/` calls
+   `RelinkController.request_stop`/`join`. Belongs to TASK_22b (owner wiring) and TASK_22c; this
+   task's brief forbids touching owners.
+2. `MainWindow._relink_asset_to` ignores `start()`'s answer (`ui/main_window.py:926`, having
+   checked `running` at `:869`) and then shows "Probing …" at `:928`, so a choice made after an
+   owner stopped the controller would be reported as started although the new refusal means nothing
+   was. Reading of the sequence, not reproduced; the owner-side decision is TASK_22b's.
+3. `RelinkController.__del__` (`ui/relink_worker.py`) waits 10 s and then lets the
+   `RelinkProbeThread` go whether or not that wait ended it — the shape already deferred for
+   `StillController.__del__`/`SourceStepController.__del__` at TASK_22a4. Reading of the sequence,
+   not reproduced; no `__del__` path was changed here.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

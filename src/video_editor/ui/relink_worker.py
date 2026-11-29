@@ -22,6 +22,16 @@ decoration workers: setting it ends the ``ffprobe`` child, and
 :class:`~video_editor.media.relink.RelinkCancelled` is the worker's own outcome —
 never a refusal that reads as a judgement about the file. The thread belongs to
 one request, so a window that never relinks gains no thread at all.
+
+An owner that is going away therefore does not need an event loop to find out whether this
+controller still owns anything. ``request_stop()`` is idempotent, never waits and is one-way:
+from that instant ``start`` refuses every request before anything is queued or started, and the
+live probe is stopped through that same token — which the subprocess runner honours **before**
+launching a child, so a request stopped before it read the file launches none.
+``join(timeout_ms)`` implies that request and then plain-waits the thread it started, answering
+``True`` only once that thread has exited — by which point the runner has terminated and reaped
+the child — and ``False`` after its timeout with the thread, worker and child kept for the next
+question (TASK_22a5).
 """
 
 from __future__ import annotations
@@ -131,7 +141,12 @@ class RelinkProbeThread(QThread):
 
 
 class RelinkController(QObject):
-    """Starts one relink probe at a time per window, and cancels it on request."""
+    """Starts one relink probe at a time per window, and cancels it on request.
+
+    An owner that is going away also has the shutdown pair every other worker was given in
+    TASK_22a1 to TASK_22a4: :meth:`request_stop` refuses further work and stops what is live
+    without waiting, and :meth:`join` answers whether this controller owns nothing any more.
+    """
 
     finished = Signal(int, object)
     refused = Signal(int, str)
@@ -139,8 +154,14 @@ class RelinkController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        #: guards which probe is live and the one-way shutdown flag, so a stop request can
+        #: never be raced by a submission that starts a thread anyway: the thread is started
+        #: inside the same critical section that records it
+        self._guard = threading.Lock()
         self._thread: RelinkProbeThread | None = None
         self._worker: RelinkWorker | None = None
+        #: set once by :meth:`request_stop`: nothing further is accepted, no thread starts
+        self._stopping = False
 
     def __del__(self) -> None:  # pragma: no cover - interpreter teardown guard
         """Never destroy a running QThread (Qt aborts the process otherwise)."""
@@ -157,36 +178,128 @@ class RelinkController(QObject):
 
     @property
     def running(self) -> bool:
-        return self._thread is not None
+        with self._guard:
+            return self._thread is not None
+
+    @property
+    def stopping(self) -> bool:
+        """True once this controller has been asked to stop for good (TASK_22a5)."""
+        with self._guard:
+            return self._stopping
 
     def start(self, job: RelinkJob) -> bool:
-        """Begin one probe; False when this window already has one in flight."""
-        if self.running:
-            return False
-        worker = RelinkWorker(job)
-        thread = RelinkProbeThread(worker, self)
-        thread.setObjectName("relink-probe")
-        worker.finished.connect(self.finished)
-        worker.refused.connect(self.refused)
-        worker.cancelled.connect(self.cancelled)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._cleared)
-        self._thread = thread
-        self._worker = worker
-        thread.start()
-        return True
+        """Begin one probe.  False while another is live, or once this one has stopped.
+
+        A controller that has been asked to stop refuses the request **before** anything is
+        built: no worker, no thread and no signal.  There is nothing to queue behind the
+        request that is live — a second choice made while one is being read was refused out
+        loud before this task too — so refusing here closes the only pending intent there is.
+        """
+        with self._guard:
+            if self._stopping or self._thread is not None:
+                return False
+            worker = RelinkWorker(job)
+            thread = RelinkProbeThread(worker, self)
+            thread.setObjectName("relink-probe")
+            worker.finished.connect(self.finished)
+            worker.refused.connect(self.refused)
+            worker.cancelled.connect(self.cancelled)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(self._cleared)
+            self._thread = thread
+            self._worker = worker
+            thread.start()
+            return True
 
     def cancel(self) -> None:
-        """Stop the probe in flight, if there is one (New, Open, close)."""
-        if self._worker is not None:
-            self._worker.cancel()
+        """Stop the probe in flight, if there is one (New, Open, close).
+
+        This is the user-facing "stop asking for that file": the controller stays open for the
+        next choice.  An owner that is going away wants :meth:`request_stop` and :meth:`join`.
+        """
+        with self._guard:
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
+
+    def request_stop(self) -> None:
+        """Ask this controller to stop for good.  Idempotent, and it never waits.
+
+        From this instant :meth:`start` refuses every request before anything is queued or
+        started, and the live probe — if there is one — is asked to stop through the very
+        ``threading.Event`` :meth:`cancel` already uses.  That token is the one
+        :func:`video_editor.media.ffprobe.probe_file` hands to the subprocess runner, which
+        checks it before launching a child and again while waiting, so setting it ends the
+        ``ffprobe`` child instead of merely ignoring it, and :class:`RelinkCancelled` is the
+        worker's own existing outcome: no outcome kind is invented here, and a probe that was
+        stopped publishes nothing — it has no document to publish to.
+
+        There is no waiting list to complete on the calling thread, because this controller
+        never accepted a second request while one was live: the one live request's single
+        terminal notification is the one its own worker emits.
+
+        It deliberately does not wait for a probe that is still winding down; :meth:`join` is
+        how the owner waits, and how it learns whether the wait succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the probe thread to end.  True only when this controller owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a controller that is
+        shutting down.  The wait is a plain ``QThread.wait`` on the calling thread: no
+        ``processEvents`` loop, no Qt object destroyed, and nothing dependent on GUI event
+        delivery.
+
+        ``True`` means the probe thread this controller started has exited, and that is also
+        the child half of the contract: :func:`video_editor.media.process.run_process`
+        terminates and reaps every child **before** the probe call returns (TASK_14), so a
+        thread that has ended owns no ``ffprobe`` process, and only then does this controller
+        let go of thread and worker.  ``False`` means *timeout_ms* passed with a probe still
+        running: the thread, the worker and the child it owns are kept exactly as they were, so
+        the owner may ask again — a running ``QThread`` is never simply let go of.  A controller
+        that was never given a request owns nothing and joins immediately.
+
+        The request's answer is queued like every other signal from that thread: a join proves
+        the work stopped, it does not deliver that answer, and nothing it waits for depends on
+        the delivery having happened.  A ``timeout_ms`` that is not a non-negative ``int`` is
+        refused with ``ValueError`` before anything is asked to stop.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        with self._guard:
+            thread = self._thread
+        if thread is None:
+            return True  # nothing was ever owned, or an earlier join already waited for it
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while thread.isRunning():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False  # still probing: thread, worker and its child are kept
+            if not thread.wait(max(1, int(remaining * 1000))):
+                continue  # re-read the clock and whether the thread is still there
+        with self._guard:
+            if self._thread is thread:
+                self._thread = None
+                self._worker = None
+        return True
 
     def wait_finished(self, timeout_ms: int = 10_000) -> bool:
         """Wait for the probe thread and let its queued signals land.
 
         Window shutdown and test drivers only — the application's own path never
-        waits for a probe. The token is set first, so an ``ffprobe`` child is
-        terminated rather than waited out, and no thread outlives the window.
+        waits for a probe.  A caller that has already asked the live probe to stop (what
+        ``MainWindow`` does before calling this) sees its ``ffprobe`` child terminated
+        rather than waited out, and no thread outlives the window.  What this is **not**
+        is a shutdown join: it pumps the event loop because its callers want the
+        completion delivered, and its answer says nothing about what this controller
+        still owns; :meth:`join` is that.
         """
         thread = self._thread
         if thread is None:
@@ -205,5 +318,6 @@ class RelinkController(QObject):
         return finished
 
     def _cleared(self) -> None:
-        self._thread = None
-        self._worker = None
+        with self._guard:
+            self._thread = None
+            self._worker = None
