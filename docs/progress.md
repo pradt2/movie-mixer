@@ -3657,6 +3657,99 @@ DONE
 
 ---
 
+## TASK_20 — Synchronise the composition-still mailbox — DONE
+
+**Single outcome.** `src/video_editor/ui/render_worker.py` (`StillWorker`'s mailbox: one
+small lock around publishing, taking and clearing the pending request and the active
+cancellation token) and `tests/test_still_mailbox.py` (new: two checks, a fake decode that
+reports on itself, and a mailbox slot the test can pause inside a take). `StillController`'s
+generation gating, `busy` and `wait_idle` are untouched — result acceptance is TASK_20b,
+so the obsolete picture the unsynchronised worker emitted is still dropped only by that
+gating here — and `SourceStepWorker`, `RenderWorker`, `PreviewController`,
+`media/framegrab.py` and every decode path are untouched. README and
+`docs/architecture.md` say nothing about the mailbox's locking, so neither needed a change.
+
+**Observation.** The mailbox was two multi-step acts on two threads with nothing between
+them: a take *reads* the pending slot and then *clears* it, and only afterwards claims the
+token its decode will be cancellable by; a publish *supersedes* the running decode and then
+*stores* the new request. Interleaved, a replacement that lands inside a take is erased by
+that take's clear, and the decode the take launches was never handed to anyone, so nothing
+can stop it. Measured on the pre-change `render_worker.py` (the new test file only, before
+any source edit) → the failing assertion carries both symptoms: `the replacement published
+during the take set nothing: the obsolete decode ran to completion and took the worker
+(decoded: [Fraction(1, 4)])` — the superseded request's token was never set within the
+bound, and the newest request (`3/4` s) never reached a decoder at all.
+
+**Change.** `StillWorker._mailbox = threading.Lock()` guards the pending slot and the
+active token, and nothing else: `request()` stores the request and supersedes the running
+decode in one step; `stop()` sets `_stopping` and then clears the slot and supersedes in one
+step; `process_request()` reads the slot, clears it, checks `_stopping` and claims
+`self._active = token` as one step, and the `finally` releases that token under the same
+lock. The lock is released before `extract_composition_still` is called and before any
+`finished`/`failed` emission, so it protects the mailbox and never the decoding. So a
+publish either lands before a take (that take takes *it*, and the request it supersedes is
+never decoded) or after it (and finds the token to set, including a request the take had
+already cleared but not yet launched). Which generation is current and what reaches the
+screen stay the controller's decisions.
+
+**Checks** (the task's own command only, offscreen, wrapped in `timeout 900`, output
+captured to a file and the exit status echoed separately; one red baseline to demonstrate
+the defect, one green run after the fix):
+
+- red baseline — the new checks against the pre-change `render_worker.py` →
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_still_mailbox.py` → **1 failed / 1 passed / 0 skipped in 2.26 s, exit 1**,
+  the failure being `test_a_replacement_offered_during_a_take_survives_it_and_stops_the_superseded_decode`
+  with the defect quoted above.
+- after the change: the same command → **2 passed / 0 failed / 0 skipped in 2.25 s, exit 0**
+  (no skips: the decode is faked, so no FFmpeg case is involved).
+- `.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py
+  tests/test_still_mailbox.py` → `All checks passed!`, exit 0.
+- Not run: the full suite, any other test file, the desktop harness, any real film.
+
+**Acceptance → evidence.** (1) *Barrier interleaves worker take and concurrent replacement:
+newest request is not erased and cancelled work cannot monopolise the queue* —
+`tests/test_still_mailbox.py::test_a_replacement_offered_during_a_take_survives_it_and_stops_the_superseded_decode`.
+Nothing lies between a take's read of the slot and its write of `None`, so the slot is held
+in a descriptor (`_TakePausable`) that stops the **worker** thread the first time it clears
+a slot that still holds a request, and `slot.taking` is the barrier's rendezvous (asserted,
+so the interleave is a fact rather than a coin toss); the replacement is published from
+another thread at that moment, and the take is released only once that publish has been
+offered. Unsynchronised the publish is complete and then erased; synchronised the publisher
+cannot enter the mailbox until the take is over — the test waits for that difference but
+asserts nothing on it. Assertions, each red pre-fix where marked: the decode that take
+launched is for the request it took (`decode.entered` → `1/4`); **that decode's own token is
+set** (`decode.tokens[0].wait(2 s)` — the monopolising symptom, red: never set) and it ends
+as `("cancelled", 1/4)` rather than delivering a picture; **the newest request survived**
+(the next decode entered is `3/4` s, red: `decode.started` stayed `[Fraction(1, 4)]`, i.e.
+erased and never decoded); `decode.started == [1/4, 3/4]` (nothing else ran),
+`not worker.pending`, and the worker emitted exactly one thing for the whole exchange,
+`("finished", 2)` — the replacement's picture.
+(2) *Flood requests while a fake decode is blocked; bounded pending state, active
+cancellation observed, releasing the worker runs the latest request only* —
+`tests/test_still_mailbox.py::test_flooding_a_blocked_still_decode_keeps_one_request_and_runs_only_the_newest`.
+41 requests are asked for while the first request's decode sits at a gate. Observed after
+the flood: every publish had returned while that decode was **still running**
+(`decode.started == [Fraction(1, 4)]` — no second decode, and the mailbox is not held across
+a decode) and exactly one request was queued (`worker.pending`); the running decode's token
+was set within 2 s and it ended `("cancelled", 1/4)` — active cancellation, not a finished
+decode; once the gate opened, 41 requests had produced exactly two decodes,
+`decode.started == [1/4, 13/20]`, the second being the newest request, and it alone
+completed (`settled == ("completed", 13/20)`), with `not worker.pending` and one worker
+emission, `("finished", 41)`. This check was green in the red run as well (it pins the
+bounded, latest-only behaviour the change must preserve, and the flood's publishes land
+between takes rather than inside one); (1) is the check that demonstrates the defect.
+
+**Deferred findings, recorded not fixed.** `SourceStepWorker` in the same file has the same
+unsynchronised mailbox — `request` → `self._supersede(); self._pending = (…)` and
+`process_request` → read, clear, `self._active = token`, released in the `finally`
+(`src/video_editor/ui/render_worker.py:614-657` and `:687-739` at this HEAD), observed while
+reading it for this task and deliberately untouched: its synchronisation is TASK_20c.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

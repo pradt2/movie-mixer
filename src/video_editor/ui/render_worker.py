@@ -316,6 +316,15 @@ class StillWorker(QObject):
     waiting for any more. Either way the controller's generation check still decides
     what reaches the screen, and a stopped decode delivers nothing: no picture, and
     no failure for what the user caused themselves.
+
+    Both halves of that — which request is queued, which decode may be cancelled — are
+    read and written from two threads, and each side acts in more than one step, so they
+    are guarded by one small lock (:attr:`_mailbox`) held only around publishing, taking
+    and clearing. There is therefore at most one active request and one latest pending
+    request, never a lost one, and a request that is superseded *or cleared* before its
+    decode launches still has a token that whoever superseded it can set. The lock is
+    never held across a decode or across a signal emission: it protects the mailbox, not
+    the decoding.
     """
 
     finished = Signal(int, object)  # generation, StillFrame
@@ -323,10 +332,12 @@ class StillWorker(QObject):
 
     def __init__(self) -> None:
         super().__init__()
+        #: guards the mailbox and nothing else: the pending slot and the active token
+        self._mailbox = threading.Lock()
         self._pending: tuple | None = None
         self._stopping = threading.Event()
         #: token of the decode running on this worker's thread, None when none is;
-        #: only this worker's thread assigns it, others only set it
+        #: claimed and released under the mailbox lock, set under it from any thread
         self._active: threading.Event | None = None
 
     def request(
@@ -337,22 +348,31 @@ class StillWorker(QObject):
         output_time,
         asset_identities: dict | None = None,
     ) -> None:
-        """Queue the newest request (the controller wakes the thread)."""
-        self._supersede()
-        self._pending = (generation, project, asset_paths, output_time, asset_identities)
+        """Queue the newest request (the controller wakes the thread).
+
+        Storing it and superseding the decode that is running are one step, so a take
+        cannot clear this request away and cannot launch a decode this call has not
+        been told about.
+        """
+        with self._mailbox:
+            self._pending = (generation, project, asset_paths, output_time, asset_identities)
+            self._supersede()
 
     def stop(self) -> None:
         """Refuse queued work and let the thread exit (shutdown)."""
         self._stopping.set()
-        self._pending = None
-        self._supersede()
+        with self._mailbox:
+            self._pending = None
+            self._supersede()
 
     def _supersede(self) -> None:
         """Tell a decode that is already running that it is no longer wanted.
 
-        Safe from any thread: this only sets the token the running decode was
-        started with. It changes nothing about which request is queued or which
-        generation is current — that stays the controller's decision.
+        Called with the mailbox lock held, which is what makes "which decode is
+        running" a fact: the take claims its token in the same step in which it clears
+        the slot, so either this sees that token or the take sees this request. It
+        changes nothing about which request is queued or which generation is current —
+        that stays the controller's decision.
         """
         active = self._active
         if active is not None:
@@ -364,16 +384,22 @@ class StillWorker(QObject):
 
     @Slot()
     def process_request(self) -> None:
-        """Handle the newest queued request (invoked across threads)."""
-        pending = self._pending
-        if pending is None:
-            return
-        self._pending = None
-        generation, project, asset_paths, output_time, identities = pending
-        if self._stopping.is_set():
-            return
-        token = threading.Event()
-        self._active = token
+        """Handle the newest queued request (invoked across threads).
+
+        Reading the slot, clearing it and claiming the token for the decode that
+        follows are one step under the mailbox lock: a request published while this is
+        running is either taken by it, or lands after it and finds the token to set.
+        The lock is released before anything decodes.
+        """
+        with self._mailbox:
+            pending = self._pending
+            self._pending = None
+            stopping = self._stopping.is_set()
+            if pending is None or stopping:
+                return
+            generation, project, asset_paths, output_time, identities = pending
+            token = threading.Event()
+            self._active = token
         try:
             frame = extract_composition_still(
                 project, asset_paths, output_time, asset_identities=identities,
@@ -393,8 +419,9 @@ class StillWorker(QObject):
             self.failed.emit(generation, f"still frame failed: {exc}")
             return
         finally:
-            if self._active is token:
-                self._active = None
+            with self._mailbox:
+                if self._active is token:
+                    self._active = None
         self.finished.emit(generation, frame)
 
 
