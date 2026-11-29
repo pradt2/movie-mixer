@@ -3871,6 +3871,158 @@ DONE
 
 ---
 
+## TASK_20c — Synchronise the source-step mailbox — DONE
+
+**Single outcome.** `src/video_editor/ui/render_worker.py` (`SourceStepWorker`'s mailbox:
+one small lock around publishing, taking and clearing the pending step and the active
+cancellation token — the same rule TASK_20 stated for `StillWorker`, applied here
+independently) and `tests/test_source_step_mailbox.py` (new: four checks, a picture decode
+that reports on itself, a mailbox slot the test can pause inside a take, and **real**
+bounded frame-index reads over real fixtures so every expected picture is measured rather
+than invented). Untouched: `StillWorker`/`StillController` and TASK_20/20b's locking and
+invalidation, `SourceStepController`'s generations, `busy` and `wait_idle`,
+`SourceStepWorker._advance` and every other part of source frame selection,
+`media/frameindex.py`, `media/framegrab.py`, `ui/main_window.py`. No second scheduler, no
+worker base class, no shared lock: the two workers have the shape of the rule in common and
+nothing else. README says nothing about either mailbox and `docs/architecture.md` says
+nothing about their locking, so neither needed a change (see the recorded finding below).
+
+**Observation.** The step mailbox was the same two multi-step acts on two threads with
+nothing between them: a take *reads* the pending slot and then *clears* it, and only
+afterwards claims the token its index read and decode will be cancellable by; a publish
+*supersedes* the running step and then *stores* the new request. Interleaved, an
+accumulated step that lands inside a take is erased by that take's clear, and the step the
+take launches owns the worker with a token nobody holds — its bounded index read and its
+decode both run to completion for a picture nobody is waiting for. Measured on the
+pre-change `render_worker.py` (the new test file only, before any source edit) → both
+failures carry the two symptoms together: `the accumulated step published during the take
+set nothing: the obsolete step read and decoded to completion and took the worker (steps:
+[('c_va', Fraction(41, 25)), ('c_va', Fraction(41, 25))])` and the same for the
+forward-and-back case with `[('c_va', Fraction(39, 4)), ('c_va', Fraction(39, 4))]` — the
+running step's token was never set, and the accumulated intent (`43/25` s, `9833/1000` s)
+never reached a decoder at all. An earlier draft of the burst check also raced the take of
+its first press and reported `the burst left nothing queued` (1 failed / 2 passed in
+6.81 s, exit 1, pre-fix); that red was the test's own race, not the defect, so the check
+was rewritten to wait for the first press to reach a decode before the rest are offered —
+recorded so the baseline below is not misread.
+
+**Change.** `SourceStepWorker._mailbox = threading.Lock()` guards the pending slot and the
+active token, and nothing else: `request()` stores the request whole — its own clip, its
+own `from_pts` and its own signed frame count, never merged with anything already there —
+and supersedes the running step in one step; `stop()` sets `_stopping` and then clears the
+slot and supersedes in one step; `process_request()` reads the slot, clears it, checks
+`_stopping` and claims `self._active = token` as one step, and the `finally` releases that
+token under the same lock. The lock is released before `_index_for`/`_advance` read the
+stream, before `extract_source_still`, and before any `finished`/`failed` emission, so it
+protects the mailbox and never the walking or the picture; `_index_for` still points the
+cached per-file index at `self._active`, which is now demonstrably the token claimed for
+this request, so a superseded **index read** as well as a superseded decode is stopped
+through the same token. One consequence worth stating: because the token is claimed at the
+take, a step superseded while its clip or file is being looked up now stops at its index
+read and delivers nothing (TASK_20's contract for stopped work) instead of reporting a
+failure for a step nobody is waiting for; the "clip is no longer in the project" and "no
+file recorded" answers themselves are unchanged. So a publish either lands before a take
+(that take takes *it*, and the step it supersedes is never read or decoded) or after it
+(and finds the token to set). Which generation is current and what reaches the viewer stay
+the controller's and the window's decisions.
+
+**Checks** (the task's own command only, offscreen, wrapped in `timeout`, output captured
+to a file and the exit status echoed separately; one red baseline to demonstrate the defect,
+one green run after the change):
+
+- red baseline — the new file against the pre-change `render_worker.py`
+  (`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_source_step_mailbox.py`, `/tmp/opencode/step_red3.txt`) →
+  **2 failed / 2 passed / 0 skipped in 9.90 s, exit 1**:
+  `test_a_step_offered_during_a_take_survives_it_and_cancels_the_superseded_step` and
+  `test_a_rapid_forward_and_back_sequence_decides_the_frame_even_inside_a_take`, with the
+  defect quoted above.
+- after the change, the task's own command —
+  `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_source_step_mailbox.py tests/test_frame_index.py` → **24 passed / 0 failed /
+  0 skipped in 35.68 s, exit 0** (4 new checks + the 20 in `tests/test_frame_index.py`, all
+  green before and after; ffmpeg 8.1.3 and ffprobe present, so no case was skipped).
+- `.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py
+  tests/test_source_step_mailbox.py` → `All checks passed!`, exit 0.
+- Not run: the full suite, any other test file, any other suite, the desktop harness, any
+  real film.
+
+**Acceptance → evidence.**
+
+1. *Barrier take/replace proves the newest intent survives and superseded active work is
+   cancelled* —
+   `test_a_step_offered_during_a_take_survives_it_and_cancels_the_superseded_step`.
+   `_TakePausable` stops the **worker** thread the first time it clears a slot that still
+   holds a step, and `slot.taking` is the rendezvous (asserted, so the interleave is a fact
+   rather than a coin toss); the accumulated `+3` request is offered from another thread at
+   that moment and the test waits `CANCEL_BOUND_SECONDS` for that publish to return — which
+   post-fix it cannot, because the mailbox is held by the take. Assertions, each red
+   pre-fix where marked: the step the take launched is the one it took
+   (`decode.entered == ("c_va", 41/25)`); the bounded index read that served it is pointed
+   at **that step's own token** (`len(worker._indexes) == 1` and
+   `index.cancel is decode.tokens[1]` — the cancellation reaches the window work, not only
+   the picture); **that token is set** (`token.wait(2 s)` — the monopolising symptom, red:
+   never set) and the step ends `("cancelled", ("c_va", 41/25))` instead of handing over a
+   frame; **the newest intent survived** (the next step to enter a decode is `43/25` s —
+   red: `decode.started` stayed `[41/25, 41/25]`, erased and never decoded);
+   `decode.started == [41/25, 41/25, 43/25]` (nothing else ran), `not worker.pending`, and
+   exactly one worker emission for the whole exchange, `("finished", stale + 1)`. All the
+   PTS expectations are `picture_facts` measurements of the FFV1 identity fixture.
+2. *Rapid same-source forward/back requests land on the same actual frame as the equivalent
+   legal sequential navigation; a new source does not inherit the old step count* —
+   `test_a_rapid_forward_and_back_sequence_decides_the_frame_even_inside_a_take` (red
+   pre-fix), `test_rapid_forward_and_back_steps_land_on_the_frame_stepping_one_at_a_time_reaches`
+   and `test_stepping_onto_another_source_carries_only_its_own_frame_count` (both already
+   green in the red baseline: they pin the accumulated intent, the actual-decoded-PTS
+   navigation and the per-request step count that the change must **preserve**, and their
+   publishes land between takes rather than inside one).
+   - The first of these puts the same four presses `(+1, +2, +3, +2)` through the barrier:
+     the last three are offered while the take of the first is paused, and the picture that
+     arrives must be the **two-frame** one. Red pre-fix: the one-frame step the take had
+     launched ran to completion twice-over (`steps: [39/4, 39/4]`) and `9833/1000` was never
+     asked for. Post-fix: the superseded one-frame step's token is set within 2 s and it
+     ends `("cancelled", ("c_va", 39/4))`; the step that then runs is
+     `("c_va", 9833/1000)` — asserted different from the erased intent's `39/4` s, and both
+     measured stamps of this VFR fixture — with one emission, `("finished", newest)`.
+   - The second measures the equivalence directly on `make_vfr`: asked one at a time, each
+     delivered through `SourceStepController.wait_idle`, `+1, +1, +1, -1` walks
+     `pictures[221], [222], [223], [222]`; asked as a burst with the first press
+     demonstrably running (`decode.entered`) and the other three published at its gate, one
+     decode produces exactly `sequential[-1] == F(9833, 1000)`. The target is not
+     guessable from a rate: the spacing at that base is measured as `F(83, 1000)` and the
+     25 fps grid answer `9747/1000` is asserted **not** to be a picture of this stream.
+     Measured alongside: `worker.pending` for the presses that did not start, exactly one
+     step running (`len(decode.started) == running_at + 1`), the running step's token set
+     within 2 s and ending `("cancelled", …)`, `decode.completed[completed_at:] == [landed]`
+     (four presses, one decode), the worker's single index for this file still at
+     `probes == 1` (the walk and the burst cost one bounded read), `not worker.pending`, one
+     emission `("finished", newest)`.
+   - The third answers the second clause: while a **three-frame** step on the VFR clip is
+     running (`decode.entered == ("c_va", 9917/1000)`), a **one-frame** step on a clip of a
+     different file is asked. The old step's token is set within the bound and it ends
+     cancelled; what lands is `("c_vb", 61/25)` — that stream's own next picture — asserted
+     explicitly not to be the `64/25` an inherited count would give, and
+     `decode.files[("c_vb", 61/25)]` is the second file. Every recorded target is checked to
+     be a decoded picture of the file its own call addressed (`stamps_by_file`), so no
+     answer is a blend of two sources; `not worker.pending`, and one emission,
+     `("finished", newest)`, none for the superseded generation.
+
+**Deferred findings, recorded not fixed.** (1) `SourceStepController` has no
+`invalidate()` counterpart to TASK_20b's `StillController.invalidate()`:
+`MainWindow._void_source_step()` (`src/video_editor/ui/main_window.py:2551` at this HEAD)
+withdraws the window's wait without emptying the step mailbox, so an abandoned step still
+pays for its index read and decode — refused at the window's gate, so no wrong picture, but
+unneeded work; belongs with TASK_20d (gate source-step image and marking state). (2)
+`docs/architecture.md:378` still says of the still worker that "A decode already in
+flight cannot be interrupted", which TASK_20's cancellation token made untrue; observed
+while checking whether this task owed a documentation change, left alone because that
+sentence is not about the mailboxes' locking. Closed from TASK_20: "`SourceStepWorker` …
+has the same unsynchronised mailbox … its synchronisation is TASK_20c."
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture

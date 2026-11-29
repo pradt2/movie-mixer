@@ -623,7 +623,19 @@ class SourceStepWorker(QObject):
     controller's generation check still decides what is displayed, and a stopped
     step delivers nothing: no picture, and no failure for the user's own keystroke.
     What the caller accumulates is a signed frame count from the last picture it
-    actually showed.
+    actually showed, and that count travels whole with the request: a step asked of
+    another source carries that source's picture and its own count, never the other
+    one's.
+
+    The same two pieces of state are shared here — the pending step and the token of
+    the step this worker's thread is running — and each side acts in more than one
+    step, so the mailbox has the same guard as :class:`StillWorker`'s: one lock
+    (:attr:`_mailbox`) held only around publishing, taking and clearing. There is
+    therefore at most one active step and one latest pending step, a step superseded
+    before its index read launches still has a token that whoever superseded it can
+    set, and the two workers stay independent: nothing here is shared with the still
+    worker but the shape of the rule. The lock is never held across an index read, a
+    decode or a signal emission.
     """
 
     finished = Signal(int, object)  # generation, StillFrame
@@ -637,11 +649,13 @@ class SourceStepWorker(QObject):
 
     def __init__(self) -> None:
         super().__init__()
+        #: guards the mailbox and nothing else: the pending slot and the active token
+        self._mailbox = threading.Lock()
         self._pending: tuple | None = None
         self._stopping = threading.Event()
         self._indexes: dict[tuple, FrameIndex] = {}
         #: token of the step running on this worker's thread, None when none is;
-        #: only this worker's thread assigns it, others only set it
+        #: claimed and released under the mailbox lock, set under it from any thread
         self._active: threading.Event | None = None
 
     def request(
@@ -662,30 +676,39 @@ class SourceStepWorker(QObject):
         lost or decoded one by one. A step that is already running is told to stop:
         its index read or decode is a child of this request, and this request is now
         the one the user is waiting for.
+
+        Storing the request (whole: its own clip, its own picture and its own frame
+        count) and superseding the step that is running are one step, so a take
+        cannot clear this request away and cannot launch a step this call has not
+        been told about.
         """
-        self._supersede()
-        self._pending = (
-            generation,
-            project,
-            asset_paths,
-            clip_id,
-            from_pts,
-            steps,
-            output_time,
-            asset_identities,
-        )
+        with self._mailbox:
+            self._pending = (
+                generation,
+                project,
+                asset_paths,
+                clip_id,
+                from_pts,
+                steps,
+                output_time,
+                asset_identities,
+            )
+            self._supersede()
 
     def stop(self) -> None:
         self._stopping.set()
-        self._pending = None
-        self._supersede()
+        with self._mailbox:
+            self._pending = None
+            self._supersede()
 
     def _supersede(self) -> None:
         """Tell a step that is already running that it is no longer wanted.
 
-        Safe from any thread: it only sets the token the running step was started
-        with. Which request is queued and which generation is current stay the
-        controller's decisions.
+        Called with the mailbox lock held, which is what makes "which step is
+        running" a fact: the take claims its token in the same step in which it
+        clears the slot, so either this sees that token or the take sees this
+        request. It changes nothing about which request is queued or which
+        generation is current — that stays the controller's decision.
         """
         active = self._active
         if active is not None:
@@ -702,8 +725,9 @@ class SourceStepWorker(QObject):
         hundreds of frames cost one probe - so a cached index is pointed at the token
         of the request that is asking **now** (:meth:`FrameIndex.set_cancel`): an index
         must never carry a stale token that a later step would then be cancelled by,
-        nor a token nobody can set. :attr:`_active` is that token, set by
-        ``process_request`` before it asks anything.
+        nor a token nobody can set. :attr:`_active` is that token, claimed by
+        ``process_request`` under the mailbox lock before it asks anything, so a
+        superseding request either finds it or is the one that runs next.
         """
         stat = path.stat()
         key = (str(path), stat.st_size, stat.st_mtime_ns, stream_index)
@@ -718,27 +742,35 @@ class SourceStepWorker(QObject):
 
     @Slot()
     def process_request(self) -> None:
-        pending = self._pending
-        if pending is None:
-            return
-        self._pending = None
-        (generation, project, asset_paths, clip_id, from_pts, steps,
-         output_time, identities) = pending
-        if self._stopping.is_set():
-            return
-        clip = next((c for c in project.clips if c.id == clip_id), None)
-        if clip is None:
-            self.failed.emit(generation, f"clip {clip_id} is no longer in the project")
-            return
-        path = asset_paths.get(clip.asset_id)
-        if path is None:
-            self.failed.emit(
-                generation, f"asset {clip.asset_id} has no file recorded; relink it"
-            )
-            return
-        token = threading.Event()
-        self._active = token
+        """Handle the newest queued step (invoked across threads).
+
+        Reading the slot, clearing it and claiming the token for the step that follows
+        are one step under the mailbox lock: a request published while this is running
+        is either taken by it, or lands after it and finds the token to set. The lock
+        is released before the stream is read or the picture decoded, so it protects
+        the mailbox and never the walking.
+        """
+        with self._mailbox:
+            pending = self._pending
+            self._pending = None
+            stopping = self._stopping.is_set()
+            if pending is None or stopping:
+                return
+            (generation, project, asset_paths, clip_id, from_pts, steps,
+             output_time, identities) = pending
+            token = threading.Event()
+            self._active = token
         try:
+            clip = next((c for c in project.clips if c.id == clip_id), None)
+            if clip is None:
+                self.failed.emit(generation, f"clip {clip_id} is no longer in the project")
+                return
+            path = asset_paths.get(clip.asset_id)
+            if path is None:
+                self.failed.emit(
+                    generation, f"asset {clip.asset_id} has no file recorded; relink it"
+                )
+                return
             index = self._index_for(Path(path), clip.stream_index)
             target, _moved, problem = self._advance(index, from_pts, steps)
             if target is None:
@@ -768,8 +800,9 @@ class SourceStepWorker(QObject):
             self.failed.emit(generation, f"source step failed: {exc}")
             return
         finally:
-            if self._active is token:
-                self._active = None
+            with self._mailbox:
+                if self._active is token:
+                    self._active = None
         self.finished.emit(generation, frame)
 
     @staticmethod
