@@ -51,7 +51,12 @@ Do not spawn subagents, start the next task, or revise the roadmap.
    assignment, and that assignment. Inspect the named code and existing tests.
    State the outcome and intended checks in a short progress update.
    Paths named in a task include its explicitly named new test files. Read
-   additional code only as needed to understand the change.
+   additional code only as needed to understand the change. If changing an
+   existing interface/contract, do a targeted search for its consumers and
+   test doubles before editing. Required mechanical compatibility updates
+   belong to the change, not to unrelated cleanup. Include the smallest
+   directly affected existing check; if a consumer needs a larger redesign,
+   stop for a reviewer decision.
 2. **Implement the named change.** Prefer the smallest coherent change that
    preserves the existing behaviour outside the task. Reuse existing code and
    tests. For a defect, add or adapt a focused regression that demonstrates the
@@ -59,6 +64,16 @@ Do not spawn subagents, start the next task, or revise the roadmap.
    media where the task requires media correctness. Do not build a second
    implementation, test harness, abstraction or diagnostic programme merely
    to provide additional reassurance.
+   Start with the closest existing test and its fixtures. Adapt or parameterise
+   it; extract a small reusable helper only for genuinely repeated mechanics
+   (e.g. an existing barrier or subprocess wait). Do not build a dedicated
+   framework, parallel oracle, extensive fixture hierarchy or exhaustive
+   permutation matrix for each assignment. Each acceptance item needs enough
+   evidence to distinguish its promised behaviour, not the largest possible
+   test. Prefer directly asserting the relevant result over restating the
+   implementation in a fake. Keep necessary concurrency/media assertions;
+   do not weaken a regression merely to shorten it. Do not rewrite earlier
+   test files wholesale as a side project.
 3. **Handle discoveries by scope.** If a discovery is necessary to meet the
    current acceptance criteria, address it within the assigned boundary. If
    unrelated, append a one- or two-line deferred finding in docs/progress.md:
@@ -71,7 +86,10 @@ Do not spawn subagents, start the next task, or revise the roadmap.
    relax a contract or hide a failing test.
 4. **Verify once against the named acceptance.** Run the specified focused
    checks after the change and rerun an affected check only when needed to
-   establish that a relevant fix worked. Run ruff check on changed Python files.
+   establish that a relevant fix worked. A focused red baseline is useful for
+   a defect; do not run an entire named suite just to establish the red.
+   Run ruff check on changed Python files. After a passing run, formatting,
+   comment or progress-note edits do not require another test run.
    Each acceptance item needs a specific assertion or explicit observed
    measurement. A regression must distinguish the broken behavior from the
    corrected behavior: for example nonzero subprocess exit with valid partial
@@ -85,17 +103,24 @@ Do not spawn subagents, start the next task, or revise the roadmap.
    the designated checkpoints. If an unexpected relevant failure cannot be
    resolved within scope, follow the blocker procedure instead of widening it.
 
-5. **Finish.** Once acceptance is satisfied, append a brief entry to
-   docs/progress.md: change, numbered acceptance items and their corresponding
-   test node names or measurement/log references; checks/exit status (include
-   counts, skips and elapsed time when available), deferred findings, DONE.
+5. **Finish.** Append one compact progress entry in docs/progress.md,
+   using this structure:
+   - Outcome: what changed (and why, if not obvious).
+   - Acceptance: one line per check with test node/measurement/log reference.
+   - Commands/results: actual exit, counts/skips, elapsed time where available.
+   - Deferred: observed symptom and location, if any. DONE or BLOCKED.
+   The diff and tests already document implementation detail; do not narrate
+   each function, repeat tracebacks, write a second test specification, or copy
+   the same explanation into docstrings, progress and commit messages. A log
+   reference is enough. Add technical explanation only where needed to
+   understand a non-obvious invariant or reviewer decision.
    Diagnostic tasks may explicitly report an observed red baseline as specified;
    this is not evidence that the underlying product behavior passes. Update
    architecture/README only if their existing statements would be incorrect.
    Give a short completion update and **commit immediately**, with subject
-   `TASK_<id>: <one outcome>` and a short body listing the acceptance checks
-   and result. One completed task per commit: never combine assignments into a
-   single commit or start the next task before committing the current one.
+   `TASK_<id>: <one outcome>` and a short body referencing the progress
+   entry and acceptance outcome (no duplicated report). One completed task per
+   commit: never combine assignments into a single commit or start the next task before committing the current one.
    Do not continue improving or checking a completed task. For a blocked task,
    record BLOCKED, commit the progress note (not a knowingly broken fix),
    preserve unfinished work separately, and wait for a reviewer; never mark it
@@ -115,13 +140,15 @@ was superseded by TASK_12b onward. TASK_PLAN.md defines the order. Do not read
 old task instructions as additional requirements, revise the roadmap yourself
 or implement future work. Record unrelated defects rather than solving them.
 
-The pilot TASK_17b–19 is complete. Next assignment is TASK_19b. Execute only
-the currently assigned task; if assigned the batch, advance through the active
+TASK_19b–22b2 are complete; the checkpoint remains BLOCKED at `14e1535`.
+Next assignment is TASK_22c-fix3. Complete fix3–fix7 and verify2, then TASK_23
+only if the checkpoint passes. Execute only the currently assigned task; if assigned the batch, advance through the active
 sequence in TASK_PLAN.md one verified commit at a time. Stop on a blocked task
 or at either human readiness gate (TASK_37c and TASK_37d); continue only after the required human evidence is recorded. Both must pass before assisted alignment.
 Preserve TASK_09–11 safety/document/audio behaviour and the picture contracts
-completed in TASK_12b–12n. The existing 18-versus-16 thread-budget failure
-belongs to TASK_22. Never overwrite or delete imported media, or overwrite an
+completed in TASK_12b–12n. TASK_22c-fix6 is specifically authorised to replace
+the historical 16-thread check with resource-growth evidence; never simply
+raise the limit. The original SIGSEGV's exact native stack is not known. Never overwrite or delete imported media, or overwrite an
 existing output without explicit consent. Use disposable synthetic fixtures.
 
 ## Proposed technical defaults (change only with rationale)

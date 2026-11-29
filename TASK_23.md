@@ -1,6 +1,6 @@
 # TASK_23 — Make render progress monotonic until publication
 
-Prerequisite: TASK_22c. Scope: exporter progress accounting only.
+Prerequisite: TASK_22c-verify2 (green). Scope: exporter progress accounting only.
 
 ## Change
 

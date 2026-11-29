@@ -10,9 +10,16 @@ and evidence-linked acceptance are mandatory. The new suffixes are ordered
 by the list below, not numeric sorting. Earlier completed task files are
 historical specifications and do not impose new obligations.
 
-Start at TASK_19b (small corrections to known pilot findings). Group B's
-lifecycle checkpoint is TASK_22c; Group D's CI and final verification belong
-to TASK_35b and TASK_37 respectively. Diagnostic tasks may explicitly report
+Start at **TASK_22c-fix3**. At commit `14e1535` the agent had completed
+TASK_19b–22b2 and attempted the TASK_22c checkpoint twice. Historical
+follow-ups 22c-fix1 (`19f79f6`, test-double interface) and 22c-fix2
+(`56d49fd`, idle import pool) are retained; 22c-verify (`14e1535`) is
+BLOCKED (24 successful subprocesses; 1223 tests and ruff green; 18 OS
+threads vs 16). Do not reopen that work or rerun the old checkpoint.
+The reviewer confirmed real deferred-deletion bugs and authorised a
+resource-growth criterion, superseding the old absolute count. Complete
+fix3–fix7 and then verify2 before TASK_23. Group D's CI and final
+verification belong to TASK_35b and TASK_37 respectively. Diagnostic tasks may explicitly report
 red baseline measurements; do not weaken contracts. Stop on BLOCKED for
 reviewer decision. The tracker is the commit log and docs/progress.md;
 do not revise this plan as tasks finish.
@@ -21,7 +28,7 @@ do not revise this plan as tasks finish.
 |---|---|---|---|
 | A | Unfinished TASK_12 (complete) | 12b–12n | Truthful picture and source navigation |
 | B (complete pilot) | Former TASK_13 | 13–17, 17b, 17b2, 17c, 18, 18b, 19 | Bounded media primitives and individual jobs |
-| B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
+| B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c (attempted), 22c-fix3, 22c-fix4, 22c-fix5, 22c-fix6, 22c-fix7, 22c-verify2, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
 | C | Former TASK_14 | 24, 24a, 24b, 25, 25b, 26, 26b, 27, 28, 28a, 28b, 28b2, 28c, 28d, 29, 29b, 30, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
 | D | Former TASK_15 | 33, 34, 34b, 35, 35b, 36, 36b, 36c, 37, 37b, 37c, 37d | Small orchestration seam, stale-safe edit proposals, recovery, successful full-film mix and human approval |
 
@@ -101,7 +108,7 @@ substitute. No matching or alignment assistance until both gates pass.
 - [TASK_18b.md](TASK_18b.md) — Relink without blocking the window
 - [TASK_19.md](TASK_19.md) — Extract selected-stream preview off the GUI thread (pilot complete)
 
-**Active remainder (start here):**
+**Historical assignments (complete through 22b2; 22c attempted):**
 
 ### B — Remaining media jobs and lifecycle
 
@@ -127,7 +134,16 @@ substitute. No matching or alignment assistance until both gates pass.
 - [TASK_22a7.md](TASK_22a7.md) — Give ClipDecorations an explicit stop/join contract
 - [TASK_22b.md](TASK_22b.md) — Assemble nonblocking window shutdown
 - [TASK_22b2.md](TASK_22b2.md) — Exercise window close against real owner wiring
-- [TASK_22c.md](TASK_22c.md) — Prove repeated shutdown exits cleanly
+- [TASK_22c.md](TASK_22c.md) — Original checkpoint (attempted; see 7ed1e76 and follow-ups; not to be re-executed)
+
+**Active remainder (start here):**
+
+- [TASK_22c-fix3.md](TASK_22c-fix3.md) — Actually destroy released test windows before QApplication
+- [TASK_22c-fix4.md](TASK_22c-fix4.md) — Destroy the actual application window before Qt exits
+- [TASK_22c-fix5.md](TASK_22c-fix5.md) — Make existing shutdown-check deletion evidence truthful
+- [TASK_22c-fix6.md](TASK_22c-fix6.md) — Test bounded resource growth rather than a fixed OS thread count
+- [TASK_22c-fix7.md](TASK_22c-fix7.md) — Remove the known still-mailbox test timing trap
+- [TASK_22c-verify2.md](TASK_22c-verify2.md) — Close the corrected lifecycle checkpoint
 - [TASK_23.md](TASK_23.md) — Make render progress monotonic until publication
 - [TASK_23b.md](TASK_23b.md) — Report truthful render progress in the window
 
@@ -178,8 +194,15 @@ substitute. No matching or alignment assistance until both gates pass.
 - The known thumbnail partial-success error, disabled Stop button, SourceViewer
   error signal and temporary extraction-directory ownership get independent
   corrections (19b–19e). Do not reopen completed pilot tasks.
-- The known red thread-budget check (18 vs 16) is retained at 22c; import
-  worker stop/join belongs to 22. Owner contracts precede window teardown.
+- The historical 18-vs-16 failure is not evidence of unbounded growth.
+  TASK_22c-fix6 explicitly supersedes that absolute thread-count assertion
+  with a comparative resource-growth check; preserve worker/child/queue
+  safety and all meaningful render/persistence checks. Never pass by
+  simply raising the old limit. The 22c-verify2 checkpoint is mandatory.
+- Reviewer reproduced the earlier test-double teardown abort (SIGABRT);
+  the specific Fedora SIGSEGV stack is still unknown. Fix3–5 prove actual
+  Qt object destruction. Record real signal and native trace if another
+  crash occurs, not just the pytest summary.
 - Later optimisations depend on measured baselines; if already bounded or not
   a measured bottleneck, retain the behavior and provide the named evidence.
   Refusal of an expensive workload is explicitly allowed where accurate,
