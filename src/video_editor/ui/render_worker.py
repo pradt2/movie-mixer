@@ -308,6 +308,13 @@ class PreviewController(QObject):
     What a dropped render wrote is removed with it, and only that: ``PreviewCache.discard``
     refuses a path this cache did not create, and the newest request's own destination is
     never touched.
+
+    Shutdown is the same pair its owner was given for imports (TASK_22) and exports
+    (TASK_22a1): :meth:`request_stop` is one-way and never waits, and :meth:`join` waits on
+    the calling thread and answers ``True`` only once the render thread this controller
+    started has actually ended, which is also the child half of that answer - the TASK_13
+    runner terminates and reaps every FFmpeg child before ``render()`` returns.  A timeout
+    answers ``False`` and keeps everything that is still live, so the owner may ask again.
     """
 
     progress = Signal(int, float)  # generation, 0.0..1.0
@@ -317,12 +324,19 @@ class PreviewController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        #: guards which render is live, the one waiting request and the one-way shutdown
+        #: flag, so a stop request can never be raced by a submission that starts a thread
+        #: anyway, and can never miss a request that was queued a moment earlier
+        self._guard = threading.Lock()
         self._thread: RenderThread | None = None
         self._worker: RenderWorker | None = None
         #: the newest request that has not started yet; replaced, never appended to, so
         #: rapid requesting leaves one render and not one per click
         self._waiting: tuple[int, PreviewJob] | None = None
         self._generation = 0
+        #: set once by :meth:`request_stop`: nothing further is accepted, no thread starts,
+        #: and an answer that would hand something over is no longer wanted
+        self._stopping = False
 
     def __del__(self) -> None:  # pragma: no cover - shutdown guard
         thread = getattr(self, "_thread", None)
@@ -335,34 +349,61 @@ class PreviewController(QObject):
 
     @property
     def running(self) -> bool:
-        return self._thread is not None
+        with self._guard:
+            return self._thread is not None
 
     @property
     def pending(self) -> bool:
         """True while a request is waiting for the render in flight to end."""
-        return self._waiting is not None
+        with self._guard:
+            return self._waiting is not None
+
+    @property
+    def stopping(self) -> bool:
+        """True once this controller has been asked to stop for good (TASK_22a2)."""
+        with self._guard:
+            return self._stopping
 
     @property
     def generation(self) -> int:
         """Identifies the request the viewer should accept results for."""
-        return self._generation
+        with self._guard:
+            return self._generation
 
     def start(self, job: PreviewJob) -> int:
-        """Render *job*: anything running is stopped, anything waiting is replaced."""
-        self._generation += 1
-        generation = self._generation
-        if self._thread is not None:
-            # superseded: this job takes the waiting slot and the pass in flight is
-            # stopped.  Its thread has to end before this one starts, so a second FFmpeg
-            # never joins the first, and the window thread does not wait for the render
-            # that is being given up on.
-            self._waiting = (generation, job)
-            self.cancel()
+        """Render *job*: anything running is stopped, anything waiting is replaced.
+
+        A controller that has been asked to stop refuses the request **before** anything is
+        built - no worker, no thread, no signal - and hands back ``0``, which is never a
+        request identity (the first accepted request of a controller is ``1``), so it names
+        nothing its caller could wait for.  Refusing leaves :attr:`generation` alone: the
+        request that is still winding down keeps the identity its one terminal notification
+        depends on, which a phantom number here would have taken away from it.
+        """
+        with self._guard:
+            if self._stopping:
+                return 0
+            self._generation += 1
+            generation = self._generation
+            if self._thread is not None:
+                # superseded: this job takes the waiting slot and the pass in flight is
+                # stopped.  Its thread has to end before this one starts, so a second FFmpeg
+                # never joins the first, and the window thread does not wait for the render
+                # that is being given up on.
+                self._waiting = (generation, job)
+                self._worker.cancel()  # the token only: no callback, safe under the guard
+                return generation
+            self._begin(generation, job)
             return generation
-        self._begin(generation, job)
-        return generation
 
     def _begin(self, generation: int, job: PreviewJob) -> None:
+        """Start the render.
+
+        Called with :attr:`_guard` held, by :meth:`start` and by :meth:`_start_waiting`, so
+        the thread is started in the same critical section that records it: a stop request
+        either finds this job and sets its token, or refuses it - never a thread its owner
+        does not know about.
+        """
         worker = RenderWorker(job.request)
         thread = RenderThread(worker, self)
         # explicit lambdas: PySide loses the argument tuple when a signal object is passed
@@ -387,39 +428,61 @@ class PreviewController(QObject):
         thread.start()
 
     def _deliver_progress(self, generation: int, value: float) -> None:
-        if generation == self._generation:
+        if generation == self._generation and not self._stopping:
             self.progress.emit(generation, value)
 
     def _deliver_finished(self, generation: int, job: PreviewJob, result: object) -> None:
-        if generation != self._generation:
-            # superseded: this answer will never be taken, so neither should the file it
-            # published be left in the cache looking like a preview of this composition
-            self._discard_output(job, getattr(result, "path", None))
+        if generation != self._generation or self._stopping:
+            # superseded, or this controller is going away: this answer will never be taken,
+            # so neither should the file it published be left in the cache looking like a
+            # preview of this composition
+            self._discard_output(job.request, getattr(result, "path", None))
             return
         self.finished.emit(generation, result)
 
     def _deliver_failed(self, generation: int, message: str) -> None:
-        if generation == self._generation:
+        if generation == self._generation and not self._stopping:
             self.failed.emit(generation, message)
 
     def _deliver_cancelled(self, generation: int) -> None:
+        # the one notification the public API promises for a render this controller accepted
+        # and then stopped: it lands whether or not the controller has since been asked to
+        # shut down, and it lands exactly once, because this is the only place it is emitted
         if generation == self._generation:
             self.cancelled.emit(generation)
 
-    def _discard_output(self, job: PreviewJob, path: object) -> None:
+    def _discard_output(self, request: RenderRequest, path: object) -> None:
         """Remove the output of a render nobody will take, if this cache owns it."""
-        cache = job.request.cache
+        cache = request.cache
         if cache is None or not isinstance(path, Path):
             return
-        waiting = self._waiting[1] if self._waiting is not None else None
+        with self._guard:
+            waiting = self._waiting[1] if self._waiting is not None else None
         if waiting is not None and Path(waiting.request.destination) == Path(path):
             return  # the newest request's own output: it is still wanted
         cache.discard(Path(path))
 
+    def _release_output(self, request: RenderRequest) -> None:
+        """Remove what a dropped render had **already** written, if this cache owns it.
+
+        The stop reaches a render that may be past publication - publication is the
+        exporter's own last step and a stopped render that had already published leaves a
+        real file behind - and that file is output this application made inside its own
+        cache.  ``PreviewCache.discard`` is the whole ownership rule here: it refuses a path
+        this cache did not create, so a caller's destination and a user's export beside the
+        cache survive, and a render that had not published yet has nothing to remove.
+        """
+        cache = request.cache
+        if cache is None:
+            return
+        cache.discard(Path(request.destination))
+
     def cancel(self) -> None:
         """Ask the running preview to stop (obsolete request, or window closing)."""
-        if self._worker is not None:
-            self._worker.cancel()
+        with self._guard:
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
 
     def invalidate(self) -> None:
         """Refuse the waiting request and stop the render in flight; nothing more is wanted.
@@ -433,14 +496,100 @@ class PreviewController(QObject):
         this generation is still the current one, so the window refuses that answer by
         identity (TASK_21), and a stopped render publishes nothing in the first place.
         """
-        self._waiting = None
-        self.cancel()
+        with self._guard:
+            self._waiting = None
+            worker = self._worker
+        if worker is not None:
+            worker.cancel()
+
+    def request_stop(self) -> None:
+        """Ask this controller to stop for good.  Idempotent, and it never waits.
+
+        From this instant :meth:`start` refuses every request (no job, no worker, no thread
+        and no signal), the request in the waiting slot is refused and never starts, and the
+        render that is live is asked to stop through the very ``threading.Event``
+        :meth:`cancel` uses - the token the exporter already honours before each child,
+        inside each wait and again before publication, so setting it terminates FFmpeg
+        instead of merely ignoring it, and no outcome is invented here.  Flag, waiting slot
+        and token change in one critical section, so a request can never be handed a thread
+        after this one was made.
+
+        What the stop drops is also what it releases.  :attr:`generation` is deliberately
+        left alone, so the render that is still winding down keeps the identity its one
+        ``cancelled`` notification depends on and that notification still arrives, while an
+        answer whose job is to **hand something over** - a rendered file, a failure, a
+        progress line - is not wanted by a controller that is going away.  The file such a
+        render had already published is released at once, here; one it publishes afterwards
+        is released when its refused answer would have been delivered.  Only output this
+        cache owns is ever released, and never the destination of a request that is still
+        wanted, so a preview another owner is holding and playing survives.  The request
+        that was waiting has nothing to release: it never started, so it wrote nothing.
+
+        It deliberately does not wait for a render that is still winding down;
+        :meth:`join` is how the owner waits, and how it learns whether the wait succeeded.
+        """
+        with self._guard:
+            self._stopping = True
+            self._waiting = None  # it never starts, so it never wrote anything
+            worker = self._worker
+            if worker is not None:
+                worker.cancel()
+        if worker is not None:
+            self._release_output(worker.request)
+
+    def join(self, timeout_ms: int) -> bool:
+        """Wait for the preview render to end.  True only when this controller owns nothing.
+
+        Implies :meth:`request_stop`, so a join is always a wait for a controller that is
+        shutting down.  The wait is a plain ``QThread.wait`` on the calling thread: no
+        ``processEvents`` loop, no Qt object destroyed, and nothing dependent on GUI event
+        delivery.
+
+        ``True`` means the render thread this controller started has exited, and that is also
+        the child half of the contract: the subprocess runner terminates and reaps every child
+        **before** ``render()`` returns (TASK_13/TASK_16), so a thread that has ended owns no
+        FFmpeg process, and the controller lets go of both.  ``False`` means *timeout_ms*
+        passed with the render still running: the thread, the worker and the child it owns are
+        kept exactly as they were, so the owner may ask again - a running ``QThread`` is never
+        simply let go of.
+
+        The job's terminal signal is queued like every other signal from that thread: a join
+        proves the work stopped, it does not deliver that signal, and nothing it waits for
+        depends on the delivery having happened.  A ``timeout_ms`` that is not a non-negative
+        ``int`` is refused with ``ValueError`` before anything is asked to stop.
+        """
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
+            message = f"timeout_ms must be a non-negative millisecond count, got {timeout_ms!r}"
+            raise ValueError(message)
+        self.request_stop()
+        with self._guard:
+            thread = self._thread
+        if thread is None:
+            return True  # nothing was owned, or an earlier join already waited for it
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while thread.isRunning():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False  # still rendering: thread, worker and its child are kept
+            if not thread.wait(max(1, int(remaining * 1000))):
+                continue  # re-read the clock and whether the thread is still there
+        with self._guard:
+            if self._thread is thread:
+                self._thread = None
+                self._worker = None
+        return True
 
     def stop(self) -> None:
-        """Cancel and wait, so no FFmpeg process outlives the window."""
-        self._waiting = None
-        self.cancel()
-        self._settle(10_000)
+        """Cancel, refuse anything further and wait, so no FFmpeg process outlives the window.
+
+        The call ``MainWindow.closeEvent`` still makes, kept working while its owner is
+        rewired (TASK_22b): it is now :meth:`request_stop` followed by :meth:`join`, so it
+        also refuses the waiting request and releases the output the render it stopped had
+        already written.  Unlike the wait it replaces, a wait that times out keeps the live
+        thread and its job rather than letting go of a running ``QThread``.
+        """
+        self.request_stop()
+        self.join(10_000)
 
     def wait_finished(self, timeout_ms: int = 30_000) -> bool:
         """Wait and deliver queued signals (tests and shutdown only)."""
@@ -452,31 +601,22 @@ class PreviewController(QObject):
             _pump_events()
         return not self.running
 
-    def _settle(self, timeout_ms: int) -> None:
-        """Wait for a cancelled render to actually stop (blocks briefly by design).
-
-        Only on shutdown: two FFmpeg renders at once would compete for CPU and could
-        interleave writes, and nothing may still be encoding when the window goes away.
-        """
-        thread = self._thread
-        if thread is not None and thread.isRunning():
-            thread.wait(timeout_ms)
-        self._thread = None
-        self._worker = None
-
     def _start_waiting(self) -> None:
         """The render in flight has ended; the newest waiting request takes its place.
 
         The request's identity is checked **again here**, before anything is decoded: a
         request that stopped belonging while it sat in the slot — dropped by
-        :meth:`invalidate`, or overtaken by a newer one that replaced the slot — is never
-        started, so nobody's abandoned range is ever rendered.
+        :meth:`invalidate` or by :meth:`request_stop`, or overtaken by a newer one that
+        replaced the slot — is never started, so nobody's abandoned range is ever rendered.
+        Once the controller is stopping nothing starts at all: whatever is in the slot
+        belongs to an owner that has gone away.
         """
-        self._thread = None
-        self._worker = None
-        waiting, self._waiting = self._waiting, None
-        if waiting is not None and waiting[0] == self._generation:
-            self._begin(*waiting)
+        with self._guard:
+            self._thread = None
+            self._worker = None
+            waiting, self._waiting = self._waiting, None
+            if waiting is not None and waiting[0] == self._generation and not self._stopping:
+                self._begin(*waiting)
 
 
 # ------------------------------------------------------- still-frame inspection

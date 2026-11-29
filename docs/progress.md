@@ -4985,6 +4985,185 @@ DONE
 
 ---
 
+## TASK_22a2 — Give PreviewController an explicit stop/join contract — DONE
+
+**Single outcome.** `ui/render_worker.py::PreviewController` now answers the same shutdown
+pair its owner was given for imports (TASK_22) and exports (TASK_22a1), and it still never
+destroys a running `QThread`. `request_stop() -> None` is idempotent, never waits, and is
+one-way: from that instant `start()` refuses every request **before** anything is built (no
+job, no worker, no thread, no signal), the request in the waiting slot is refused and never
+starts, and the render that is live is asked to stop through the very `threading.Event`
+`cancel()` already uses — the token the exporter honours before each child, inside each wait
+and again before publication, so setting it terminates FFmpeg rather than merely ignoring it,
+and no outcome is invented here. Flag, waiting slot and token change in one critical section
+(one `threading.Lock` now guards which render is live, the one waiting request and the
+one-way flag, exactly as in `RenderController`), so a request can never be handed a thread
+after the stop was made, and `_start_waiting` starts nothing once stopping.
+`join(timeout_ms: int) -> bool` implies that request and then plain-`QThread.wait`s the thread
+this controller started — no `processEvents` loop, no Qt object destroyed, nothing dependent
+on GUI event delivery — and answers `True` only once that thread has exited, which is also the
+child half of the contract: the TASK_13 runner terminates and reaps every child *before*
+`render()` returns, so a thread that has ended owns no FFmpeg process; only then does the
+controller let go of thread and worker. A timeout answers `False` and keeps the thread, worker
+and child exactly as they were, so the owner may ask again. A non-integer, boolean or negative
+`timeout_ms` is refused with `ValueError` before anything is asked to stop.
+
+What the stop drops is also what it releases. `generation` is deliberately left alone — the
+render still winding down keeps the identity its one `cancelled` notification depends on, and
+TASK_21's result gating is untouched — while an answer whose job is to *hand something over*
+(a rendered file, a failure, a progress line) is refused once the controller is going away, and
+the file such a render had published is released: at once by `request_stop()` if publication
+had already happened, otherwise when the refused answer would have been delivered. Only output
+the request's own `PreviewCache` owns is ever released (`PreviewCache.discard` refuses a path
+it did not create), the newest accepted request's destination is still never touched, and the
+dropped waiting request has nothing to release because it never started and so wrote nothing.
+
+**Owner API recorded for TASK_22b** (no owner was changed here): `request_stop()` and
+`join(timeout_ms)`; `stopping` tells an owner whether anything will still be accepted. A
+submission refused after the stop returns **`0`**, which is never a request identity (the
+first accepted request of a controller is `1`), and a refusal leaves `generation` alone so it
+cannot silently invalidate the request that is still winding down. `join` proves the work
+stopped; it does **not** deliver the job's queued terminal signal — an owner that wants the
+answer still needs its event loop, and `join` never waits for that. Notification contract:
+the render the stop cancels still gets exactly one `cancelled` (its only emission point), and
+a submission that was refused or dropped gets none. Untouched and still used by the existing
+callers: `start` (supersede into the one waiting slot), `cancel` (the user's "stop this
+preview", leaves the controller able to take another — `ui/main_window.py:1487`, `:2400`),
+`invalidate` (`ui/main_window.py:2542`), `running`, `pending`, `generation`, `wait_finished`,
+and `stop()` — which is now `request_stop()` + `join(10_000)` and therefore one-way, so
+`MainWindow.closeEvent`'s `preview_controller.stop()` (`ui/main_window.py:3287`) keeps working
+and now also releases the dropped render's owned output; the private `_settle` it used, which
+let go of a thread that had not stopped, is gone. `StillController`, `SourceStepController`,
+`RenderController` and `RenderWorker`/`RenderThread` are untouched (22a1, 22a3, 22a4).
+
+**Observation.** Before the change an owner had no way to stop this controller for good:
+`cancel()` only set one render's token and left `start()` accepting another, `invalidate()`
+emptied the mailbox but kept the controller open, and the only waits were `wait_finished()`
+(an event-pumping loop, not a shutdown join) and `stop()` → `_settle`, which cleared
+`_thread`/`_worker` **even when the wait timed out**, abandoning a running `QThread` and
+saying nothing about whether the render stopped. Red baseline for the new file, measured on
+the pre-change tree: **9 failed / 23 passed / 5 errors in 25.13 s** — every one of the nine
+new checks was red, each at its first call into the missing contract (`request_stop`, `join`
+or `stopping`), the observed form being
+`AttributeError: 'PreviewController' object has no attribute 'request_stop'` (quoted from the
+real-child check) and `... has no attribute 'join'` (quoted from the old-`stop()` check, which
+failed after `stop()` had already returned); the five errors come from
+this file's own `at_gate` teardown, which calls that missing `request_stop`, and from the
+child/thread guard reporting what the red checks had just left behind.
+`tests/test_preview_generation.py`'s 23 checks all passed there and none of its expectations
+needed adapting.
+
+**Change.** `PreviewController` in `ui/render_worker.py` only: the `_guard` lock, the
+`_stopping` flag and the `stopping` property, the refusal in `start` (returning `0`), the two
+new methods, the `_release_output` helper, the stopping checks in the four `_deliver_*` gates
+and in `_start_waiting`, `_discard_output` taking the request (and reading the waiting slot
+under the guard), `stop()` expressed as the pair, `_settle` removed, and the docstrings. No
+cancellation token, generation rule, signal or publication rule was altered — the stop reuses
+`RenderWorker.cancel()`, so pre-publication cancellation, old-destination protection and "no
+late success after cancellation" stay the exporter's own gates (TASK_16). No child registry
+was added: the runner already owns each child and reaps it before returning.
+`docs/architecture.md` needed no correction (its "`wait_finished()` pumps the event loop for
+shutdown/test use" is still true of that method, and it makes no statement about the preview
+controller's shutdown). Tests: **new** `tests/test_preview_stop.py` (+9 checks), reusing
+`tests/test_preview_generation.py`'s `_GatedRender`, `_await_render` and `_stub_job` and
+`tests/test_render_cancellation.py`'s `FakeTools`, `request_for`, `live_children`,
+`live_runner_threads`, `assert_reaped` and `staging_files` rather than adding a second harness.
+
+**Acceptance and evidence.**
+1. *Barrier-controlled blocked worker: `request_stop()` returns without waiting, a new
+   submission is rejected, active cancellation is observed, a short `join()` reports `False`
+   and the worker remains owned* —
+   `test_request_stop_never_waits_and_a_short_join_reports_false`: the render is held inside
+   the gated fake at an event only this file opens; `request_stop()` returned in **< 1 s**
+   while that gate was still closed (`gate.calls[0].gate.is_set()` false) and
+   `owned.isRunning()` was still true (the gate would be held for up to 60 s, so no waiting
+   implementation can pass this bound), the token that live call was handed was set
+   (`calls[0].token.is_set()`), `start()` then returned `0` with `len(gate.calls) == 1` (no
+   second render) and `controller.generation` unchanged (the refusal does not re-number the
+   live request), and `join(200)` returned `False` with `controller.running` still `True`, the
+   owned `QThread` still running, the gated call's `returned` event unset, and nothing
+   delivered (`notes == []`);
+   `test_a_controller_that_never_rendered_joins_at_once_and_stays_shut` (two `request_stop()`
+   calls are idempotent, `join(0) is True` with nothing ever started, a later `start()` is
+   refused with no render call, `join(0)` is `True` again and `threading.enumerate()` is
+   byte-for-byte the same list as before);
+   `test_join_refuses_an_unusable_timeout_before_it_stops_anything` (`-1`, `True`, `False`,
+   `1.5`, `"1000"` and `None` each raise `ValueError` and leave `stopping` false, so the next
+   `start()` is accepted and a following stop sets that render's token).
+2. *Release the barrier: `join()` returns `True`, no owned child/thread remains, repeated
+   stop/join is safe; accepted active/pending jobs get at most one terminal notification, with
+   exactly one where the public API promises it* —
+   `test_join_after_the_barrier_is_true_and_the_job_answers_exactly_once`: `join(200)` is
+   `False` while the barrier holds the worker, the gate opens, `join(30_000) is True`, then
+   `request_stop()` twice and `join(0) is True` twice; `owned.isRunning()` is false on the
+   retained `QThread`, `live_runner_threads() == []` and `live_children() == set()`; `notes`
+   was **still empty** after the `True` join (join delivered nothing itself), and after 5
+   `processEvents()` pumps exactly `[("cancelled", generation)]` — one terminal notification,
+   no `finished`, no `failed`, no second `cancelled`; nothing was published.
+   `test_a_stopped_controller_terminates_and_reaps_the_real_child_it_owns` measures the same
+   against a **real** hanging fake encoder driven by the real exporter: the child's own
+   reported pid answers `os.kill` while the render runs, `join(30_000)` is `True`, and that pid
+   then answers `ProcessLookupError` (terminated **and** reaped, not a zombie), with
+   `/proc/self/task/*/children` empty and no `process-runner-*` thread left; the thread is not
+   running, `join(0)` is still `True`, no destination file and no `*.partial.*` temporary of
+   the cache's exist, and exactly one `cancelled` is delivered.
+   `test_a_dropped_pending_request_and_a_refusal_answer_nothing` pins the "at most one" half:
+   a request that had taken the waiting slot is cleared by the stop (`pending` false) and never
+   starts — `gate.names() == ["preview.mp4"]`, no file for its destination — and the submission
+   made after the stop is refused with `0` and no render call; after the barrier opens and
+   `join(30_000)` is `True`, **nothing at all** is delivered (`notes == []`), because the render
+   that was live had been superseded by the waiting request and TASK_21's identity gating,
+   which the stop leaves working, drops that answer.
+   *Clear pending, cancel active, release only owned output* —
+   `test_a_stopped_controller_releases_its_dropped_output_and_keeps_everything_else`: render A
+   is published, answered and accepted (the preview its owner holds and plays, still registered
+   in the cache); render B, already past publication when the stop reaches it
+   (`honours_token = False`, the honest race TASK_21 gates), is the dropped one. `request_stop()`
+   removes B's file and its cache entry at once, before any event delivery, while A's file is
+   byte-identical and still registered, and `my-export.mp4` in the same cache directory keeps
+   its bytes with `cache.owns(...) is False` and `cache.discard(...) is False`; `join(30_000)`
+   is then `True` and pumping delivers still only A's one `finished`.
+   `test_a_stopped_controller_lets_a_file_it_never_own_outlive_the_stop`: a published output
+   with no cache recorded keeps its bytes at the stop, after the `True` join and after the
+   refused answer is finally delivered, and leaves no temporary behind.
+   `test_the_ordinary_stop_call_still_ends_the_render_it_is_handed` covers the old caller:
+   `stop()` ends the render thread, `join(0)` is `True`, and the controller afterwards refuses
+   work (`start()` → `0`) and delivers exactly one `cancelled`.
+
+**Checks.** Red baseline before any source edit —
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_preview_stop.py tests/test_preview_generation.py`
+→ **9 failed / 23 passed / 0 skipped / 5 errors in 25.13 s** (counts and reasons above). After
+the change the same command → **32 passed / 0 failed / 0 skipped in 25.73 s**; it was run twice
+more, once after an edit to the **new test file only** (an unused import and an unused helper
+argument removed for ruff) → **32 passed / 0 failed / 0 skipped in 25.01 s**, and once on the
+tree as committed (after a docstring reformat of `_begin`) → **32 passed / 0 failed / 0 skipped
+in 25.73 s, exit 0**. No other test file, no full suite, no extra suite, no desktop script, no
+mutation runs. `.venv/bin/python -m ruff check src/video_editor/ui/render_worker.py
+tests/test_preview_stop.py` → All checks passed (exit 0). Environment: `.venv/bin/python`
+3.14.10, pytest 9.2.0, ruff 0.17.6, `QT_QPA_PLATFORM=offscreen`; ffmpeg/ffprobe 8.1.3 on `PATH`
+were present and nothing was skipped — the real-exporter check drives the `sys.executable` fake
+tools of `tests/test_render_cancellation.py`, and the remaining checks use the gated fake
+render. `QThread`'s thread is a native Qt thread and never appears in `threading.enumerate()`,
+which is why thread liveness is asserted with `QThread.isRunning()` on the object the fixture
+keeps while `threading.enumerate()` carries the runner-thread claim. The 18-vs-16
+`scripts/long_project_check.py` thread budget was **not** run (TASK_22c), and none of this is a
+claim about a real window closing.
+
+**Deferred findings (recorded, not investigated or fixed).**
+1. No owner calls the new pair yet: `ui/main_window.py:3287` still shuts the preview down with
+   `preview_controller.stop()`, whose `join` answer nobody reads, and nothing in `src/` calls
+   `PreviewController.request_stop`/`join`. Belongs to TASK_22b (owner wiring) and TASK_22c;
+   this task's brief forbids touching owners.
+2. `MainWindow._shutdown_preview` keeps closing after that `stop()` whether or not its 10 s
+   wait timed out, and then runs `preview_cache.close()`/`prune_orphans()`
+   (`ui/main_window.py:3294-3295`): a render still live at that point could still publish into
+   a directory the window has just freed. Observed from reading the sequence, not reproduced;
+   the owner-side ordering belongs to TASK_22b/22c.
+
+DONE
+
+---
+
 ## Outstanding environment checks
 
 - **Group A (TASK_12b–12n) is complete; TASK_12 as such remains unaccepted.** The picture
