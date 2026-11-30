@@ -7280,3 +7280,41 @@ BLOCKED
     -> exit 0.
   - `ruff check tests/test_still_mailbox.py` -> All checks passed!, exit 0.
 - Deferred: none.
+
+## TASK_22c-verify2 — Close the corrected lifecycle checkpoint — DONE
+
+Verification-only re-run after fix3–fix7, starting from clean `78b4b64`. No product or
+test file was changed in this task.
+
+- Shutdown checkpoint:
+  - `PYTHONFAULTHANDLER=1 PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/shutdown_check.py`
+    -> exit 0, `/tmp/opencode/m22e-verify2/shutdown.log`.
+  - 24 independent processes; exit codes all 0; 0 timeouts, signals, crash-text hits,
+    orphans, children at exit, or running-QThread-destruction reports.
+  - All nine scenarios were represented. 12 delete-mode iterations report
+    `window_destroyed=true`; their note is "explicit DeferredDelete delivered and actual
+    C++ destruction checked". 12 exit-mode iterations report `window_destroyed=null` and
+    are labelled "stopped owners retained for interpreter shutdown; no actual deletion
+    claimed".
+- Long-project resource checkpoint:
+  - `PYTHONFAULTHANDLER=1 PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/long_project_check.py`
+    -> exit 0, `/tmp/opencode/m22e-verify2/long_project.log`, `OK: 0 failed check(s)`.
+  - Long: 843 clips, active pending peak 4, child peak 2, active OS-thread peak 20,
+    settled 16 OS threads and 0 children.
+  - Small: 30 clips, active pending peak 4, child peak 1, active OS-thread peak 18,
+    settled 16 OS threads and 0 children.
+  - Growth is 2 OS threads, allowance is 2 (one child difference × two subprocess reader
+    threads). Historical absolute 16 reading remains telemetry, not a gate.
+- Full suite:
+  - `PYTHONFAULTHANDLER=1 PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q`
+    -> exit 0, `1226 passed in 735.54s (0:12:15)`, 0 failed/errors/skipped. No crash or
+    post-summary teardown abort was observed.
+- Ruff:
+  - `PYTHONFAULTHANDLER=1 timeout 600 .venv/bin/python -m ruff check .`
+    -> exit 0, "All checks passed!".
+- Environment observed: Python 3.14.10, offscreen Qt platform, ffmpeg/ffprobe 8.1.3; the
+  project environment reports PySide6 6.12.0 and pytest 9.2.0.
+- No native SIGSEGV occurred during this checkpoint, so no faulthandler traceback or
+  native backtrace was produced. The historical crash is not claimed to be causally
+  explained; this run proves the corrected lifecycle checks pass. The checkpoint is now
+  green.
