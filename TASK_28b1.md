@@ -1,28 +1,36 @@
 # TASK_28b1 — Reuse prepared audio across chunks of one render job
 
-Prerequisite: TASK_28b. Scope: render/exporter.py chunk path and narrow graph
-input wiring for prepared audio; no independent preview or cross-job cache.
+Prerequisite: TASK_28b-read. Scope: exporter.py chunk path; no shared cache or UI.
 
 ## Change
 
-If 28b took the no-change route, carry its evidence forward and finish
-without unused plumbing. Otherwise prepare at most one contiguous processed
-slice for each clip that would otherwise be processed repeatedly across
-pieces. Keep paths in the render job's existing owned-file cleanup list
-before writing, and the same cancellation token. Feed relevant exact
-sample subranges from that slice into 27b's track assembly, without
-reapplying clip processing. Normal single-pass rendering remains unchanged.
-Record slice disk cost for TASK_30a; no new storage policy here.
+Use the existing chunk candidate ranges and their replanned AudioItems.
+For each clip appearing in multiple pieces prepare one prefix of length
+max(pre_samples + samples) over those pieces, not necessarily the whole
+clip. Reuse 28b/28b-read and pass the descriptor map to each piece. No
+preparation for clips appearing just once or ordinary single-pass jobs.
+
+Use the render job's owned paths and same cancellation token. Preflight
+the exact additional PCM bytes with the existing check_temp_space estimate
+and reserve before writing (one optional extra-byte argument is enough);
+the fuller staging/disk policy remains TASK_30a/30b. Register every owned
+partial/output before writing and remove on success, failure or cancel.
+Keep existing source/destination checks, final validation and progress
+contract. Capture the observed identity of a prepared source and compare
+it at the final pre-publication check, even if no recorded identity was
+supplied. Preparation must not emit job completion.
 
 ## Acceptance
 
-- One real forced-chunk case with a crossing retimed clip matches the
-  contiguous reference from 28 in count, fade placement and measured
-  tolerance. Assert actual preparation count (once for a reused clip)
-  rather than only elapsed time. Use a lossy source case if supported
-  by the measured 28 tolerance; unresolved fidelity is BLOCKED.
-- Reuse existing cancellation fixture at preparation or later piece:
-  owned slices and intermediates removed, original source/destination
-  unchanged. Measure repeated work, disk and time against 28a.
+- Extend test_audio_slice_reuse with one actual forced-chunk exporter job
+  crossing a retimed lossy clip. Count actual preparation calls (once);
+  assert exact sample count and decoded PCM equivalence to a contiguous
+  reference using the same existing lossless intermediate preset (PCM16
+  both paths; the prepared float precision itself was tested in 28b/read).
+  Do not change chunk codecs to run this test. Record slice bytes,
+  preparation count and elapsed time from this case. No --late rerun.
+- Reuse a cancellation test: cancel after a prepared slice exists,
+  assert owned pieces/slices gone, destination/source unchanged.
+  An insufficient space case refuses before preparation.
 
-Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_audio_slice_reuse.py tests/test_render_cancellation.py` and lint changed Python. Run `PYTHONPATH=src python scripts/diagnostics/audio_ranges.py --late` once after integration, not in the no-change case. Record evidence and commit.
+Run only `PYTHONPATH=src python -m pytest -q tests/test_audio_slice_reuse.py tests/test_render_cancellation.py tests/test_render_exporter.py::test_chunked_render_refuses_when_the_disk_is_full` and lint changed Python. Commit and stop.

@@ -7,7 +7,7 @@ disk checks/publication are TASK_30b.
 
 Extend the existing estimator using 30's measurements. Include exact
 frame/sample counts, dimensions, actual layout, simultaneously owned
-lossless pieces, prepared audio slices (if 28b1 uses them), final output
+lossless pieces, job-owned prepared audio prefixes from 28b1, final output
 and an explicit reserve. Distinguish staging and final-output budgets so
 30b can combine them if on the same filesystem, without double-counting.
 Label estimates that are not guaranteed bounds; do not assume compressed
@@ -21,7 +21,10 @@ existing consumer compatible until 30b wires the new accounting.
   existing estimate scaling test where possible.
 - Calculate (do not encode) a representative edited 120-minute 4K project.
   Report peak temporary and final storage separately and compare against
-  the available/agreed actual workstation budget. If no budget is known,
+  the available/agreed actual workstation budget. Report retained prepared
+  preview-cache capacity/occupancy separately; existing files already
+  reduce free space, while reservations for not-yet-written bytes count
+  as additional demand. If no budget is known,
   state that explicitly; if the known normal mix cannot fit, mark BLOCKED
   and request a bounded-staging strategy decision. Do not claim ordinary
   refusal makes the intended workflow ready.

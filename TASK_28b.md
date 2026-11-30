@@ -1,35 +1,45 @@
-# TASK_28b — Prepare one lossless processed audio clip for reuse
+# TASK_28b — Prepare a seekable, lossless processed audio prefix
 
-Prerequisite: TASK_28a. Scope: reusable clip-processing helper and its focused
-real-media test; no exporter chunk-loop or independent-preview changes yet.
+Prerequisite: TASK_28a-fix2.
+Scope: render/graph.py clip-processing seam, small render/prepared_audio.py
+helper and focused tests. No chunk loop, cache or UI.
+
+## Reviewer decision
+
+28/28a show sample-exact joins when the same clip-wide processing is
+recomputed, but range-local source seeking breaks lossy/retimed audio.
+Prepare the same stream once, then read its already-processed samples.
+Do not approximate or change the codec/tempo phase. Preserve the existing
+whole-clip context even if only a prefix is needed.
 
 ## Change
 
-First use the measured result from 28a. If it establishes that processing
-is already bounded and not repeated, record that evidence and finish with
-no implementation. Otherwise, use 27's clip-processing seam to produce one
-contiguous lossless processed clip slice on the output-sample axis.
-Preserve the complete clip's existing resampling, tempo, gain and fade
-context; do not rerun those operations on the resulting samples. Use
-lossless float PCM (or a measured equivalent preserving the existing
-numeric tolerance), a caller-provided job-owned path and the existing
-cancellable process runner. Ordinary cut offsets are sample indices.
+Use GraphBuilder._processed_clip_audio with range position/pre_samples
+zero and a requested prefix length N (0 < N <= clip_samples). Reuse
+its existing source cap, resampling, layout, tempo, gain and whole-clip
+fade counts, and final cut at N. Create one audio-only FFmpeg job using
+the existing cancellable runner, with its deadline based on prepared
+audio duration rather than the short requested preview; no video or
+second DSP chain.
 
-Do not introduce a slice cache, new mixer, lossy re-encode or a second
-processing implementation. If existing processing cannot safely be reused,
-or the measured joins show unresolved fidelity problems, record BLOCKED
-with evidence and request reviewer direction instead of inventing another
-algorithm.
+Use interleaved little-endian float32 PCM (f32le), with no container
+header. A small immutable descriptor records owned path, sample count
+per channel, output sample rate, canonical layout and channel count.
+The expected size is exactly N * channels * 4 bytes. Derive channel
+count for the supported layouts; never silently downmix. Write to an
+explicit caller-owned partial path; return a usable descriptor only
+after successful process exit, exact size, cancellation and source
+identity checks. Clean failed partial files; do not overwrite arbitrary
+existing paths. Caller preflights capacity (28b1 and 28b-cache).
 
 ## Acceptance
 
-- For one short real retimed clip, decode the prepared slice and compare
-  same-rate sample count, fade placement and measured samples with the
-  contiguous reference from 28. A late subrange cut from the slice has
-  the expected indices and samples. Reuse the existing diagnostic fixture;
-  no exhaustive codec/rate matrix.
-- Record actual slice bytes. A cancelled preparation does not publish a
-  usable slice; it leaves no owned partial output, source untouched.
-  Integration with the exporter job's ownership list is TASK_28b1.
+- One real retimed lossy input with a fade and nonzero source start:
+  prepared prefix (including part of the fade) equals the corresponding
+  decoded FLOAT_PCM contiguous reference sample for sample and in count;
+  exact expected byte count. Reuse tests/test_render_audio_timing.py's
+  fixtures/helpers, not audio_ranges.py's measurement machinery.
+- Cancel preparation using an existing controlled-runner fixture:
+  no usable descriptor/partial file, source unchanged.
 
-Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_audio_slice_reuse.py` and lint changed Python. Create the named file if needed. If already bounded, record 28a evidence instead of creating an unused helper/test. Commit and stop.
+Run only `PYTHONPATH=src python -m pytest -q tests/test_audio_slice_reuse.py` and lint changed Python. Create the focused file. Commit and stop.

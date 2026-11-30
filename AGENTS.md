@@ -36,7 +36,10 @@ for context isolation, not parallel throughput.
   For example, False-return coverage does not establish exception safety, and
   measurements after exposure to a larger workload are not a clean small-workload
   baseline. Review the actual branch or observation order, not just the summary.
-  Do not rerun the worker's checks or carry out an independent implementation.
+  Check actual exit statuses of every named required command. A nonzero
+  diagnostic exit is not DONE merely because the worker believes its
+  failure is "only measurement"; require the explicit reviewer-approved
+  distinction below. Do not rerun the worker's checks or implement.
 - If evidence is missing or the commit is absent/wrong, resume the same worker
   for the specific missing work if possible (or use one fresh worker), only
   after confirming the first is inactive.
@@ -98,13 +101,31 @@ Do not spawn subagents, start the next task, or revise the roadmap.
    corrected behavior: for example nonzero subprocess exit with valid partial
    stdout must test the error, not just empty stdout. Use existing
    fixtures/barriers, not sleep-based races or a new harness unless named.
-   A named test failure is not a pass; an already documented, unrelated
-   failure remains visible. Do not run the full suite, extra suites, duplicate
+   A named required check exiting nonzero means BLOCKED unless the task
+   explicitly specifies that red outcome as a diagnostic result. Do not
+   reclassify a failed gate as optional after running it. An unrelated
+   finding outside the named checks is deferred, not investigated. Do not run the full suite, extra suites, duplicate
    independent measurements, mutation experiments, repeated green runs or
    desktop scripts unless the assignment explicitly calls for them or a
    reviewer requests them. Full-suite and integration verification belong to
    the designated checkpoints. If an unexpected relevant failure cannot be
    resolved within scope, follow the blocker procedure instead of widening it.
+
+   **Diagnostic assignments:** Follow the specified fixture, invocation
+   and measurements. First use existing scripts/test helpers and direct
+   observations (built argv, sample/frame counts, wall time, file sizes,
+   existing process counters). One run per distinct named case unless a
+   repeat is explicitly requested. A short scratch script plus documented
+   commands is sufficient for one-off evidence; only persist a small
+   reusable script when the task needs repeatability. Do not add process
+   samplers, counters, instrumentation layers, CLI frameworks, extensive
+   report objects or independent simulators unless explicitly required.
+   Bounds are not measured work; state exactly what was observed.
+   Required observations must be present; optional telemetry may be
+   unavailable and labelled as such, never fabricated as zero. Separate
+   a measured product red baseline (diagnosis can succeed if explicitly
+   allowed) from a failed measurement or required acceptance command.
+   Stop on the latter if not resolvable within scope.
 
 5. **Finish.** Append one compact progress entry in docs/progress.md,
    using this structure:
@@ -143,20 +164,24 @@ was superseded by TASK_12b onward. TASK_PLAN.md defines the order. Do not read
 old task instructions as additional requirements, revise the roadmap yourself
 or implement future work. Record unrelated defects rather than solving them.
 
-TASK_22c-verify2 passed at `04e15b6`: 24 clean shutdown processes,
-1226 passing tests and the revised long-project check. The two reviewer
-follow-ups are TASK_22c-fix8 (exception isolation) and TASK_22c-fix9
-(uncontaminated resource baseline). Do not reopen the previous checkpoint
-or repeat its full suite. After both pass, continue at TASK_23 in the order
-in TASK_PLAN.md.
+The lifecycle checkpoint passed at `04e15b6`; the next batch through
+TASK_28a is complete at `fbbcf6b` (16 commits). Review found the
+range-dependent floating-point audio sum and the dense benchmark's
+overstrict optional sampling gate. TASK_28a-fix1 and fix2 are authorised
+follow-ups; do not repeat the shutdown checkpoint or past diagnostics.
 
-For this batch, stop after TASK_28a and its commit, or earlier if BLOCKED.
-The review of measured join fidelity and late audio work must precede
-authorisation of TASK_28b's processing strategy. This is a review handoff,
-not failure of a diagnostic assignment. Later tasks remain queued. Once
-authorised to resume, advance one verified commit at a time. Stop at either
-human readiness gate (TASK_37c or TASK_37d) until the required human evidence
-is recorded; both must pass before assisted alignment.
+The measured audio evidence authorises prepared, lossless float PCM:
+job-local prefixes across export chunks, plus a bounded window-owned
+store of complete processed clips for independent preview jobs. Never
+substitute range-local source seeking for the verified clip-wide phase,
+or weaken sample tolerance. TASK_PLAN.md is authoritative for task order.
+
+For this batch stop after TASK_28b4 and its commit, or earlier if BLOCKED.
+Review the measured cold and warm late-film preview costs before proceeding
+to picture optimisation. No full-suite run at this handover. Once authorised
+resume one verified commit at a time. Stop at either human readiness gate
+(TASK_37c or TASK_37d) until required human evidence is recorded; both must
+pass before assisted alignment.
 
 Preserve TASK_09–11 safety/document/audio behaviour and the picture contracts
 completed in TASK_12b–12n. The comparative resource-growth criterion

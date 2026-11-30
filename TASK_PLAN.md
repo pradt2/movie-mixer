@@ -10,31 +10,29 @@ and evidence-linked acceptance are mandatory. The new suffixes are ordered
 by the list below, not numeric sorting. Earlier completed task files are
 historical specifications and do not impose new obligations.
 
-Start at **TASK_22c-fix8**. The corrected shutdown checkpoint passed in
-`04e15b6` (TASK_22c-verify2): 24 clean shutdown processes, 1226 passing
-tests, lint and long-project check. Historical 22c-fix1/2 and attempts,
-and completed fix3–fix7/verify2, are not to be repeated. Two narrow
-review findings remain: isolate errors in test-window release (fix8)
-and measure the small project before installing the long one (fix9).
-Once both pass, proceed to TASK_23; no full-suite rerun is required here.
+Start at **TASK_28a-fix1**. TASK_22c-verify2 passed at `04e15b6`;
+fix8/fix9 and the next 16-task batch through TASK_28a are complete
+at `fbbcf6b`. TASK_27b's required product renders succeeded but its
+optional live-child measurement gate exited 1; this is explicitly
+corrected by fix2, not retrospectively reported as green. The reviewer
+reproduced a small range-dependent float mix discrepancy (fix1).
+No rerun of the old lifecycle checkpoint or previous audio diagnostics.
 
-**Next batch ends after TASK_28a**, including its commit. Stop for review of
-the actual audio join/late-range evidence before starting TASK_28b's
-processing strategy. This is a handover checkpoint for the reviewer,
-not another full-suite run; report the commit range and progress entries.
-The remainder below preserves the readiness target and is queued for
-subsequent authorisation. Group D's full automated verification belongs
-to TASK_35b and TASK_37. Stop earlier if BLOCKED; diagnostic measurements
-can legitimately report red evidence, but do not weaken contracts.
-The tracker is the commit log and docs/progress.md; do not revise
-this plan as tasks finish.
+**Next batch ends after TASK_28b4**, including its commit. TASK_28/28a
+show exact joins with clip-start processing, but source-local cutting
+changes PCM and repeated late ranges redo the prefix. Use the approved
+prepared-audio strategy below. This is a handover for measured cold/warm
+preview evidence, not another full-suite verification. Stop earlier if
+BLOCKED. The remaining roadmap stays queued for authorisation. The
+tracker is the commit log and docs/progress.md; do not revise this plan
+as tasks finish. Group D's full automated checks remain TASK_35b/37.
 
 | Group | Scope | Current sequence (in order) | Exit criterion |
 |---|---|---|---|
 | A | Unfinished TASK_12 (complete) | 12b–12n | Truthful picture and source navigation |
 | B (complete pilot) | Former TASK_13 | 13–17, 17b, 17b2, 17c, 18, 18b, 19 | Bounded media primitives and individual jobs |
 | B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c (attempted), 22c-fix3, 22c-fix4, 22c-fix5, 22c-fix6, 22c-fix7, 22c-verify2, 22c-fix8, 22c-fix9, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
-| C | Former TASK_14 | 24, 24-core, 24a, 24b, 25, 25b, 26, 26b, 27, 27b, 28, 28a, **review**, 28b, 28b1, 28b2, 28c, 28d, 29, 29a, 29b, 30, 30a, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
+| C | Former TASK_14 | 24, 24-core, 24a, 24b, 25, 25b, 26, 26b, 27, 27b, 28, 28a, 28a-fix1, 28a-fix2, 28b, 28b-read, 28b1, 28b-key, 28b-cache, 28b-clear, 28b2, 28b3, 28b4, **review**, 28c, 28d, 29, 29a, 29b, 30, 30a, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
 | D | Former TASK_15 | 33, 34, 34b, 35, 35b, 36, 36b, 36c, 37, 37b, 37c, 37d | Small orchestration seam, stale-safe edit proposals, recovery, successful full-film mix and human approval |
 
 ## Reviewer decisions carried across the assignments
@@ -45,6 +43,29 @@ this plan as tasks finish.
 - Establish simple correct reference behaviour on small fixtures before optimising. A bounded/explicitly refused pathological workload is better than a wrong result or invisible full-film decode.
 - Keep one persistent document/session transaction boundary. Never introduce a preferred movie edition.
 - End at the same gate as former TASK_15: the human must still try representative real films. No assisted matching just because tests are green.
+
+## Approved processed-audio strategy (TASK_28 series)
+
+- Preserve existing processing phase, gain/fades, exact sample counts and
+  zero join deviation. Do not shorten source preroll speculatively.
+- Job-owned prefix: prepare only a clip's maximum needed output-sample
+  prefix once when repeated across chunks. Complete reusable clip: on a
+  substantial late independent preview miss, prepare the whole processed
+  clip once for future seeks. Early misses stay demand-bounded/direct.
+- Headerless interleaved float32 PCM permits an exact byte-offset read;
+  descriptive metadata and checked source identity are part of the
+  prepared entry, not guessed from its filename. No intermediate lossy
+  encode. Cache reuse changes only audio preparation, not composition.
+- Preview store is private to a window, bounded by bytes/count including
+  reservations, and protected by leases. Content key excludes requested
+  range and unrelated edits, includes source identity and clip-wide audio
+  processing context. No persistent adoption or global cache; current
+  composition-preview and still-cache work in TASK_31/32 remains separate.
+- First late preview still has a cold preparation cost. TASK_28b4 must
+  measure it on a film-length audio fixture, as well as warm reuse, and
+  report actual storage. The provisional cache cap is not a claim about
+  the user's available disk budget. Ordinary case refusal or excessive
+  cold latency is a readiness blocker, not a successful optimisation.
 
 ## Concrete manual-editor readiness target
 
@@ -150,7 +171,7 @@ substitute. No matching or alignment assistance until both gates pass.
 - [TASK_22c-fix7.md](TASK_22c-fix7.md) — Remove the known still-mailbox test timing trap
 - [TASK_22c-verify2.md](TASK_22c-verify2.md) — Close the corrected lifecycle checkpoint
 
-**Active remainder (start here):**
+**Completed progress and scaling assignments:**
 
 - [TASK_22c-fix8.md](TASK_22c-fix8.md) — Isolate exceptions during test-window release
 - [TASK_22c-fix9.md](TASK_22c-fix9.md) — Measure small resource baseline before loading long project
@@ -172,11 +193,22 @@ substitute. No matching or alignment assistance until both gates pass.
 - [TASK_28.md](TASK_28.md) — Measure PCM and lossy-source join fidelity
 - [TASK_28a.md](TASK_28a.md) — Measure late-range audio work
 
-**Batch handover: stop after 28a. Resume below only after reviewer approval.**
+**Active remainder (start here):**
 
-- [TASK_28b.md](TASK_28b.md) — Prepare one lossless processed audio clip
-- [TASK_28b1.md](TASK_28b1.md) — Reuse prepared audio across chunks in one render job
-- [TASK_28b2.md](TASK_28b2.md) — Bound independent late audio previews
+- [TASK_28a-fix1.md](TASK_28a-fix1.md) — Make mix order invariant across ranges
+- [TASK_28a-fix2.md](TASK_28a-fix2.md) — Repair dense diagnostic acceptance
+- [TASK_28b.md](TASK_28b.md) — Prepare one lossless processed audio prefix
+- [TASK_28b-read.md](TASK_28b-read.md) — Read prepared clip samples by exact byte offset
+- [TASK_28b1.md](TASK_28b1.md) — Reuse prepared audio across chunks in one job
+- [TASK_28b-key.md](TASK_28b-key.md) — Identify complete processed clips
+- [TASK_28b-cache.md](TASK_28b-cache.md) — Bound and own prepared audio entries
+- [TASK_28b-clear.md](TASK_28b-clear.md) — Retire prepared entries safely
+- [TASK_28b2.md](TASK_28b2.md) — Reuse audio across independent preview jobs
+- [TASK_28b3.md](TASK_28b3.md) — Integrate prepared storage with window lifecycle
+- [TASK_28b4.md](TASK_28b4.md) — Measure cold and warm late-film preview cost
+
+**Batch handover: stop after 28b4; resume below only after reviewer approval.**
+
 - [TASK_28c.md](TASK_28c.md) — Measure late picture and still work
 - [TASK_28d.md](TASK_28d.md) — Bound excessive picture-range work or refuse honestly
 - [TASK_29.md](TASK_29.md) — Put candidate chunk cuts on the global frame lattice

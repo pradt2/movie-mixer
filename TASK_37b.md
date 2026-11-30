@@ -4,7 +4,7 @@ Prerequisite: TASK_37. Scope: verification and documentation only.
 
 ## Change
 
-Run 24-core/24a/24b benchmark scripts using identical settings, 28 audio/picture and 30 sizing diagnostics once if those earlier final measurements are no longer representative. Compare growth/work/time/memory, note any regressions, processing limits, cache/disk refusal and remaining format limits. Reuse existing results when unchanged. No optimisation here.
+Run 24-core/24a/24b benchmark scripts using identical settings, 28 audio/picture and 30 sizing diagnostics once if those earlier final measurements are no longer representative. Compare growth/work/time/memory, note any regressions, processing limits, cache/disk refusal and remaining format limits. Reuse existing results (including the late-audio checks in 28b4) when unchanged. Label stale baseline hot-path descriptions as historical; keep identical fixture/settings and do not build another diagnostic harness. No optimisation here.
 
 ## Acceptance
 

@@ -1,10 +1,20 @@
 # TASK_28c — Measure late picture and still work
 
-Prerequisite: TASK_28b2. Scope: diagnostics only; no sampling contract changes.
+Prerequisite: TASK_28b4 (reviewer has authorised resume). Scope: diagnostics only; no sampling contract changes.
 
 ## Change
 
-Extend existing picture diagnostics with long synthetic ordinary/long-GOP sources and VFR edge. At distant seeks measure actual decode/read extent, process count and time for render range and still, not just runtime. Reuse existing picture_phase.py where applicable; record actual input seeks/read bounds and observed decoding work separately, with a tiny-resolution long-duration fixture rather than a long 4K encode. Do not claim configured bounds are measured work. Compare identities with whole/short reference at exact global frame indices and legal/tail boundaries.
+Use existing picture_phase.py (showinfo_stamps/render_side and existing
+picture reference fixture helpers). Add only the small reusable late-range
+case needed by 28d. Generate one tiny-resolution ordinary long-GOP source
+with distinguishable frames; compare an early/late render and corresponding
+stills against known whole/short reference at global frame indices. Reuse
+one existing VFR fixture for legal/tail boundary identity. Record wall time,
+actual child/input seek/read bounds and decoded frame counts where obtainable
+using the existing showinfo path. No new observer, profiler or matrix;
+instrument only the single needed counter if not available already.
+State separately inferred bounds and observed work; missing required
+extent evidence is BLOCKED, not a bounded-decode claim. No long 4K encode.
 
 ## Acceptance
 
