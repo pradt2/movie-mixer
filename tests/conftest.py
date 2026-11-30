@@ -42,7 +42,7 @@ def qapp_instance():
 
 def _destroy_released_windows(
     qapp, widgets: list[object] | None = None
-) -> list[tuple[object, tuple[str, ...]]]:
+) -> list[tuple[object, tuple[str, ...], str | None]]:
     """No window, and so no background thread, may outlive the test session.
 
     A test that forgets to close its window leaves behind the preview/still/render
@@ -70,6 +70,11 @@ def _destroy_released_windows(
     mistake the TASK_22 owner pair exists to prevent. Such a window is left open and
     named in the error this fixture then raises. Other windows are still shut down
     first, so one bad window cannot abandon the rest into Qt's exit teardown.
+
+    A release that raises is the same kind of bad window, not a reason to stop: its
+    cancel/wait or shutdown may fail part-way, and the windows after it would otherwise
+    be left for Qt's exit teardown. It is kept and reported like a ``False``, with the
+    exception named, and never retried or force-deleted.
     """
     import shiboken6
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -77,16 +82,23 @@ def _destroy_released_windows(
     from video_editor.ui.decorations import shutdown_all
 
     targets = list(qapp.topLevelWidgets() if widgets is None else widgets)
-    unreleased: list[tuple[object, tuple[str, ...]]] = []
+    unreleased: list[tuple[object, tuple[str, ...], str | None]] = []
     for widget in targets:
-        renderer = getattr(widget, "render_controller", None)
-        if renderer is not None and getattr(renderer, "running", False):
-            renderer.cancel()
-            renderer.wait_finished(5_000)
-        shutdown = getattr(widget, "_shutdown_preview", None)
-        if callable(shutdown) and not shutdown():  # stops workers, frees owned cache files
+        try:
+            renderer = getattr(widget, "render_controller", None)
+            if renderer is not None and getattr(renderer, "running", False):
+                renderer.cancel()
+                renderer.wait_finished(5_000)
+            shutdown = getattr(widget, "_shutdown_preview", None)
+            # stops workers, frees owned cache files
+            released = True if not callable(shutdown) else shutdown()
+        except Exception as exc:  # one broken window must not abandon the rest to teardown
             owners = tuple(getattr(widget, "_shutdown_outstanding", ()))
-            unreleased.append((widget, owners))
+            unreleased.append((widget, owners, f"{type(exc).__name__}: {exc}"))
+            continue  # not released: it must not be closed or deleted here
+        if not released:  # an owner is still winding down
+            owners = tuple(getattr(widget, "_shutdown_outstanding", ()))
+            unreleased.append((widget, owners, None))
             continue  # not released: it must not be closed or deleted here
         if widget.isWindow():
             widget.close()
@@ -97,7 +109,7 @@ def _destroy_released_windows(
     # perform it kills them here, while `QApplication` is still in charge.
     # `unreleased` holds the Python wrappers of the windows that were not released, so
     # the identity used here is still the one `topLevelWidgets()` answers with below.
-    still_owned = {id(widget) for widget, _owners in unreleased}
+    still_owned = {id(widget) for widget, _owners, _error in unreleased}
     scheduled = []
     for widget in targets:
         if id(widget) in still_owned or not shiboken6.isValid(widget):
@@ -131,7 +143,8 @@ def _no_window_outlives_the_session(qapp_instance):
         described = "; ".join(
             f"{type(widget).__name__} at 0x{id(widget):x} still winding down: "
             f"{list(outstanding) or ['no owner named']}"
-            for widget, outstanding in unreleased
+            + (f", release raised {error}" if error else "")
+            for widget, outstanding, error in unreleased
         )
         raise RuntimeError(f"window shutdown did not complete, so it was left live: {described}")
 

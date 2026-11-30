@@ -27,8 +27,9 @@ def test_released_windows_are_destroyed_before_qapp(qapp_instance: QApplication,
     assert not shiboken6.isValid(second), "the second released window survived the cleanup"
 
 
+@pytest.mark.parametrize("raises", [False, True], ids=["returned_false", "raised"])
 def test_one_failed_release_is_reported_without_destroying_another_window(
-    qapp_instance: QApplication, monkeypatch, window_cleanup
+    qapp_instance: QApplication, monkeypatch, window_cleanup, raises: bool
 ):
     """A window with live work is kept; its failure cannot cancel another window's cleanup."""
     import shiboken6
@@ -39,15 +40,27 @@ def test_one_failed_release_is_reported_without_destroying_another_window(
     released.show()
     qapp_instance.processEvents()
     failed._shutdown_outstanding = ("injected owner",)
-    monkeypatch.setattr(failed, "_shutdown_preview", lambda: False, raising=False)
+    if raises:
+        # an owner that has not joined is still outstanding when the release raises,
+        # so the failure must name both that owner and the exception
+        def raising_shutdown() -> bool:
+            raise RuntimeError("injected release failure")
+
+        monkeypatch.setattr(failed, "_shutdown_preview", raising_shutdown, raising=False)
+    else:
+        monkeypatch.setattr(failed, "_shutdown_preview", lambda: False, raising=False)
 
     try:
         failures = window_cleanup([failed, released])
 
         assert len(failures) == 1, failures
-        reported, owners = failures[0]
+        reported, owners, error = failures[0]
         assert reported is failed
         assert owners == ("injected owner",)
+        if raises:
+            assert error == "RuntimeError: injected release failure"
+        else:
+            assert error is None
         assert shiboken6.isValid(failed), "the unreleased window was destroyed"
         assert not shiboken6.isValid(released), "one failed release cancelled another cleanup"
     finally:

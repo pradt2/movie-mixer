@@ -7318,3 +7318,32 @@ test file was changed in this task.
   native backtrace was produced. The historical crash is not claimed to be causally
   explained; this run proves the corrected lifecycle checks pass. The checkpoint is now
   green.
+
+## TASK_22c-fix8 — Isolate an exception during test-window release — DONE
+
+- Outcome: in `_destroy_released_windows` the render cancel/wait and `_shutdown_preview()`
+  of each window now run inside one per-window `try`. An ordinary exception keeps that
+  window and records `(widget, outstanding owners, "RuntimeError: <message>")` instead of
+  propagating, so the windows after it still get `close()`, `deleteLater()` and the
+  explicit `DeferredDelete` delivery. A `False` return is recorded the same way with
+  `None` for the exception, so every failure entry is a three-tuple and the session
+  fixture's final report now also names a raised exception. No retry, force-delete or
+  suppression of the failure, and no production shutdown change.
+- Acceptance:
+  - `test_one_failed_release_is_reported_without_destroying_another_window` is
+    parametrised `[returned_false]`/`[raised]` over the same two real windows. Each case
+    asserts exactly one failure identifying `failed` and `("injected owner",)`, plus
+    `RuntimeError: injected release failure` when raised; that the other window's C++
+    object is destroyed; and that the failed window is still valid. The `finally` restores
+    the real `_shutdown_preview`, requires it to return `True`, and cleans that window up.
+  - Red baseline (previous conftest, same test): `[raised]` aborted at `conftest.py:87`
+    with `RuntimeError: injected release failure`, 1 failed, exit 1 — so the new case
+    distinguishes propagation from isolation rather than restating the `False` path.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_gui_smoke.py`
+    -> exit 0, `7 passed in 3.28 s`, 0 failed/errors/skipped
+    (`/tmp/opencode/task22c-fix8-green.log`); process exit verified, not only the summary.
+  - `ruff check tests/conftest.py tests/test_gui_smoke.py` -> All checks passed!, exit 0.
+- Deferred: environment only — `.venv/bin/python` dangles at the removed
+  `/usr/bin/python3.14`, so the named command ran under uv's CPython 3.12.13 with the
+  existing `.venv/lib/python3.14/site-packages` on `PYTHONPATH`; no repo file changed.
