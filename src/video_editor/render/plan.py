@@ -1497,7 +1497,28 @@ def _plan_audio(
 
 
 def _peak_level(audio_items: tuple[AudioItem, ...]) -> Fraction:
-    """Maximum summed level, evaluated at every level-change point."""
+    """Maximum summed level, evaluated at every level-change point.
+
+    The sampling rule is exactly what it was, and is the thing the warning is
+    defined on: one point at each contribution's own start, one a millisecond
+    inside that start (never past the clip's end), one at each fade edge the clip
+    anchors (``clip.output_start + fade_in``, ``clip.output_end - fade_out``), and
+    a contribution counts at a point only for the half-open output interval
+    ``[item.output_start, item.output_end)`` it presents in this range.
+
+    What TASK_26b changes is only *how* those points are evaluated, because
+    pricing the old form on the TASK_24 fixtures showed it was the quadratic term
+    left in the plan: every item was tested at every point. The points are now
+    sorted once and the contributions are carried from one to the next by their
+    own start/end events, so an item enters and leaves the sum once. A start at
+    the point is applied (``start <= point``) and an end at the point is applied
+    as well (``end <= point`` is outside the half-open interval): the same two
+    comparisons the scan made. Their order cannot matter, because a planned
+    item's interval is never empty — the planner drops one whose two edges
+    quantise to the same sample — so a contribution is never added and removed at
+    one point. And exact rationals sum associatively and commutatively, so
+    carrying the sum instead of rebuilding it cannot change the answer.
+    """
     points: set[Fraction] = set()
     for item in audio_items:
         clip = item.clip
@@ -1507,11 +1528,25 @@ def _peak_level(audio_items: tuple[AudioItem, ...]) -> Fraction:
         if clip.fade_out > 0:
             points.add(clip.output_end - clip.fade_out)
         points.add(min(clip.output_end, item.output_start + F(1, 1000)))
+
+    # (time, position): the position keeps the ordering total without comparing
+    # an AudioItem, and is the handle the active set uses, so equal endpoints
+    # between two contributions are two events, not one ambiguous one.
+    starts = sorted((item.output_start, n) for n, item in enumerate(audio_items))
+    ends = sorted((item.output_end, n) for n, item in enumerate(audio_items))
+    active: set[int] = set()
     peak = ZERO
-    for point in points:
-        peak = max(peak, sum((i.level_at(point) for i in audio_items if _covers(i, point)), ZERO))
+    next_start = next_end = 0
+    for point in sorted(points):
+        while next_start < len(starts) and starts[next_start][0] <= point:
+            active.add(starts[next_start][1])
+            next_start += 1
+        while next_end < len(ends) and ends[next_end][0] <= point:
+            active.discard(ends[next_end][1])
+            next_end += 1
+        total = ZERO
+        for position in active:
+            total += audio_items[position].level_at(point)
+        if total > peak:
+            peak = total
     return peak
-
-
-def _covers(item: AudioItem, output_time: Fraction) -> bool:
-    return item.output_start <= output_time < item.output_end

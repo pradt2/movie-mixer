@@ -5,6 +5,11 @@ The picture items are also checked against a second, deliberately slow answer
 winner scan from ``tests/test_query_reference.py`` and the frames are then coalesced
 into items. That is the differential the boundary sweep in ``render/plan.py`` is
 measured against — it never consults the planner.
+
+The mix peak behind the overload warning gets the same treatment
+(:func:`ref_peak_level`): every sampling point is asked of every contribution
+again, with the half-open interval and the fade ramp spelled out in the reference
+rather than imported from the planner or the domain envelope.
 """
 
 import random
@@ -47,6 +52,7 @@ from video_editor.render.plan import (  # noqa: E402
     Quantisation,
     RenderPlanError,
     VideoItem,
+    _peak_level,
     build_plan,
     picture_chain_reaches_its_first_grid_point,
     picture_read_window,
@@ -1300,6 +1306,236 @@ def test_overlapping_clips_on_one_track_keep_the_project_first_winner():
     plan = build_plan(project)
     assert [(i.clip.id, i.frames) for i in plan.video_items] == [("early", 100), ("late", 50)]
     assert_picture_plan_matches_reference(plan, project)
+
+
+# ------------------------------------------------- mix peak / overload warning
+
+
+def two_audio_tracks() -> Project:
+    """The base project's streams with two audio tracks and no video track."""
+    return make_base().with_tracks(
+        (Track("at", TrackKind.AUDIO, "A1"), Track("at2", TrackKind.AUDIO, "A2"))
+    )
+
+
+SEEDED_AUDIO_PROJECTS = range(6)
+
+#: gains, fades and tempos the seeded mixes draw, all exact rationals
+MIX_GAINS = (ZERO, F(1, 4), F(1, 2), F(3, 4), F(1), F(3, 2))
+MIX_FADES = (ZERO, F(1, 1000), F(1, 3), F(2, 7))
+
+
+def seeded_audio_project(seed: int) -> Project:
+    """Small seeded mix: two live audio tracks, one muted and one switched off.
+
+    The track spans nest — ``a1`` closes at 5 s, ``a2`` at 6 s, the muted
+    ``amute`` at 7 s and the disabled ``aoff`` at 8 s — so the composition ends
+    on material that must contribute nothing to the mix. Clips on one track
+    advance a slot cursor and never collide; the overlap the mix sums is always
+    across tracks. Clip 1 and the last clip of a track fill their slot exactly,
+    so neighbours share an endpoint. Gains, fades and tempos come from the exact
+    rational sets above and from the scaling fixture's rate set, both editions
+    included, so fade edges land at odd fractions and outside the render range.
+    """
+    rng = random.Random(seed)
+    sources = project_scaling.source_catalogue()
+    audio = tuple(s for s in sources if s.kind is TrackKind.AUDIO)
+    tracks = (
+        Track("a1", TrackKind.AUDIO, "A1"),
+        Track("a2", TrackKind.AUDIO, "A2"),
+        Track("amute", TrackKind.AUDIO, "A muted", muted=True),
+        Track("aoff", TrackKind.AUDIO, "A disabled", enabled=False),
+    )
+    clips: list[Clip] = []
+    for track_id, count, span in (
+        ("a1", 4, F(5)), ("a2", 5, F(6)), ("amute", 3, F(7)), ("aoff", 3, F(8)),
+    ):
+        budget = span / count
+        cursor = ZERO
+        for n in range(count):
+            width = budget if n in (1, count - 1) else budget * F(rng.randrange(55, 96), 100)
+            stream = rng.choice(audio)
+            rate = rng.choice(project_scaling.RATES)
+            room = stream.end - stream.origin - width * rate
+            source_in = stream.origin + room * F(rng.randrange(1, 1000), 1000)
+            clips.append(Clip(
+                id=f"{track_id}{n}",
+                asset_id=stream.asset_id,
+                stream_index=stream.stream_index,
+                track_id=track_id,
+                source_in=source_in,
+                source_out=source_in + width * rate,
+                output_start=cursor,
+                rate=rate,
+                gain=rng.choice(MIX_GAINS),
+                fade_in=rng.choice(MIX_FADES),
+                fade_out=rng.choice(MIX_FADES),
+            ))
+            cursor += budget
+    return Project(sources=sources, tracks=tracks, clips=tuple(clips))
+
+
+def ref_peak_level(items: tuple[object, ...]) -> Fraction:
+    """The summed-level maximum, recomputed the slowest honest way.
+
+    Deliberately a different decomposition from the planner's sweep: the sampling
+    points are collected (duplicates kept, because a repeated point is just the
+    same sum again) and every contribution is asked again at every point, with
+    the half-open interval written out as two comparisons. The level comes from
+    the clip's own fields with the ramp comparisons spelled out here, so neither
+    ``AudioItem.level_at`` nor ``core.model.envelope_gain`` is shared with it.
+    """
+    points: list[F] = []
+    for item in items:
+        clip = item.clip
+        points.append(item.output_start)
+        if clip.fade_in > 0:
+            points.append(clip.output_start + clip.fade_in)
+        if clip.fade_out > 0:
+            points.append(clip.output_end - clip.fade_out)
+        points.append(min(clip.output_end, item.output_start + F(1, 1000)))
+    peak = ZERO
+    for point in points:
+        total = ZERO
+        for item in items:
+            if point < item.output_start or point >= item.output_end:
+                continue  # half-open: not presenting at this instant
+            clip = item.clip
+            elapsed = point - clip.output_start
+            remaining = clip.output_end - point
+            if elapsed < 0 or remaining <= 0:
+                continue  # outside the clip itself: silent
+            mult = F(1)
+            if clip.fade_in > 0 and elapsed < clip.fade_in:
+                mult *= elapsed / clip.fade_in
+            if clip.fade_out > 0 and remaining < clip.fade_out:
+                mult *= remaining / clip.fade_out
+            total += clip.gain * mult
+        if total > peak:
+            peak = total
+    return peak
+
+
+def assert_mix_peak_matches_reference(plan) -> None:
+    """The planner's peak and the warning it drives, against the slow answer."""
+    for item in plan.audio_items:
+        # the reference asks the clip's own bounds, so it is only an oracle while
+        # an item really sits inside the clip it presents
+        assert item.clip.output_start <= item.output_start
+        assert item.output_end <= item.clip.output_end
+    expected = ref_peak_level(plan.audio_items)
+    assert _peak_level(plan.audio_items) == expected
+    warned = [w for w in plan.warnings if "full scale" in w]
+    assert bool(warned) == (expected > 1), plan.warnings
+    if warned:
+        assert f"{float(expected):.2f}x full scale" in warned[0], warned
+
+
+@pytest.mark.parametrize("seed", SEEDED_AUDIO_PROJECTS)
+def test_the_seeded_audio_projects_match_the_brute_force_mix_peak(seed: int):
+    """Cross-track overlap, gain, fractional fades and tempos, muted and off."""
+    project = seeded_audio_project(seed)
+    assert validate_project(project) == []
+    whole = project.output_end()
+    for start, end in ((ZERO, whole), (F(1), whole), (F(1, 3), F(2)), (F(7), whole + F(1))):
+        assert_mix_peak_matches_reference(build_plan(project, start, end))
+
+    items = build_plan(project).audio_items
+    assert {item.clip.track_id for item in items} == {"a1", "a2"}, (
+        "a muted or disabled track must contribute nothing to the mix it sums"
+    )
+    assert any(
+        left.clip.track_id != right.clip.track_id
+        and left.output_start < right.output_end
+        and right.output_start < left.output_end
+        for left in items
+        for right in items
+    ), "the overlap being summed is the cross-track one"
+    assert {item.clip.gain for item in items} - {F(1)}, "some clip changes the level"
+    assert any(item.clip.fade_in > 0 for item in items)
+    assert any(item.clip.fade_out > 0 for item in items)
+    assert any(
+        left.output_end == right.output_start for left in items for right in items
+    ), "neighbours share an endpoint, which is sampled once"
+
+
+def test_a_window_of_the_scaling_fixture_matches_the_brute_force_mix_peak():
+    """The measured workload itself: the 1k fixture's three ``--section`` windows."""
+    project = project_scaling.build_project("1k")
+    for start, end in project_scaling.PLAN_WINDOWS:
+        plan = build_plan(project, start, end)
+        assert len(plan.audio_items) >= 6, "the window really holds a mix"
+        assert any(
+            left.clip.track_id != right.clip.track_id
+            and left.output_start < right.output_end
+            and right.output_start < left.output_end
+            for left in plan.audio_items
+            for right in plan.audio_items
+        )
+        assert_mix_peak_matches_reference(plan)
+
+
+def test_a_mix_at_exactly_full_scale_warns_only_once_it_is_over():
+    """The ``> 1`` decision boundary, pinned from both sides."""
+    project = two_audio_tracks()
+    project = add_clip(project, "first", "at", ZERO, F(4), asset="aa", stream=1)
+    project = add_clip(project, "second", "at2", ZERO, F(4), asset="aa", stream=1)
+    project = SetGainCommand("first", F(1, 2)).apply(project)
+    project = SetGainCommand("second", F(1, 2)).apply(project)
+    whole = build_plan(project)
+    assert _peak_level(whole.audio_items) == F(1)
+    assert_mix_peak_matches_reference(whole)
+    assert not [w for w in whole.warnings if "full scale" in w], whole.warnings
+
+    over = SetGainCommand("second", F(51, 100)).apply(project)
+    plan = build_plan(over)
+    assert _peak_level(plan.audio_items) == F(101, 100)
+    assert_mix_peak_matches_reference(plan)
+    overload = [w for w in plan.warnings if "full scale" in w]
+    assert len(overload) == 1, plan.warnings
+    assert "1.01x full scale" in overload[0]
+
+
+def test_two_contributions_do_not_both_count_at_the_instant_they_touch():
+    """Half-open inclusion at an equal endpoint, hand-worked.
+
+    ``before`` [0,2) at gain 1 and ``after`` [2,4) at gain 3/2 touch exactly at 2 s,
+    which is itself a sampling point (``after`` starts there). The peak is 3/2. An
+    end applied one point late — a closed interval — would make 2 s count both and
+    the peak 5/2, and the plan's own sample-level query says 3/2 there, so the two
+    paths cannot quietly disagree about that instant.
+    """
+    project = two_audio_tracks()
+    project = add_clip(project, "before", "at", ZERO, F(2), asset="aa", stream=1)
+    project = add_clip(project, "after", "at2", F(2), F(2), asset="aa", stream=1)
+    project = SetGainCommand("after", F(3, 2)).apply(project)
+    plan = build_plan(project)
+    assert _peak_level(plan.audio_items) == F(3, 2)
+    assert_mix_peak_matches_reference(plan)
+    assert plan.peak_audio_level(F(2)) == F(3, 2)
+    assert plan.peak_audio_level(F(2) - F(1, 1000)) == F(1)
+
+
+def test_a_point_one_millisecond_inside_a_start_is_still_a_peak_point():
+    """The interior sample is what finds a fade crossing a full-scale contribution.
+
+    ``plate`` [0,1/500) sits at gain 1 and ``ramp`` [0,4) fades in over 1/2 s at
+    gain 1. The rule's points are 0, 1/1000 and the fade edge 1/2: at 0 the sum is
+    1 + 0, and by 1/2 ``plate`` is long gone, so the sum is 1 again (both are
+    checked through the plan's own level query). Only the interior point sees both
+    at once — 1 + (1/1000)/(1/2) = 501/500 — so that point alone is what puts the
+    mix over full scale here, and the peak value says how far inside it looked.
+    """
+    project = two_audio_tracks()
+    project = add_clip(project, "plate", "at", ZERO, F(1, 500), asset="aa", stream=1)
+    project = add_clip(project, "ramp", "at2", ZERO, F(4), asset="aa", stream=1)
+    project = SetFadesCommand("ramp", F(1, 2), ZERO).apply(project)
+    plan = build_plan(project)
+    assert _peak_level(plan.audio_items) == F(501, 500)
+    assert_mix_peak_matches_reference(plan)
+    assert plan.peak_audio_level(ZERO) == F(1)
+    assert plan.peak_audio_level(F(1, 2)) == F(1)
+    assert [w for w in plan.warnings if "full scale" in w], plan.warnings
 
 
 def test_the_first_record_with_a_track_id_decides_picture_and_boundary_together():

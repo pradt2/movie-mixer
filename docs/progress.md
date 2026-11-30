@@ -8099,3 +8099,85 @@ test file was changed in this task.
     `build_plan` at 5k/10k remains unmeasured — the script deliberately limits that row to
     1k, and the 1k figure moved from 495.51 ms to 213.14 ms. DONE.
 
+
+## TASK_26b — Audio warning breakpoints swept once instead of rescanned per point — DONE
+
+- Outcome: measure-first came out "demonstrated", so `render/plan.py::_peak_level` was
+  swept. Baseline (HEAD `8e43662`, taken before any edit): the evaluator alone was
+  **20.06 ms** for the 10k `[6900..7200)` window against the **67.85 ms** TASK_26 measured
+  for `build_plan` on that same window and commit (30% of the plan), and **173.87 ms** for
+  the 1k whole composition against that run's **213.14 ms** whole-range `build_plan` row
+  (82%); its growth was **20.8× for 10× clips** where the plan's linear rows grow ~10×, so
+  items × change-points was the last quadratic term left in the plan. The sampling rule is
+  untouched — start, `start + 1 ms` (never past the clip end), `clip.output_start +
+  fade_in`, `clip.output_end - fade_out`, half-open `[item.output_start,
+  item.output_end)` inclusion — only its evaluation changed: the points are sorted once and
+  each contribution is carried between them by its own start/end event, so an item enters
+  and leaves the sum once instead of being tested at every point. A start at the point is
+  applied and an end at the point is applied (the same two comparisons the scan made) and a
+  contribution's level still comes from `AudioItem.level_at`/`envelope_gain`, so no other
+  peak or discontinuity criterion was substituted and there is no discrepancy to record.
+  `_covers` had no other caller and is folded into the sweep. No filter-graph change
+  (`git diff --stat` = `render/plan.py` plus `tests/test_render_plan.py` only).
+- Acceptance:
+  - Independent brute-force agreement on warning/peak decisions: the new
+    `tests/test_render_plan.py::ref_peak_level` walks every sampling point against every
+    contribution again, with the half-open interval and the fade ramp written out there (no
+    `level_at`, no `envelope_gain`, nothing shared with production), and
+    `assert_mix_peak_matches_reference` compares the peak, the warning decision
+    (`bool(warned) == (peak > 1)`) and the peak quoted inside the message, after pinning
+    that each item lies inside its own clip.
+    `test_the_seeded_audio_projects_match_the_brute_force_mix_peak[0..5]` — six seeded
+    15-clip mixes on two live audio tracks plus one muted and one disabled track, gains
+    `0..3/2`, fades `0, 1/1000, 1/3, 2/7`, rates from `project_scaling.RATES`, both
+    editions, neighbours sharing endpoints, four ranges each (whole, one starting inside the
+    clips, a short middle range, one ending past the composition); each case also asserts
+    that only `a1`/`a2` contribute, that the summed overlap is cross-track, that gains
+    differ from 1, that both fade kinds occur and that an equal-endpoint pair exists.
+    `test_a_window_of_the_scaling_fixture_matches_the_brute_force_mix_peak` — the measured
+    workload itself: the 1k fixture's three `PLAN_WINDOWS` (6/6/27 items).
+  - Equal endpoints:
+    `test_two_contributions_do_not_both_count_at_the_instant_they_touch` pins the peak at
+    `3/2` for `before` `[0,2)` and `after` `[2,4)` meeting at 2 s, which is itself a
+    sampling point — a closed interval would make it `5/2` — and cross-checks that instant
+    through the plan's own sample-level query (`peak_audio_level(2) == 3/2`,
+    `peak_audio_level(1999/1000) == 1`).
+  - The preserved `start + 1 ms` point is what fires the warning, not some equivalent
+    interior sample: `test_a_point_one_millisecond_inside_a_start_is_still_a_peak_point`
+    pins the peak at `501/500` while the rule's other two points there (`0` and the fade
+    edge `1/2`) each sum to `1`, so only that point puts the mix over full scale.
+  - Warning decision boundary: `test_a_mix_at_exactly_full_scale_warns_only_once_it_is_over`
+    — a peak of exactly `1` emits no warning, `101/100` emits the single
+    `1.01x full scale` warning; both agree with the reference.
+  - Measured before/after work (one run of the named section per state): 10k `[0..60)`
+    1.99 → 1.75 ms, `[3600..3660)` 2.07 → 1.74 ms, `[6900..7200)` **20.06 → 8.68 ms**; 5k
+    1.28 → 1.06, 1.85 → 1.50, **14.49 → 5.88 ms**; 1k 168.9 → 169.5 µs and 168.6 → 178.4 µs
+    (6 items each: nothing worth saving at that size), 965.9 → 778.6 µs, and the 1k whole
+    composition **173.87 → 18.98 ms** (9.2×, 600 items, still a 1-repetition row). Growth
+    for 10× clips is now 10.3×/9.7×/**11.2×** where it was 11.8×/12.3×/20.8×, so the dense
+    window scales with items-in-range like the rest of the plan instead of quadratically.
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/project_scaling.py --section
+    audio-warnings` twice, once per state, exit 0 each: baseline
+    `/tmp/opencode/task26b/scaling-audio-warnings-before.log` (before the production edit),
+    after `/tmp/opencode/task26b/scaling-audio-warnings-after.log`. The rows print the same
+    peak levels in both runs (3/6/10 across the fixtures, 3 for the whole-1k row), so the
+    decisions did not move. The section brings its fingerprint and whole-process rows
+    (run peak `VmHWM` 38.4 → 39.9 MiB — process-wide, not attributed to this section).
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_render_plan.py` → exit 0, **76 passed in 1.74 s**, no skips
+    (`/tmp/opencode/task26b/pytest.log`): 66 collected before the change plus 10 new, and
+    `test_overload_is_reported_not_hidden` and `test_muted_track_excluded_but_length_kept`
+    still pass through the swept evaluator.
+  - `.venv/bin/ruff check src/video_editor/render/plan.py tests/test_render_plan.py` →
+    `All checks passed!`, exit 0.
+- Deferred: (1) `scripts/diagnostics/project_scaling.py` still describes the old form — the
+    `section_audio_warnings` docstring (`:595-599`, "rescans every item at every
+    level-change point, so its real comparison count is items x change-points") and
+    `HOT_PATHS` (`:665`); this extends TASK_25b/TASK_26 Deferred (1) about the same block,
+    and the rows' `ops=` (item count) stays honest either way. (2) The work left in the
+    swept 10k `[6900..7200)` row (8.68 ms) is one `level_at` per concurrent contribution at
+    each of ~600 points, i.e. exact-rational arithmetic in `core.model.envelope_gain`,
+    outside this task's boundary; the named section does not price it separately, and the
+    `plan` section was not re-run here, so no knock-on to the `build_plan` rows is claimed.
+    DONE.
