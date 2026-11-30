@@ -7741,3 +7741,92 @@ test file was changed in this task.
   (3) Still wall time is near size-independent (915.78 / 923.73 / 992.24 ms) and dominated
   by the single -frames:v 1 child seeking a 9060-s file with a 25-frame GOP, a property of
   this synthetic media rather than a product cost curve. DONE.
+
+## TASK_24b — Dense audio graph baseline measured — DONE
+
+- Outcome: new `scripts/diagnostics/dense_audio.py` (only file added; nothing in `src/` changed) builds
+  one seeded dense-audio fixture and prices it three ways: as a plan, as an FFmpeg filter graph, and as
+  real short renders through `exporter.render`. It reuses the scaling fixture's module rather than
+  restating it (`Row`/`measure`/`sample_row`/`row_line`/`duration`/`window`/`memory_reading`, `REPEATS`,
+  `DEFAULT_SEED`, `RATES`), so its table reads like the TASK_24-core one, and it calls the production
+  functions directly (`build_plan`, `build_job`, `RenderRequest`, `render`, `probe_duration`) with no
+  second implementation and no instrumentation. Graph shape is counted from the argv itself — distinct
+  `-i` inputs, `;`-separated chains (branches), the `amix` fan-in, the positioned-silence/placement
+  chains, graph text bytes and argv bytes (each argument plus its NUL). A `/proc` child sampler
+  (`/proc/self/task/*/children`, 20 ms, own `VmHWM` kept per pid) supplies the command line and memory of
+  the child that *really executed*, so those numbers are not predictions; a repeat whose child fell
+  between two samples prints that instead of a zero. The scratch area
+  `/tmp/video_editor_dense_audio` (5.7 MB, `VIDEO_EDITOR_DENSE_AUDIO_DIR` moves it) is outside the
+  repository and refuses a path inside it; no repository media is read or written.
+- Fixture, in full so TASK_27b can repeat it: seed 24; 6 audio tracks × 22 clips = 132 clips (ids
+  `d0000`-`d0131`) over output `[0..30)`; each track has one slot of `(30 - offset)/22` per clip with a
+  seeded `offset` up to 0.4 slot so the tracks interleave, a clip filling 55-95 % of the slot (mean
+  1.020 s) and the rest a positive gap, every track closing at exactly 30 s; overlap only across tracks,
+  6 clips sounding at the busiest instant; rates from `project_scaling.RATES`; 1920x1080 @ 25,
+  48 kHz stereo, no video track (the picture is the graph's black `color` source), no fades or gain.
+  Media: two 120 s FLAC/Matroska stereo editions generated once and reused — `filmA_audio.mkv`
+  440 Hz `[0..120)` container start 0, `filmB_audio.mkv` 660 Hz `[1/2..241/2)` container start 1/2 —
+  and the catalogue records are read back from `ffprobe` rather than asserted, with `stream_position`
+  and `input_start` filled in.
+- Baseline (measured, seed 24, log `/tmp/opencode/task24b/dense-audio.log`; ffmpeg/ffprobe 9.0.2):
+  - plan/graph rows (n=5 medians, best/worst in the log): `build_plan [0..30)` 42.70 ms (42.42/42.85)
+    → 132 audio items, 1 black video item, 750 frames, 1,440,000 samples, 1 warning; `build_job
+    [0..30)` 2.70 ms → **132 inputs, 530 graph branches, amix sums 132**, 132 silence + 132 placement
+    chains, graph 61,475 B, **argv 73,298 B** (labelled "built here, never executed", because 132 items
+    is past `MAX_ITEMS_PER_GRAPH` = 96); `build_plan [8..20)` 12.72 ms → 58 items, 576,000 samples;
+    `build_job [8..20)` 1.20 ms → **58 inputs, 226 branches**, 54 silence + 54 placement chains, graph
+    26,812 B, argv 32,176 B.
+  - real render of the bounded window `[8..20)` ×3: median **2.267 s** (best 2.264, worst 2.274),
+    `chunks 1`, published 310 KiB, ffprobe 12.000 s for the 12.000 s planned, **576,000 samples per
+    channel** decoded out of the produced file (exactly the planned count, +0) and 300/300 picture
+    frames; the child that really ran carried **argv 32,189 B** (22 B more than the built one: the
+    staging name `<file>.<token>.partial.mp4`), sampled in 2 of the 3 requests, with that child's own
+    peak VmHWM **812.2 MiB**.
+  - real render of the whole 30 s composition ×1: **7.582 s**, `chunks 2` (the exporter re-plans per
+    chunk), published 774 KiB, ffprobe 30.002 s for the 30.000 s planned, **1,440,099 samples per
+    channel** (+99 = +2.06 ms of AAC priming and tail, inside `validate_output`'s own +2048/-1
+    allowance) and 750/750 frames. This run's sampler caught the 36-input chunk graph (146 branches,
+    argv 20,133 B, peak VmHWM 193.0 MiB); an earlier run of the same script caught both chunk graphs —
+    96 inputs / 386 branches / argv 53,327 B at 283.1 MiB and 36 inputs / 146 / 20,133 B at 192.7 MiB —
+    and the chunk-join child at 818.9 MiB (`dense-audio.prev.log:55,60-61`).
+  - memory (whole-process lines, never a row): Python RSS 26.3 → 26.9 MiB, run `VmHWM` 26.9 MiB, so
+    planning and graph-building cost no measurable memory at this size; the kernel's high-water for
+    waited-for children (`RUSAGE_CHILDREN.ru_maxrss`) reached **815.6 MiB**, 748.4 MiB above its 67.2 MiB
+    mark before the renders, which agrees with the sampled 812 MiB graph child. Other children of the
+    same job: encoder-list probes 33-60 MiB, span decode 69.6 MiB.
+- Acceptance:
+  - actual successful short render with sample count and measured baseline: the window and whole-range
+    rows above, each with its own n, plus the per-request evidence lines (`dense-audio.log:35-37, 41-44,
+    47-49, 55-59`) — the published file probes to its range, its decoded sample count is inside
+    `exporter.validate_output`'s own allowance (window +0, whole +99 samples), its progress ends at
+    exactly 1.0, and at least one FFmpeg child running that range's `-filter_complex` was sampled
+    (window 2 of 3, whole 1 of 1). Final line `COMPLETE: 0 completion evidence check(s) did not hold`.
+  - repeatable command, FFmpeg version and settings: `dense-audio.log:2` prints the exact command with
+    `PYTHONPATH`; `:3-4` the seed, track plan, output span, render window, clip-fill range, rates,
+    preset `MP4 H.264/AAC`, 1920x1080/25, geometry scale 1 and the 96-item limit; `:9` `FFmpeg backend:
+    ffmpeg 9.0.2, ffprobe 9.0.2`; `:12-15` the fixture files with size, `mtime_ns` and
+    "reused from an earlier run". Re-running the same command reproduces the plan/graph rows (seeded
+    records) and re-renders the same ranges.
+  - measured versus extrapolated: every number in the report comes from a call, a child or a probe; the
+    one graph that never ran is labelled "built here, never executed"; the density block
+    (`:19-23`) is labelled "computed from the fixture's records … no cost is claimed"; `limits_lines`
+    (`:64-70`) states no two-hour render, no picture decode (black source), no fades or gain, the sampled
+    nature of the child numbers, and "no thresholds and no verdict … no extrapolation is offered". No
+    extrapolated figure appears anywhere.
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/dense_audio.py` → exit 0, 73 lines, ~40 s real
+    with the editions reused (full stdout `/tmp/opencode/task24b/dense-audio.log`; this is the recorded
+    baseline). Two earlier runs of the same script are kept as `dense-audio.prev.log` and
+    `dense-audio.prev2.log`, which is where the 96-input chunk graph and the chunk-join memory come from.
+  - `.venv/bin/ruff check scripts/diagnostics/dense_audio.py` → `All checks passed!`, exit 0.
+- Deferred: (1) `exporter.validate_output` refused a 6.000 s (288,000-sample) whole render of a reduced
+  8-clip variant of this fixture: `measure_decoded_span` answers from `-progress` microseconds, it read
+  5.999979 s = 1.008 samples short, and the check allows only `-1` sample while it allows +2048 samples
+  of AAC padding, so a legitimate render can be refused as "missing material"
+  (`src/video_editor/render/exporter.py`, `validate_output`/`measure_decoded_span`;
+  `/tmp/opencode/task24b/short-range-refusal.log:43`). The committed fixture's two ranges did not trip
+  it, so it is recorded and not chased. (2) Sampled graph-child memory does not follow inputs × range
+  length: 58 inputs over 12 s peaked at 812 MiB while 96 inputs over one chunk of the 30 s range peaked
+  at 283 MiB (`dense-audio.log:34,53`; `dense-audio.prev.log:55,60`); the per-contribution
+  `apad`+`atrim` padding is the obvious candidate and TASK_27b's graph work owns that, it is not
+  investigated here. DONE.
