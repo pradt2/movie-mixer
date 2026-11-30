@@ -117,6 +117,7 @@ from ..media.process import (
 )
 from .cache import PreviewCache
 from .graph import (
+    LAYOUT_CHANNELS,
     LOSSLESS_INTERMEDIATE,
     MP4_H264_AAC,
     CodecPreset,
@@ -1303,18 +1304,8 @@ def probe_duration(ffprobe: str, path: Path, *, cancel: threading.Event | None =
     return Fraction(raw)
 
 
-#: Speakers each claimed output layout names, used to check the produced file
-#: kept the channel count the project asked for.
-LAYOUT_CHANNELS = {
-    "mono": 1,
-    "stereo": 2,
-    "2.1": 3,
-    "3.0": 3,
-    "5.0": 5,
-    "5.1": 6,
-    "7.0": 7,
-    "7.1": 8,
-}
+# Speakers each claimed output layout names: defined once beside the layout set it
+# must agree with (``graph.LAYOUT_CHANNELS``) and imported at the top of this module.
 
 
 @dataclass(frozen=True)

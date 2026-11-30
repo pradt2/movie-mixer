@@ -8719,3 +8719,47 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   is under the truth — capacity work, existing follow-up TASK_30a. (2) The supported-layout set and
   the channel-count table are kept twice (`graph.SUPPORTED_LAYOUTS`, `exporter.LAYOUT_CHANNELS`) and
   prepared audio now depends on them agreeing; not investigated. DONE.
+
+## TASK_28b-read — Read prepared clip samples at exact byte offsets — DONE
+
+- Outcome: `GraphBuilder` takes an optional `{clip id: PreparedAudio}` map, passed through
+  `build_job`'s new optional `prepared_audio` argument (no caller wiring yet). When an `AudioItem`'s
+  own clip is listed, `_processed_clip_audio` branches to `_prepared_clip_audio`: a raw
+  `-f f32le -ar <rate> -ch_layout <layout> -skip_initial_bytes <pre_samples * channels * 4> -i <path>`
+  input (plain integer arithmetic, correct beyond 2 GiB), then `atrim` to `item.samples`,
+  `asetpts=PTS-STARTPTS` and the same `_aformat()`; no second tempo/fade/gain/resample, and the
+  concat/pad/mix assembly is untouched. `_check_prepared` refuses rate/layout/channel-count
+  disagreement with the job, a file whose size disagrees with the descriptor, and any slice outside
+  `pre_samples >= 0 and pre_samples + samples <= descriptor.samples` — never a padded composition.
+  `LAYOUT_CHANNELS` moved from `exporter` to `graph` (beside `SUPPORTED_LAYOUTS`, which settles the
+  doubled-table finding deferred by TASK_28b) and `BYTES_PER_SAMPLE` from `prepared_audio` to
+  `graph`; both modules import them, so the writer's size and the reader's offset stay one number.
+- Acceptance:
+  - late stereo slice read (`test_a_late_range_is_read_from_the_prepared_bytes`): real 44.1 kHz
+    stereo PCM source, left 330/660/990 Hz vs right 440/880/1320 Hz, tempo 25/24 + fades →
+    92 160 processed samples, prepared in full through `prepare_clip_audio`; window samples
+    77 777..83 332 (not a multiple of 1024, of 480 or of the channel count). The actual argv has
+    exactly one `-i`, preceded by `-f f32le -ar 48000 -ch_layout stereo
+    -skip_initial_bytes 622216` (= 77 777 x 2 x 4); the source path and any `-ss` are absent and
+    the graph contains no `atempo`/`afade`/`aresample`/`volume=`. The rendered range equals an
+    independent slice of the `FLOAT_PCM` contiguous render: 11 110 interleaved floats each,
+    worst difference `0.0`. Channel order is non-vacuous: Goertzel at 660 Hz exceeds 880 Hz by >4x
+    on the even floats and the reverse on the odd ones, and the window is mid-fade
+    (first-960 rms > 1.4x last-960 rms).
+  - refusals (`test_mismatched_or_truncated_prepared_descriptors_are_refused`): a slice ending
+    exactly at the stream end builds; one sample further raises `RenderConfigError`
+    ("run past the end"); rate 44 100, layout "mono" and channels 1 each raise; a preparation
+    truncated by 8 bytes, and one deleted, are refused ("promises … holds"). All refusals happen
+    at build time — no child is started.
+  - ordinary path unchanged (`test_items_without_a_descriptor_keep_the_existing_graph`): `build_job`
+    argv is byte-identical with no map, an empty map, or a map naming a different clip, and that
+    graph still carries `atempo`/`afade`/`aresample` and opens its source; the 42 existing
+    `tests/test_render_graph.py` argv/graph assertions pass untouched.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_audio_slice_reuse.py tests/test_render_graph.py`
+    → **exit 0**, 47 passed in 6.63 s, 0 skipped (first run: 3 failed, 44 passed — the fixture
+    guard expected a probe channel layout that ffprobe 9.0.2 does not record for PCM; guard fixed,
+    the named files rerun once);
+  - `.venv/bin/ruff check src/video_editor/render/graph.py src/video_editor/render/prepared_audio.py
+    src/video_editor/render/exporter.py tests/test_audio_slice_reuse.py` → `All checks passed!`, exit 0.
+- Deferred: none new. DONE.

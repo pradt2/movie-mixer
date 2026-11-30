@@ -98,6 +98,17 @@ How the plan maps onto FFmpeg
   track id: a float sum is not associative, so the order must be a property of the
   project rather than of the range being rendered, or a chunk and the whole export
   would sum the same samples differently.
+* **A clip with a prepared stream skips its whole contribution chain**: when the
+  caller hands the builder a ``{clip id: PreparedAudio}`` map (streams written by
+  :mod:`video_editor.render.prepared_audio` through the seam above), that clip
+  contributes a raw float PCM input instead — ``-f f32le -ar <rate>
+  -ch_layout <layout> -skip_initial_bytes <pre_samples * channels * 4> -i <path>``
+  (integer byte arithmetic, correct beyond 2 GiB), then ``atrim`` to the range's
+  sample count and ``asetpts=PTS-STARTPTS``. Those bytes **are** the clip's
+  processed samples, so no second tempo, fade, gain or resample runs over them,
+  and the format/track assembly downstream is unchanged. A descriptor that does
+  not describe this job's stream, a file shorter than the descriptor promises, or
+  a slice past the stream's end is refused, never padded into the composition.
 * Picture and audio are assembled as **two independent timelines** (picture by
   ``concat``, audio by globally anchored summation). Doing both inside one
   ``concat`` would let per-segment rounding of one stream drag the other.
@@ -118,10 +129,11 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..core.model import Clip, StreamSource, TrackKind
 from ..media.process import (
@@ -143,6 +155,9 @@ from .plan import (
     picture_sampling,
     picture_window_holds_a_picture,
 )
+
+if TYPE_CHECKING:  # reader side of the seam prepared_audio writes; no cycle, since
+    from .prepared_audio import PreparedAudio  # prepared_audio imports this module
 
 F = Fraction
 
@@ -173,6 +188,26 @@ SUPPORTED_LAYOUTS = frozenset(
 
 #: Spellings FFmpeg accepts that name a speaker position we do not claim to map.
 SIDE_LAYOUTS = frozenset({"quad(side)", "5.1(side)", "6.1(side)", "7.1(wide-side)"})
+
+#: Speakers each claimed output layout names. Used to check a produced file kept
+#: the channel count the project asked for, and to address prepared float PCM by
+#: byte offset - so it lives beside the layout set it must agree with.
+LAYOUT_CHANNELS = {
+    "mono": 1,
+    "stereo": 2,
+    "2.1": 3,
+    "3.0": 3,
+    "5.0": 5,
+    "5.1": 6,
+    "7.0": 7,
+    "7.1": 8,
+}
+
+#: Bytes per channel per sample in a prepared ``f32le`` stream: one little-endian
+#: 32-bit float, nothing else. The writer sizes, and the reader seeks by, exactly
+#: ``samples * channels * BYTES_PER_SAMPLE`` - plain integer arithmetic, correct
+#: beyond 2 GiB where a late-film clip's processed prefix reaches.
+BYTES_PER_SAMPLE = 4
 
 
 def normalise_layout(layout: str) -> str:
@@ -619,6 +654,7 @@ class GraphBuilder:
         first_frame_of: FirstFrameLookup | None = None,
         previous_frame_of: FrameLookup | None = None,
         window_pictures_of: WindowPicturesLookup | None = None,
+        prepared_audio: Mapping[str, PreparedAudio] | None = None,
     ) -> None:
         self.plan = plan
         self.asset_paths = asset_paths
@@ -628,6 +664,10 @@ class GraphBuilder:
         self.first_frame_of = first_frame_of
         self.previous_frame_of = previous_frame_of
         self.window_pictures_of = window_pictures_of
+        #: prepared streams by clip id: a clip listed here contributes its
+        #: already-processed samples by byte-offset read instead of re-processing
+        #: the source (see :meth:`_prepared_clip_audio`)
+        self.prepared_audio = dict(prepared_audio or {})
         #: streams whose picture grid could not be anchored to an exact container
         #: timestamp, collected so the job can say so instead of hiding it
         self.unanchored: set[tuple[str, int]] = set()
@@ -1002,6 +1042,11 @@ class GraphBuilder:
             raise RenderConfigError(
                 f"Clip {clip.id} uses a {source.kind.value} stream as sound"
             )
+        prepared = self.prepared_audio.get(clip.id)
+        if prepared is not None:
+            # those bytes are already this clip's processed samples: re-read them,
+            # never run the tempo, fades, gain or resample over them a second time
+            return self._prepared_clip_audio(item, prepared)
         # The clip is built in full, from its own start, however much of it this
         # render range actually uses: that is what makes fades, tempo phase and
         # sample counts come out the same whether the composition is rendered in
@@ -1097,6 +1142,84 @@ class GraphBuilder:
         return out
 
     # ------------------------------------------------------------ prepared audio
+    def _prepared_clip_audio(self, item: AudioItem, descriptor: PreparedAudio) -> str:
+        """This clip's range piece, read straight out of its prepared stream.
+
+        :mod:`.prepared_audio` wrote exactly what :meth:`processed_clip_audio`
+        produces, so the contribution is a byte-offset read, not a re-processing:
+        the raw ``f32le`` demuxer needs no seek flags - ``-skip_initial_bytes``
+        *is* the seek, landing on the first byte of clip sample ``pre_samples``
+        (``pre_samples * channels * 4``, integer arithmetic). Trimming to
+        ``item.samples`` and rebasing the stamps is all that remains; the format,
+        track assembly and mix downstream then see exactly the stream shape the
+        normal chain would have handed them. A clip contributes once per plan, so
+        its raw input is opened once and not shared through ``_input_ids``.
+        """
+        self._check_prepared(item, descriptor)
+        offset = item.pre_samples * descriptor.channels * BYTES_PER_SAMPLE
+        index = len(self.inputs)
+        self.inputs.append([
+            "-f", "f32le",
+            "-ar", str(descriptor.sample_rate),
+            "-ch_layout", descriptor.channel_layout,
+            "-skip_initial_bytes", str(offset),
+            "-i", str(descriptor.path),
+        ])
+        chain = [
+            f"atrim=start_sample=0:end_sample={item.samples}",
+            "asetpts=PTS-STARTPTS",
+            self._aformat(),
+        ]
+        sliced = self._label("as")
+        self.filter_parts.append(f"[{index}:a:0]{','.join(chain)}[{sliced}]")
+        return sliced
+
+    def _check_prepared(self, item: AudioItem, descriptor: PreparedAudio) -> None:
+        """Refuse a prepared stream that does not describe this contribution.
+
+        A different rate, layout or channel count would reinterpret every byte as
+        a different signal; a stream shorter than its descriptor promises, or a
+        slice running past its end, would silently pad the composition with
+        material that is not there. Each refusal names the numbers that disagree.
+        """
+        clip_id = item.clip.id
+        layout = normalise_layout(descriptor.channel_layout)
+        if layout != self.layout:
+            raise RenderConfigError(
+                f"prepared audio for clip {clip_id} is in "
+                f"{descriptor.channel_layout!r}, but this job outputs {self.layout!r}; "
+                "its bytes would be read as a different signal"
+            )
+        channels = LAYOUT_CHANNELS.get(layout)
+        if channels is None or descriptor.channels != channels:
+            raise RenderConfigError(
+                f"prepared audio for clip {clip_id} claims {descriptor.channels} "
+                f"channel(s), but layout {descriptor.channel_layout!r} has {channels}"
+            )
+        rate = self.plan.quantisation.sample_rate
+        if descriptor.sample_rate <= 0 or descriptor.sample_rate != rate:
+            raise RenderConfigError(
+                f"prepared audio for clip {clip_id} is at {descriptor.sample_rate} Hz, "
+                f"but this job counts samples at {rate} Hz"
+            )
+        try:
+            actual = Path(descriptor.path).stat().st_size
+        except OSError:
+            actual = -1
+        if actual != descriptor.byte_size:
+            raise RenderConfigError(
+                f"prepared audio for clip {clip_id} promises {descriptor.byte_size} "
+                f"bytes at {descriptor.path} but the file holds {actual}; reading it "
+                "would pad the composition with samples that are not there"
+            )
+        end = item.pre_samples + item.samples
+        if item.pre_samples < 0 or end > descriptor.samples:
+            raise RenderConfigError(
+                f"clip {clip_id} wants output samples {item.pre_samples}..{end} of "
+                f"prepared audio that holds only {descriptor.samples}; the slice would "
+                "run past the end of the stream"
+            )
+
     def processed_clip_audio(self, item: AudioItem) -> str:
         """The seam :mod:`.prepared_audio` uses: one clip's own processed stream.
 
@@ -1192,6 +1315,7 @@ def build_job(
     first_frame_of: FirstFrameLookup | None = None,
     previous_frame_of: FrameLookup | None = None,
     window_pictures_of: WindowPicturesLookup | None = None,
+    prepared_audio: Mapping[str, PreparedAudio] | None = None,
 ) -> RenderJob:
     """Full FFmpeg argv for one plan (single process, one encoder pass).
 
@@ -1202,10 +1326,16 @@ def build_job(
     material (see :func:`picture_filter_chain`); they are optional, and a graph that
     could not get them says so in :attr:`RenderJob.unanchored` /
     :attr:`RenderJob.inexact_picture` rather than pretending the picture is exact.
+
+    ``prepared_audio`` maps clip ids to streams prepared by
+    :mod:`video_editor.render.prepared_audio`; a clip listed there contributes its
+    already-processed samples by byte-offset read (see
+    :meth:`GraphBuilder._prepared_clip_audio`) instead of re-processing its source.
+    Clips not listed, and every picture item, are exactly as before.
     """
     builder = GraphBuilder(
         plan, asset_paths, sources, ffmpeg, time_base_of, first_frame_of,
-        previous_frame_of, window_pictures_of,
+        previous_frame_of, window_pictures_of, prepared_audio,
     )
     video_label = builder.build_video()
     audio_label = builder.build_audio()

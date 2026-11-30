@@ -42,12 +42,14 @@ from pathlib import Path
 
 from ..core.model import StreamSource
 from ..fs.identity import Identity, check
-from .exporter import LAYOUT_CHANNELS, RenderCancelled, RenderError, _run
-from .graph import build_audio_prefix_job, normalise_layout
+from .exporter import RenderCancelled, RenderError, _run
+from .graph import (
+    BYTES_PER_SAMPLE,
+    LAYOUT_CHANNELS,
+    build_audio_prefix_job,
+    normalise_layout,
+)
 from .plan import RenderPlan
-
-#: one little-endian 32-bit float per channel per sample, nothing else
-BYTES_PER_SAMPLE = 4
 
 
 @dataclass(frozen=True)
