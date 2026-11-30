@@ -44,14 +44,18 @@ argument plus its NUL, i.e. the block ``execve`` is handed).
 render rows - the exporter's own ``render()`` for one bounded window (n=3) and for the
 whole composition (n=1): wall clock from request to published file, the chunks the
 exporter chose, the sample and frame counts of the produced file as the product itself
-measured them, and, from a concurrent ``/proc`` sampler, the command lines that really
-executed - so the input/branch/byte figures on those rows are read off a live child,
-not off a prediction.
+measured them, and, when the concurrent ``/proc`` sampler happens to be looking while
+one runs, the command line of a live ``-filter_complex`` child. Both ranges are
+supported, so a refusal or a failed render of either is a failed check and the script
+exits non-zero. The live-child figures are optional telemetry: when the sampler misses
+the child they are printed as unavailable, never as zero bytes or zero memory, and the
+built argv of the graph rows stays the measurement.
 
 memory lines - whole-process ``VmRSS``/``VmHWM`` (the same ``/proc/self/status``
 reading the scaling report uses), the kernel's high-water mark for waited-for children
-(``RUSAGE_CHILDREN.ru_maxrss``, the largest single child), and the highest ``VmHWM``
-seen for a sampled FFmpeg child. A sampled child value says it is a sample.
+(``RUSAGE_CHILDREN.ru_maxrss``: the largest waited-for child over the whole run, which
+no single graph of this run owns), and the highest ``VmHWM`` seen for a sampled FFmpeg
+child. A sampled child value says it is a sample; an unobserved one says unavailable.
 
 What is not measured, stated rather than left to be inferred
 ------------------------------------------------------------
@@ -432,10 +436,11 @@ def graph_rows(project: Project, paths: dict[str, Path], start: F, end: F,
     measures the graph it produces instead of a description of it, and it is given the
     same ffmpeg path the exporter resolves; the only difference from the command line a
     real child carries is the staging file name the exporter writes
-    (``<name>.<token>.partial.mp4``). Planning sits outside the timed job call, and
-    whether this exact argv is what runs is said on the render row: past
-    ``MAX_ITEMS_PER_GRAPH`` items the exporter re-plans and re-builds per chunk instead
-    of running this one.
+    (``<name>.<token>.partial.mp4``). Planning sits outside the timed job call, and the
+    render row's chunk count says whether this one graph ran or the exporter planned per
+    chunk: past ``MAX_ITEMS_PER_GRAPH`` items it re-plans and re-builds for each chunk
+    instead of running this one. A live child's own argv is the direct comparison with
+    this text, when the sampler catches that child.
     """
     sources = {(source.asset_id, source.stream_index): source for source in project.sources}
     window = scaling.window(start, end)
@@ -592,8 +597,9 @@ def render_once(project: Project, paths: dict[str, Path], start: F, end: F,
 class Observation:
     """What one render request did, as the product and the sampler reported it.
 
-    ``error`` is not this script's failure: it is the exporter's own refusal, kept so
-    the report says what the product decided about that range instead of losing it.
+    ``error`` is the exporter's own refusal, kept so the report says what the product
+    decided about that range; a supported range that refuses is a required result that
+    did not happen, so it fails the run.
     """
 
     elapsed: float
@@ -607,8 +613,11 @@ class Observation:
     file_bytes: int
     graph_children: int
     busiest_children: int
-    #: one entry per FFmpeg child that ran a filter graph for this destination: one
-    #: for a single-graph range, one per chunk when the exporter chunked it
+    #: sampled live-graph children: one entry per FFmpeg child that ran a filter graph
+    #: for this destination (one for a single-graph range, one per chunk when the
+    #: exporter chunked it), empty when the sampler caught none - and then the two
+    #: sampled child-memory fields below are 0 because nothing was seen, which the
+    #: report prints as unavailable, never as a measured zero
     graph_counts: tuple[GraphCounts, ...]
     child_hwm_kib: int
     child_peaks: tuple[tuple[str, int], ...]
@@ -666,9 +675,11 @@ def render_rows(project: Project, plan: RenderPlan, paths: dict[str, Path], star
                 repeats: int, evidence: Evidence) -> list[scaling.Row]:
     """Render one range *repeats* times through the product path and report it.
 
-    A refusal by the exporter is recorded as an outcome of that range, said out loud,
-    and left out of the timed rows: a number for a render that published nothing would
-    be a number for nothing.
+    Both ranges here are supported by the product, so a refusal or a failed render of
+    either is a required result that did not happen and fails the run; it is also left
+    out of the timed rows, because a number for a render that published nothing would be
+    a number for nothing. Live-child sampling is the opposite kind of observation: a
+    missed child is optional telemetry printed as unavailable.
     """
     window = scaling.window(start, end)
     tolerance = F(1) / plan.quantisation.frame_rate + AUDIO_PADDING_SECONDS
@@ -690,12 +701,22 @@ def render_rows(project: Project, plan: RenderPlan, paths: dict[str, Path], star
             continue
         peaks = ", ".join(f"{role} {high / 1024:.1f} MiB" for role, high
                           in seen.child_peaks)
-        print(f"   FFmpeg children seen for {destination.name}: {peaks}")
+        if peaks:
+            print(f"   FFmpeg children seen for {destination.name}: {peaks}")
+        else:  # optional telemetry missing: say so instead of printing an empty list
+            print(f"   FFmpeg children seen for {destination.name}: unavailable - the "
+                  f"{SAMPLE_INTERVAL_S * 1000:.0f} ms sampler saw no child of this "
+                  "render")
         if seen.error is not None:
-            evidence.note(f"{label} {window}: the exporter refused the range - "
-                          f"{seen.error}")
-            print(f"   render {destination.name}: refused, {seen.graph_children} graph "
-                  f"child(ren) ran first")
+            # this range is a supported one, so the exporter publishing it is required:
+            # a refusal fails the run, where a missed sampler hit would not
+            evidence.check(
+                f"{label} {window}: the exporter rendered this required range instead "
+                "of refusing it",
+                False,
+                f"{destination.name}: refused - {seen.error}; {seen.graph_children} "
+                "graph child(ren) ran first",
+            )
             continue
         evidence.check(
             f"{label}: the published file probes to the range that was asked for",
@@ -724,40 +745,48 @@ def render_rows(project: Project, plan: RenderPlan, paths: dict[str, Path], star
         )
         if seen.graph_counts:
             graph_seen += 1
-        else:  # the sampler is sampled: saying so is better than a silent zero
-            print(f"   no -filter_complex child of this render was caught by the "
-                  f"{SAMPLE_INTERVAL_S * 1000:.0f} ms sampler; its command line and "
-                  f"memory are not in this run's numbers")
-        for number, counts in enumerate(seen.graph_counts):
-            print(f"   graph child {number + 1} of {destination.name}: "
-                  f"{counts.detail('counted from the live child argv')}")
+            for number, counts in enumerate(seen.graph_counts):
+                print(f"   graph child {number + 1} of {destination.name}: "
+                      f"{counts.detail('counted from the live child argv')}")
+        else:  # the sampler is sampled: unavailable is the honest answer, not a zero
+            print(f"   live -filter_complex child of {destination.name}: unavailable - "
+                  f"none of this render's children was caught by the "
+                  f"{SAMPLE_INTERVAL_S * 1000:.0f} ms sampler, so its command line and "
+                  "memory are not in this run's numbers")
         graph_peak_kib = max([seen.child_hwm_kib, graph_peak_kib])
         other_peak_kib = max([seen.child_hwm_kib, other_peak_kib,
                               *(high for _role, high in seen.child_peaks)])
+        graph_hwm = (f"{seen.child_hwm_kib / 1024:.1f} MiB" if seen.graph_counts
+                     else "unavailable")
         print(f"   render {destination.name}: chunks {seen.chunks}, "
               f"{seen.produced_frames}/{plan.total_frames} picture frames, produced "
               f"{float(seen.produced_duration):.3f} s, {seen.busiest_children} child(ren) "
               "alive at the busiest sample, graph children peak VmHWM "
-              f"{seen.child_hwm_kib / 1024:.1f} MiB, warnings "
+              f"{graph_hwm}, warnings "
               f"{list(seen.warnings) or 'none'}")
         samples.append(seen.elapsed)
         argv_sizes.extend(counts.argv_bytes for counts in seen.graph_counts)
     if not samples:
         return []
-    evidence.check(
-        f"{label}: at least one FFmpeg child running this range's filter graph was "
-        "sampled while it ran",
+    evidence.optional(
+        f"{label}: an FFmpeg child running this range's filter graph was sampled while "
+        "it ran",
         graph_seen > 0,
         f"caught in {graph_seen} of {len(samples)} render(s) of {window}; "
         f"{len(argv_sizes)} graph command line(s) counted",
     )
-    spread = ("same argv on every repeat" if len(set(argv_sizes)) == 1
-              else "graph argv bytes " + ", ".join(str(size) for size in argv_sizes))
+    if argv_sizes:
+        spread = ("live-child argv the same on every repeat"
+                  if len(set(argv_sizes)) == 1
+                  else "graph argv bytes " + ", ".join(str(size) for size in argv_sizes))
+    else:
+        spread = "live-child argv unavailable"
+    graph_peak = f"{graph_peak_kib / 1024:.1f} MiB" if graph_seen else "unavailable"
+    other_peak = f"{other_peak_kib / 1024:.1f} MiB" if other_peak_kib else "unavailable"
     row = scaling.sample_row(
         f"render {label} {window}", len(plan.audio_items), samples,
-        f"{plan.total_samples} samples/channel planned, {spread}, peak FFmpeg child "
-        f"VmHWM {other_peak_kib / 1024:.1f} MiB ({graph_peak_kib / 1024:.1f} MiB of it "
-        "in a graph child)",
+        f"{plan.total_samples} samples/channel planned, {spread}, peak sampled FFmpeg "
+        f"child VmHWM {other_peak} ({graph_peak} of it in a graph child)",
     )
     return [row]
 
@@ -768,27 +797,31 @@ def render_rows(project: Project, plan: RenderPlan, paths: dict[str, Path], star
 class Evidence:
     """Completion evidence: rows are only worth printing if the work really ran.
 
-    A *note* is different from a failed check: it is something the product did that is
-    worth recording (a refusal, for instance) without this script claiming either that
-    it measured a render or that the product's own check is broken.
+    A required result that did not happen - a refused or failed render, a published
+    file that does not match the plan - is a failed *check* and makes the run exit
+    non-zero. An observation that is only available when the sampling happens to catch
+    it is *optional*: reporting it unavailable is a complete answer, not a failure.
     """
 
     def __init__(self) -> None:
         self.failures = 0
-        self.notes: list[str] = []
 
     def check(self, label: str, ok: bool, detail: str = "") -> None:
         print(f"{'observed  ' if ok else 'NOT OBSERVED'} {label}: {detail}")
         if not ok:
             self.failures += 1
 
-    def note(self, text: str) -> None:
-        print(f"FOUND       {text}")
-        self.notes.append(text)
+    def optional(self, label: str, ok: bool, detail: str = "") -> None:
+        """Report an optional observation; a missing one is never a failed check."""
+        print(f"{'observed    ' if ok else 'unavailable'} {label}: {detail}")
 
 
 def children_peak_kib() -> int:
-    """Kernel high-water RSS of the largest waited-for child, in KiB."""
+    """Kernel high-water RSS of the largest waited-for child over the whole run, KiB.
+
+    One number for the process's whole child history: the largest child that ran at any
+    point between the two readings, never the memory of one particular graph.
+    """
     return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 
 
@@ -844,10 +877,13 @@ def limits_lines() -> list[str]:
         "is built and sized but never executed, because that range is past the "
         "exporter's per-graph item limit and the product chunks it instead - the "
         "measured whole-range render is that chunked path, with its child count shown",
-        f"  child command lines and child memory are a sampled /proc view at "
-        f"{SAMPLE_INTERVAL_S * 1000:.0f} ms: a child that begins and ends between "
-        "samples is not seen, and this process's VmRSS/VmHWM and the children's kernel "
-        "high-water mark are whole-run numbers, never attributed to a row",
+        f"  child command lines and child memory are optional /proc telemetry sampled "
+        f"at {SAMPLE_INTERVAL_S * 1000:.0f} ms: a child that begins and ends between "
+        "samples is not seen, and what depends on it then says unavailable instead of "
+        "zero. Only the two required renders and what the product measured about their "
+        "published files are completion evidence, and a refusal or failure of either "
+        "makes this script exit non-zero; this process's VmRSS/VmHWM and the children's "
+        "kernel high-water mark are whole-run numbers, never attributed to a row",
         "  no thresholds and no verdict: no number here is called good or bad, and no "
         "extrapolation is offered anywhere",
     ]
@@ -928,18 +964,14 @@ def main(argv: list[str] | None = None) -> int:
         growth = (children_after - children_before) / 1024
         print(f"   memory after the renders (whole process, not a row): RSS "
               f"{after[0]:.1f} MiB, process peak for the run {after[1]:.1f} MiB; the "
-              f"largest waited-for child (RUSAGE_CHILDREN.ru_maxrss) reached "
-              f"{largest_child:.1f} MiB, {growth:.1f} MiB above its "
+              f"largest waited-for child over the run "
+              f"(RUSAGE_CHILDREN.ru_maxrss, one whole-run figure, not attributed to "
+              f"any graph) reached {largest_child:.1f} MiB, {growth:.1f} MiB above its "
               f"{children_before / 1024:.1f} MiB mark from before the renders")
 
     print()
     for line in limits_lines():
         print(line)
-    if evidence.notes:
-        print("\nproduct behaviour recorded while measuring (each one is also in the "
-              "progress notes of the task that ran this):")
-        for text in evidence.notes:
-            print(f"  {text}")
     print(f"\n{'NOT OBSERVED' if evidence.failures else 'COMPLETE'}: "
           f"{evidence.failures} completion evidence check(s) did not hold")
     return 1 if evidence.failures else 0

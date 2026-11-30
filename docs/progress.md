@@ -8612,3 +8612,57 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   - `.venv/bin/ruff check src/video_editor/render/graph.py src/video_editor/render/cache.py
     tests/test_render_audio_timing.py` → `All checks passed!`, exit 0.
 - Deferred: none observed within this task's checks. DONE.
+
+## TASK_28a-fix2 — Live-child sampling is optional telemetry, required renders are gates — DONE
+
+- Outcome: `scripts/diagnostics/dense_audio.py` only; its `/proc` sampler is untouched. What
+  changed is what a miss costs. The live `-filter_complex` observations (branch/input/argv
+  counts, child `VmHWM`) are reported through a new `Evidence.optional`, which prints
+  `unavailable` and never increments `failures`, so the per-render lines and the timed row
+  now say unavailable where they used to print `0.0 MiB`, an empty `graph argv bytes ,` or a
+  `same argv on every repeat` claim over no samples. The opposite kind of observation is now
+  a gate: `render_rows` counts the exporter's refusal of a supported range as a failed
+  `evidence.check` (it was only a `FOUND` note before), so a required render that publishes
+  nothing exits 1 again; `Evidence.note`/`notes` had no other user and went with it.
+  `RUSAGE_CHILDREN.ru_maxrss` is printed as one whole-run figure - "largest waited-for child
+  over the run … not attributed to any graph" - and the docstrings and the limits list now
+  separate required evidence from optional telemetry. Fixture, settings, product and
+  validation tolerances unchanged.
+- Acceptance:
+  - required real renders pass and the command exits 0 while live-child data is unavailable
+    (`/tmp/opencode/task28a-fix2/dense-audio.log`): all 12 product checks printed `observed`
+    (both ranges probe inside the exporter's own 0.083 s tolerance; decoded 576 000 / +0 and
+    1 440 099 / +99 samples inside `exporter.validate_output`'s +2048/-1; progress ends at
+    1.0), the sampler again caught no `-filter_complex` child (0 of 3 window, 0 of 1 whole)
+    and the run ends `COMPLETE: 0 completion evidence check(s) did not hold`;
+  - missing-observation branch: `render_rows`'s `else` of `if seen.graph_counts:`
+    (dense_audio.py:751-755), `evidence.optional` (:771-777, printed at log:52,60), the
+    `graph_hwm` guard (:759-760, "graph children peak VmHWM unavailable", log:39,45,51,59)
+    and the `spread`/`graph_peak`/`other_peak` guards (:778-785, "live-child argv
+    unavailable", log:53,61); `Evidence.optional` (:814-816) does not touch `failures`;
+  - refusal/failed-output branch: `if seen.error is not None:` → `evidence.check(…, False, …)`
+    at :710-720, next to the existing crash path `except Exception` at :698-700; both feed
+    `return 1 if evidence.failures else 0` (:977). Not exercised by this run (both supported
+    ranges rendered); the counted-failure → exit 1 mechanism itself is what TASK_27b's
+    `dense-audio.log:52,60,72` showed.
+  - before/after, same script and fixture, TASK_27b log → this log: built graph rows
+    identical - `build_job [8..20)` 58 inputs / 126 branches / `amix` 6 / 54 silence sources
+    / 22 162 B graph / 27 526 B argv, `build_job [0..30)` 132 / 278 / 6 / 132 / 49 699 B /
+    61 522 B; every product-measured output figure identical - 12.000 s and 30.002 s probe,
+    576 000 and 1 440 099 decoded samples, 300/300 and 750/750 frames, chunks 1 and 2.
+    Rows that moved: window render median 1.951 → 2.635 s (best 2.555, worst 2.760), whole
+    6.319 → 6.673 s, largest waited-for child 816.0 → 815.9 MiB (748.8 MiB above the 67.2
+    MiB pre-render mark), process RSS 27.0 → 27.0 MiB. Exit 1 → exit 0.
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/dense_audio.py` once → **exit 0**,
+    72 lines, empty stderr, Python 3.15.2 with ffmpeg/ffprobe 9.0.2
+    (`/tmp/opencode/task28a-fix2/dense-audio.log`);
+  - `.venv/bin/ruff check scripts/diagnostics/dense_audio.py` → `All checks passed!`, exit 0.
+- Deferred: (1) against a byte-identical built argv the window render median is 35 % above
+  TASK_27b's run (1.951 → 2.635 s) and `build_plan` moved too (17.61 → 28.49 ms whole; the
+  window render also reported 4 progress values where that run reported 3)
+  (`task28a-fix2/dense-audio.log:27,29,53` vs `task27b/dense-audio.log:27,29,53`); no product
+  code changed in this task and the cause was not investigated - the post-TASK_28b4 range-cost
+  review owns it. (2) The sampler missed every live `-filter_complex` child for the third
+  consecutive log; unchanged by design ("do not enhance the sampler"), so those rows stay
+  unavailable. DONE.
