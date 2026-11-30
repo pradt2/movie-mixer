@@ -14,11 +14,17 @@ Semantics (binding, from AGENTS.md):
   for concurrent rendering (everything here is frozen/structurally shared).
 - Output end = maximum end of *all* clips (including muted/disabled tracks)
   so toggles do not shift duration; empty composition has duration zero.
+- Stable-id lookups (``clip``, ``track``, ``source``, ``clips_on_track``,
+  ``linked_clips``) use maps built once per immutable snapshot (TASK_25), so
+  they answer with the records that snapshot carries. Interval/point queries are
+  still scans of ``clips`` (TASK_25b).
 """
 
 from __future__ import annotations
 
+import functools
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
@@ -179,6 +185,59 @@ def envelope_gain(clip: Clip, output_time: Fraction) -> Fraction:
 
 
 @dataclass(frozen=True)
+class _IdIndex:
+    """Stable-id maps for one immutable snapshot (TASK_25).
+
+    Built once per :class:`Project` from its own record tuples, and holding only
+    references to those same records: an entry ``is`` the record that snapshot
+    carries, so no lookup can answer with another snapshot's equal record. There
+    is no cache outside the snapshot, and ``replace()`` gives the new snapshot a
+    fresh index of its own.
+
+    Every map keeps the first record of a repeated id/key, which is what a linear
+    scan returns. ``clips_by_track`` holds each track's clips in output order
+    (a stable sort of project order, so a tie keeps project order) and
+    ``clips_by_link_group`` holds each group in project order; a clip with a
+    ``link_group`` is always a member of its own group's entry.
+    """
+
+    tracks_by_id: dict[str, Track]
+    clips_by_id: dict[str, Clip]
+    sources_by_key: dict[tuple[str, int], StreamSource]
+    clips_by_track: dict[str, tuple[Clip, ...]]
+    clips_by_link_group: dict[str, tuple[Clip, ...]]
+
+    @classmethod
+    def build(cls, project: Project) -> _IdIndex:
+        tracks: dict[str, Track] = {}
+        for track in project.tracks:
+            tracks.setdefault(track.id, track)
+        clips: dict[str, Clip] = {}
+        by_track: dict[str, list[Clip]] = defaultdict(list)
+        by_group: dict[str, list[Clip]] = defaultdict(list)
+        for clip in project.clips:
+            clips.setdefault(clip.id, clip)
+            by_track[clip.track_id].append(clip)
+            if clip.link_group is not None:
+                by_group[clip.link_group].append(clip)
+        sources: dict[tuple[str, int], StreamSource] = {}
+        for source in project.sources:
+            sources.setdefault(source.key, source)
+        return cls(
+            tracks_by_id=tracks,
+            clips_by_id=clips,
+            sources_by_key=sources,
+            clips_by_track={
+                track_id: tuple(sorted(on_track, key=lambda c: c.output_start))
+                for track_id, on_track in by_track.items()
+            },
+            clips_by_link_group={
+                group: tuple(members) for group, members in by_group.items()
+            },
+        )
+
+
+@dataclass(frozen=True)
 class Project:
     """Immutable composition snapshot. Commands return new instances."""
 
@@ -188,33 +247,36 @@ class Project:
     clips: tuple[Clip, ...] = ()
 
     # ------------------------------------------------------------- lookups
+    @functools.cached_property
+    def _id_index(self) -> _IdIndex:
+        """The snapshot's id maps, built on first use (TASK_25).
+
+        Not a dataclass field: ``Project`` equality, hashing and serialization
+        stay exactly the field tuples they were. The build reads only the
+        immutable fields, so two threads sharing one snapshot can at worst build
+        an equivalent index twice; a snapshot never reads another's.
+        """
+        return _IdIndex.build(self)
+
     def track(self, track_id: str) -> Track | None:
-        for track in self.tracks:
-            if track.id == track_id:
-                return track
-        return None
+        return self._id_index.tracks_by_id.get(track_id)
 
     def clip(self, clip_id: str) -> Clip | None:
-        for clip in self.clips:
-            if clip.id == clip_id:
-                return clip
-        return None
+        return self._id_index.clips_by_id.get(clip_id)
 
     def source(self, asset_id: str, stream_index: int) -> StreamSource | None:
-        for source in self.sources:
-            if source.asset_id == asset_id and source.stream_index == stream_index:
-                return source
-        return None
+        return self._id_index.sources_by_key.get((asset_id, stream_index))
 
     def clips_on_track(self, track_id: str) -> tuple[Clip, ...]:
-        on_track = (c for c in self.clips if c.track_id == track_id)
-        return tuple(sorted(on_track, key=lambda c: c.output_start))
+        return self._id_index.clips_by_track.get(track_id, ())
 
     def linked_clips(self, clip_id: str) -> tuple[Clip, ...]:
         clip = self.clip(clip_id)
-        if clip is None or clip.link_group is None:
-            return (clip,) if clip else ()
-        return tuple(c for c in self.clips if c.link_group == clip.link_group)
+        if clip is None:
+            return ()
+        if clip.link_group is None:
+            return (clip,)
+        return self._id_index.clips_by_link_group[clip.link_group]
 
     # ------------------------------------------------------------- queries
     def output_end(self) -> Fraction:

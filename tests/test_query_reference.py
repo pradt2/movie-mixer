@@ -15,6 +15,12 @@ overlap, multi-track results in original project order rather than time
 order, muted/disabled tracks, exactly-touching and zero-width windows (whose
 current behaviour is a point probe, recorded below), and missing ids.
 
+TASK_25 indexed the stable-id lookups (``clip``, ``track``, ``source``,
+``clips_on_track``, ``linked_clips``) with maps built once per snapshot. The same
+references still decide those answers here, now compared by identity as well as
+equality - an entry has to be the record *that* snapshot carries, so the checks
+run over snapshots produced by an edit, a relink and an undo.
+
 Two current-semantics observations are recorded, not changed (this is a
 preparation task). A clip whose ``track_id`` names no track is *excluded* by
 ``audio_clips_at`` (its track lookup fails) but *included* by
@@ -41,6 +47,13 @@ sys.path.insert(0, str(ROOT / "scripts" / "diagnostics"))
 
 import project_scaling  # noqa: E402
 
+from core_helpers import add_clip, make_base, video_source  # noqa: E402
+from video_editor.core.commands import (  # noqa: E402
+    LinkClipsCommand,
+    MoveClipCommand,
+    RelinkAssetCommand,
+)
+from video_editor.core.history import ProjectSession  # noqa: E402
 from video_editor.core.model import (  # noqa: E402
     Clip,
     Project,
@@ -71,6 +84,28 @@ def ref_source(project: Project, asset_id: str, stream_index: int) -> StreamSour
         if source.asset_id == asset_id and source.stream_index == stream_index:
             return source
     return None
+
+
+def ref_clips_on_track(project: Project, track_id: str) -> tuple[Clip, ...]:
+    """Every clip naming ``track_id``, in output order.
+
+    Whether such a track exists filters nothing: the answer is about the clips.
+    """
+    on_track = [clip for clip in project.clips if clip.track_id == track_id]
+    return tuple(sorted(on_track, key=lambda clip: clip.output_start))
+
+
+def ref_linked_clips(project: Project, clip_id: str) -> tuple[Clip, ...]:
+    """The clip's whole link group in project order.
+
+    An unlinked clip is a group of one (itself); an unknown id answers empty.
+    """
+    clip = ref_clip(project, clip_id)
+    if clip is None:
+        return ()
+    if clip.link_group is None:
+        return (clip,)
+    return tuple(c for c in project.clips if c.link_group == clip.link_group)
 
 
 def ref_video_clip_at(project: Project, t: F) -> Clip | None:
@@ -198,6 +233,150 @@ def test_id_lookups_match_references():
     assert p.source("aa", 1) == ref_source(p, "aa", 1) is not None
     assert p.source("aa", 0) is None and ref_source(p, "aa", 0) is None
     assert p.source("nope", 1) is None and ref_source(p, "nope", 1) is None
+
+
+def test_clips_on_track_and_link_lookups_match_references():
+    p = tiny_project()
+    known_tracks = (
+        # (track id, expected ids in output order, which is not project order)
+        ("vtop", ("top1", "late")),
+        ("vbot", ("low",)),
+        ("voff", ("hidden",)),  # a disabled track still owns its clips
+        ("adis", ("ad1", "ad2")),
+        ("a2", ("a2c",)),
+        ("amut", ("mut",)),
+        ("aoff", ("off",)),
+        ("gone", ("orphan",)),  # the track does not exist; the clips still answer
+        ("nope", ()),  # no clip names that track
+    )
+    for track_id, expected in known_tracks:
+        found = p.clips_on_track(track_id)
+        assert found == ref_clips_on_track(p, track_id)
+        assert ids(found) == expected
+    for clip_id in ("late", "hidden", "orphan"):
+        assert p.linked_clips(clip_id) == ref_linked_clips(p, clip_id)
+        assert ids(p.linked_clips(clip_id)) == (clip_id,)  # no group: a group of one
+    missing = p.linked_clips("nope")
+    assert missing == ref_linked_clips(p, "nope") == ()
+
+
+def test_repeated_ids_answer_with_the_first_record():
+    """An id map must keep a scan's "first match wins" answer (TASK_25).
+
+    Repeated ids are not a valid composition - ``validate_project`` reports them -
+    but they are the one case where building a dict could change what a lookup
+    returns, so the scan's answer is pinned here for all three maps.
+    """
+    placed = Clip("dup", "va", 0, "twin", F(0), F(10), F(0))
+    other = Clip("dup", "va", 0, "twin", F(20), F(30), F(30))
+    p = Project(
+        sources=(
+            StreamSource("va", 0, TrackKind.VIDEO, F(0), F(100)),
+            StreamSource("va", 0, TrackKind.VIDEO, F(50), F(200)),
+        ),
+        tracks=(
+            Track("twin", TrackKind.VIDEO, "first"),
+            Track("twin", TrackKind.VIDEO, "second"),
+        ),
+        clips=(placed, other),
+    )
+    assert p.clip("dup") is placed and p.clip("dup") == ref_clip(p, "dup")
+    assert p.track("twin") is p.tracks[0] and p.track("twin") == ref_track(p, "twin")
+    assert p.source("va", 0) is p.sources[0]
+    assert p.source("va", 0) == ref_source(p, "va", 0)
+    # both records are still reachable by their own track placement
+    assert p.clips_on_track("twin") == ref_clips_on_track(p, "twin")
+    assert ids(p.clips_on_track("twin")) == ("dup", "dup")
+
+
+@pytest.mark.parametrize("size", sorted(project_scaling.SIZES))
+def test_indexed_id_lookups_answer_with_the_snapshot_own_records(size: str):
+    """Every hot id lookup on a seeded fixture returns the record it holds.
+
+    ``is`` against the independent reference is the point: an equal record from
+    somewhere else would pass ``==``. The fixtures carry no link groups, so
+    ``linked_clips`` is compared on the path the benchmark measures; the group
+    path is checked on a hand-made linked snapshot below.
+    """
+    project = project_scaling.build_project(size)
+    held = {id(clip) for clip in project.clips}
+    hits, misses = project_scaling.probe_clip_ids(project)
+    for clip_id in [*hits, *misses]:
+        assert project.clip(clip_id) is ref_clip(project, clip_id)
+    for track in project.tracks:
+        assert project.track(track.id) is ref_track(project, track.id)
+        found = project.clips_on_track(track.id)
+        assert found == ref_clips_on_track(project, track.id)
+        assert all(id(clip) in held for clip in found)
+    for source in project.sources:
+        assert project.source(source.asset_id, source.stream_index) is ref_source(
+            project, source.asset_id, source.stream_index
+        )
+    assert project.source("filmZ", 0) is ref_source(project, "filmZ", 0) is None
+    for missing_id in [*project_scaling.MISSING_CLIP_IDS, "gone"]:
+        assert project.clip(missing_id) is ref_clip(project, missing_id) is None
+        assert project.track(missing_id) is ref_track(project, missing_id) is None
+        assert project.clips_on_track(missing_id) == ref_clips_on_track(project, missing_id)
+        assert project.linked_clips(missing_id) == ref_linked_clips(project, missing_id) == ()
+    for clip_id in hits:
+        assert project.linked_clips(clip_id) == ref_linked_clips(project, clip_id)
+        assert ids(project.linked_clips(clip_id)) == (clip_id,)
+
+
+def test_edit_relink_and_undo_never_return_another_snapshot_record():
+    """The index belongs to one snapshot, so identity is the test (TASK_25).
+
+    Equality cannot separate a stale answer from a correct one, and snapshots
+    legitimately share records where nothing changed, so every assertion here
+    compares identity against the record that snapshot's own ``clips``/``sources``
+    tuple holds.
+    """
+    base = add_clip(make_base(), "c1", "vt", F(0), F(10))
+    base = add_clip(base, "c1a", "at", F(0), F(10), asset="aa", stream=1)
+    session = ProjectSession(base)
+    session.clear_history()
+
+    assert session.apply(LinkClipsCommand(("c1", "c1a")))
+    linked = session.project
+    assert session.apply(MoveClipCommand("c1", output_start=F(30)))
+    moved = session.project
+    assert session.apply(RelinkAssetCommand("va", (video_source("va", end=F(200)),)))
+    relinked = session.project
+
+    # each snapshot answers from its own records, present and missing
+    for snapshot in (base, linked, moved, relinked):
+        assert snapshot.clip("c1") is snapshot.clips[0]
+        assert snapshot.clip("c1a") is snapshot.clips[1]
+        assert snapshot.track("vt") is snapshot.tracks[0]
+        assert snapshot.clips_on_track("at") == (snapshot.clips[1],)
+        assert snapshot.source("aa", 1) is snapshot.sources[1]
+        assert snapshot.clip("nope") is None
+        assert snapshot.track("gone") is None
+        assert snapshot.clips_on_track("gone") == ()
+        assert snapshot.linked_clips("nope") == ()
+
+    # the link and the relink each made new records; no snapshot shares one
+    assert linked.clip("c1") is not base.clip("c1")
+    assert ids(linked.linked_clips("c1a")) == ("c1", "c1a")  # project order
+    assert linked.linked_clips("c1")[1] is linked.clips[1]
+    assert base.linked_clips("c1") == (base.clips[0],)  # the old snapshot is unlinked
+    assert moved.linked_clips("c1") == (moved.clips[0], moved.clips[1])
+    assert relinked.source("va", 0) is relinked.sources[0]
+    assert relinked.source("va", 0).end == F(200)
+    assert moved.source("va", 0).end == F(100)
+    # a sources-only relink shares the unchanged clips, and the index borrows them
+    assert relinked.clips is moved.clips and relinked.clip("c1") is moved.clip("c1")
+
+    # undo restores the earlier snapshot objects, and they still answer for themselves
+    assert session.undo() is moved
+    assert moved.clip("c1").output_start == F(30)
+    assert moved.source("va", 0) is moved.sources[0] and moved.source("va", 0).end == F(100)
+    assert session.undo() is linked
+    assert linked.clip("c1").output_start == F(0)
+    assert linked.clip("c1") is linked.clips[0]
+    assert linked.clip("c1") is not moved.clip("c1")
+    assert ids(linked.linked_clips("c1")) == ("c1", "c1a")
+    assert relinked.clip("c1") is relinked.clips[0]  # the undone snapshot is intact
 
 
 def test_video_point_winner_at_boundaries_gaps_and_stacks():

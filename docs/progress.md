@@ -7830,3 +7830,76 @@ test file was changed in this task.
   at 283 MiB (`dense-audio.log:34,53`; `dense-audio.prev.log:55,60`); the per-contribution
   `apad`+`atrim` padding is the obvious candidate and TASK_27b's graph work owns that, it is not
   investigated here. DONE.
+
+## TASK_25 — Stable-id lookups answered from a per-snapshot index — DONE
+
+- Outcome: `core/model.py` gained `_IdIndex`, five maps built from one snapshot's own record
+  tuples (tracks by id, clips by id, sources by `(asset_id, stream_index)`, clips by track in
+  output order, clips by link group in project order), cached on `Project` by a
+  `functools.cached_property` (`_id_index`) and used by `clip`, `track`, `source`,
+  `clips_on_track` and `linked_clips`: built on that snapshot's first id lookup, reused after
+  it. The interval/point queries (`output_end`, `video_clip_at`, `audio_clips_at`,
+  `clips_in_interval`) are untouched scans — TASK_25b. Each map keeps the *first* record of a
+  repeated id/key, which is what the scan returned, and its values are references to the
+  records that snapshot carries. The index is not a dataclass field, so `Project` equality,
+  hashing and document serialization are unchanged and `replace()`/`with_clips` give every new
+  snapshot an index of its own; nothing is cached outside or above the snapshot.
+- Acceptance:
+  - Id lookup equals the independent linear reference, present and missing: the existing
+    `tests/test_query_reference.py::test_id_lookups_match_references` plus new
+    `test_clips_on_track_and_link_lookups_match_references` (hand-listed expected ids,
+    including `clips_on_track("gone")` finding the orphan clip and an empty answer for an
+    unknown track), and at fixture scale
+    `test_indexed_id_lookups_answer_with_the_snapshot_own_records[1k/5k/10k]`, which compares
+    the five positional hits and both `MISSING_CLIP_IDS` with `ref_clip` **by identity** (`is`),
+    every track's tuple with `ref_clips_on_track`, every catalogue stream with `ref_source`, and
+    `linked_clips` with the new `ref_linked_clips`, plus the same lookups on ids
+    (`gone`, `filmZ#0`) no fixture contains. A map could also change *which* record a repeated
+    id answers, so `test_repeated_ids_answer_with_the_first_record` pins the scan's first-wins
+    answer for all three id maps.
+  - An edit, a relink and an undo cannot return another snapshot's record:
+    `test_edit_relink_and_undo_never_return_another_snapshot_record` applies `LinkClipsCommand`,
+    `MoveClipCommand` and `RelinkAssetCommand` through `ProjectSession` and asserts in all four
+    snapshots that `clip`/`track`/`source`/`clips_on_track` answer `is` that snapshot's own
+    `clips`/`sources` entry, that the old snapshot still answers unlinked
+    (`base.linked_clips("c1") == (base.clips[0],)`) while the linked one gives the group in
+    project order, that `moved`'s registered stream ends at 100 s while `relinked`'s ends at
+    200 s, and that after two undos `session.project is moved` then `is linked`, with
+    `linked.clip("c1") is not moved.clip("c1")` and `relinked.clip("c1") is relinked.clips[0]`.
+  - Id portion of the TASK_24 benchmark repeated (seed 24, median of 5; each row is one whole
+    fixed workload, not one operation). Before → after at 10k clips: `Project.clip (hit)`
+    605.0 → 2.4 µs, `Project.clip (miss)` 519.1 → 1.9 µs, `Project.track` 2.9 → 2.4 µs,
+    `Project.source` 3.4 → 3.4 µs, `Project.clips_on_track` 1.82 ms → 2.4 µs,
+    `Project.linked_clips` 263.0 → 2.0 µs. At 1k 53.4/43.4/2.9/3.9/351.9/22.8 µs →
+    2.8/1.9/2.4/3.8/2.4/2.0 µs; at 5k 296.7/224.8/2.9/3.4 µs, 1.17 ms, 123.3 µs →
+    2.4/2.0/2.4/3.8/2.0/2.4 µs. The report's growth block now reads 0.9×–1.2× for 10× clips on
+    all six rows (it read 11.3×, 12.0×, 1.0×, 0.9×, 5.2×, 11.5×). The work is now one index
+    build per snapshot: the first timed repeat of the first id row absorbs it
+    (`worst` 658.5 µs at 1k, 2.94 ms at 5k, 6.36 ms at 10k) while the medians are indexed.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_core_model.py tests/test_core_history.py tests/test_query_reference.py` → exit 0,
+    39 passed in 1.09 s (`/tmp/opencode/task25/pytest.log`). `tests/test_query_reference.py` had
+    8 tests before this task and has 14 now (3 new cases + one parametrized over the three sizes).
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/project_scaling.py --section ids` →
+    exit 0, one run, full stdout `/tmp/opencode/task25/scaling-ids.log`. Whole-process memory
+    (never attributed to a section): RSS after each fixture 27.3/29.5/32.2 MiB vs the
+    TASK_24-core 24.2/26.7/29.3; after that size's sections and a gc 27.6/29.5/31.1 vs
+    25.4/27.6/30.1 (that baseline ran all sections); run peak `VmHWM` 36.4 MiB vs 34.2. The
+    ~3 MiB offset is already there at 1k and is read before any index exists, so it is not
+    attributed to the index. `render_fingerprint` is unchanged within noise
+    (9.38/48.57/97.05 ms vs 9.20/47.17/94.73 ms) — it reads the fields, not the lookups.
+  - `.venv/bin/ruff check src/video_editor/core/model.py tests/test_query_reference.py` →
+    `All checks passed!`, exit 0.
+- Deferred: (1) `scripts/diagnostics/project_scaling.py` still prints the pre-index wording for
+    these rows — the `section_ids` docstring's "every one of these walks `project.clips` today"
+    (`:456`), its row details "a full scan and a sort each time", and `HOT_PATHS`' first two
+    entries (`:656-659`) — so the log's wording lags the code; the script is outside this
+    task's scope and its workload is unchanged, so the numbers above stay comparable.
+    (2) This run's fingerprint keys (1k `36b3f6a92efca30a32368d37`, 10k
+    `d711c2d50280b533cea311ff`) differ from the TASK_24-core log's
+    (`0be3e1de9b51807763ef7af9`, `7fd4e7819baf960425790f36`) for identical fixtures, range, scale
+    and preset: `render/cache.py:_asset_identity` folds the resolved *path* into the key and the
+    script writes its stand-in files into a fresh temp dir, so the script's "the fingerprint keys
+    below repeat run to run" note and TASK_24-core's key-reproducibility claim are not accurate
+    (`scaling-ids.log:19-20`). DONE.
