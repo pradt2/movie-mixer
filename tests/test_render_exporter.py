@@ -973,3 +973,64 @@ def test_cancelling_after_the_last_progress_publishes_nothing(
         render(request, cancel_event=threading.Event())
     assert not out.exists()
     assert list(tmp_path.glob("*.partial.*")) == []
+
+
+# --------------------------------------------------------------- progress accounting
+
+
+def test_chunked_progress_is_weighted_and_only_reaches_one_at_publish(
+    tmp_path, tools_ok, monkeypatch
+):
+    """Each chunk pays for its own frames, and 1.0 is publication's, not the join's.
+
+    Hand-calculated weights: three contiguous picture clips of 1 s, 2 s and 4 s are
+    chunk plans of **25, 50 and 100** of **175** output frames, so the encode stage
+    0.00-0.45 is shared in that ratio, the join takes 0.45-0.90, and the remaining
+    0.10 is the verification and publication nobody pretends to measure.
+    """
+    paths = real_paths(tmp_path)
+    out = tmp_path / "weighted.mp4"
+    project = add_clip(make_base(), "v1", "vt", ZERO, F(1))
+    project = add_clip(project, "v2", "vt", F(1), F(2))
+    project = add_clip(project, "v3", "vt", F(3), F(4))
+    # the shared stubs for the verification probes and the duration probe
+    fake_ffmpeg(monkeypatch, produced=F(7))
+
+    def run(job, on_progress=None, cancel_event=None):
+        # one FFmpeg invocation reports its own 0..1, and a real one repeats stamps
+        # and sometimes reports one from further back than the previous line
+        for fraction in (0.5, 0.4, 0.5, 1.0):
+            if on_progress is not None:
+                on_progress(fraction)
+        # a finished child leaves a file: publication needs one to put in place
+        Path(job.args[-1]).write_bytes(b"fake rendered media: never decoded")
+
+    monkeypatch.setattr("video_editor.render.exporter._run", run)
+    seen: list[tuple[float, bool]] = []
+    result = render(
+        request_for(project, out, asset_paths=paths, chunk_item_limit=1),
+        # what the destination looked like at the moment each number was reported
+        on_progress=lambda fraction: seen.append((fraction, out.exists())),
+    )
+    assert result.chunks == 3
+    values = [fraction for fraction, _ in seen]
+    # the child's 0.4 and its repeated 0.5 are dropped, not pushed at the caller
+    assert values == pytest.approx([
+        0.45 * 25 / 175 / 2,  # 0.0321  chunk 1 half-way
+        0.45 * 25 / 175,      # 0.0643  chunk 1 done
+        0.45 * 50 / 175,      # 0.1286  chunk 2 half-way
+        0.45 * 75 / 175,      # 0.1929  chunk 2 done
+        0.45 * 125 / 175,     # 0.3214  chunk 3 half-way
+        0.45,                 #         every encode done: 45 % of the job, not more
+        0.675,                #         the join half-way
+        0.9,                  #         the join done: the encode is, the job is not
+        1.0,                  #         published
+    ])
+    assert values == sorted(values), "a backward or repeated stamp moved the job back"
+    # the join's completion lands while nothing is at the destination; 1.0 comes once,
+    # and only once the file is really there
+    late = [
+        (published, fraction >= 0.999) for fraction, published in seen if fraction >= 0.89
+    ]
+    assert late == [(False, False), (True, True)], seen
+    assert out.is_file()

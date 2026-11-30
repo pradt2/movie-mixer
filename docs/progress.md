@@ -7392,3 +7392,55 @@ test file was changed in this task.
 - Deferred: environment only — `.venv/bin/python` still dangles at the removed
   `/usr/bin/python3.14`, so the named command ran under uv's CPython 3.12.13 with the existing
   `.venv/lib/python3.14/site-packages` on `PYTHONPATH`; no repo file changed. DONE.
+
+## TASK_23 — Make render progress monotonic until publication — DONE
+
+- Outcome: `render/exporter.py` now keeps `_run`'s numbers local to one FFmpeg
+  invocation and composes them at the render-job boundary in `_ProgressAccount`, with a
+  fixed staged policy: all lossless chunk encodes together share `0..0.45`
+  (`ENCODE_CHUNKS_STAGE_END`) in proportion to each chunk plan's own `total_frames`, the
+  chunk join — or a single-pass encode — runs to `0.90` (`ENCODE_STAGE_END`), and the
+  remaining `0.10` is left for the checks and publication instead of an invented
+  validation estimate. One high-water mark per job drops a repeated or backward
+  `out_time_us` stamp instead of pushing it at the caller, and `report(1.0)` happens only
+  after verification, publication and the cache commit. `_scaled_progress`, which gave
+  every chunk the whole remaining range and let the join reach 1.0 before the file was
+  even probed, is gone. No graph, plan or UI change.
+- Acceptance:
+  - Unequal chunks + backward/duplicate reports + successful join through the real
+    accounting path, with hand-calculated weights:
+    `tests/test_render_exporter.py::test_chunked_progress_is_weighted_and_only_reaches_one_at_publish`
+    — clips of 1 s/2 s/4 s give chunk plans of 25/50/100 of 175 frames and each fake
+    child reports `(0.5, 0.4, 0.5, 1.0)`, so the emitted sequence must be
+    `0.45*25/175/2, 0.45*25/175, 0.45*50/175, 0.45*75/175, 0.45*125/175, 0.45, 0.675,
+    0.9, 1.0`; monotonicity is asserted (`values == sorted(values)`), and because every
+    report also records whether the destination existed, the two reports at or above 0.89
+    are proved to be (no file, 0.9 from the finished join) then (file present, 1.0).
+  - Progress stays below 1 while the destination is untouched:
+    `tests/test_render_cancellation.py::test_cancelling_the_final_verification_publishes_nothing`
+    extended — that encode runs to its own completion and the stream-verification child is
+    then cancelled, so `seen` is non-empty, `all(value < 1.0)` and `max(seen) == 0.9`; the
+    existing byte-for-byte check on the user's file is unchanged.
+  - Chunked real-FFmpeg job ends at 1 with its output assertions intact:
+    `tests/test_render_export.py::test_a_chunked_render_reports_exact_counts` extended
+    with `seen[-1] == approx(1.0)`, `seen == sorted(seen)` and
+    `all(0.0 <= value < 1.0 for value in seen[:-1])`; frame/sample assertions unchanged.
+  - Red baseline for exactly this change: with only `src/video_editor/render/exporter.py`
+    stashed, the two focused nodes fail — the weighted sequence, and
+    `assert all(fraction < 1.0 ...)` with `AssertionError: [1.0]` (the old join/encode
+    completion claimed the job was done).
+- Commands/results:
+  - `PYTHONPATH=src:.venv/lib/python3.14/site-packages QT_QPA_PLATFORM=offscreen
+    <uv cpython-3.12>/bin/python3.12 -m pytest -q tests/test_render_exporter.py
+    tests/test_render_cancellation.py
+    tests/test_render_export.py::test_a_chunked_render_reports_exact_counts` -> exit 0,
+    81 passed, 15.49 s, no skips.
+  - Node-restricted re-run of the new exporter node after the ruff Yoda-condition fix:
+    1 passed, 0.60 s.
+  - `.venv/bin/ruff check src/video_editor/render/exporter.py tests/test_render_exporter.py
+    tests/test_render_cancellation.py tests/test_render_export.py` -> `All checks passed!`,
+    exit 0.
+- Deferred: environment only — `.venv/bin/python` still dangles at the removed
+  `/usr/bin/python3.14`, so the named command ran under uv's CPython 3.12 with
+  `.venv/lib/python3.14/site-packages` on `PYTHONPATH`; these three files need no Qt, and
+  no repo or venv file was changed. DONE.

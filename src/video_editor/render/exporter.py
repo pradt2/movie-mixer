@@ -11,6 +11,12 @@ Guarantees and limits
   the user agreed. Cancellation is honoured once more immediately before
   publication, because the last progress event is not the last thing that
   happens.
+* **Progress is the job's, not the child's.** Each FFmpeg invocation reports 0..1 of
+  *its own* encode; the render job composes those into one fraction that never goes
+  backwards and never claims a stage it has not reached — all chunk encodes together
+  reach 0.45, the join or a single-pass encode 0.90, and 1.0 appears only after
+  verification, publication and the cache commit (see
+  :data:`ENCODE_CHUNKS_STAGE_END`).
 * **Source media is never a destination.** The request carries a
   :class:`~video_editor.fs.protection.DestinationGuard` covering every asset of
   the project — placed, muted or unused — and a destination that resolves to one
@@ -219,6 +225,52 @@ def estimate_intermediate_bytes(plan: RenderPlan) -> int:
     return picture + audio + 4096 * (len(plan.video_items) + len(plan.audio_items) + 1)
 
 ProgressCallback = Callable[[float], None]
+
+# ------------------------------------------------------------------- progress
+# A child's progress numbers describe that child, not the render job: an encode
+# that finishes is not a render that finished, because the output still has to be
+# probed, verified, published and (for a preview) committed to the cache. So the
+# stages here are fixed rather than estimated: chunked encodes share
+# ``0..ENCODE_CHUNKS_STAGE_END`` in proportion to their own frame counts, the chunk
+# join — or a single-pass encode — runs to ``ENCODE_STAGE_END``, and what is left
+# belongs to the checks and publication, which are too short and too uneven to
+# measure honestly. 1.0 is reported only once the file really exists.
+
+#: The share of the whole job that all lossless chunk encodes together may claim.
+ENCODE_CHUNKS_STAGE_END = 0.45
+#: The share reached when the encode that produces the destination has finished.
+ENCODE_STAGE_END = 0.90
+
+
+@dataclass
+class _ProgressAccount:
+    """One render job's progress: children composed into one number, going one way.
+
+    :func:`_run` reports 0..1 for the FFmpeg invocation it owns. This turns those
+    into the job's own fraction, keeps the furthest point already reached so a
+    repeated or late ``out_time_us`` stamp cannot pull a progress bar backwards, and
+    holds 1.0 for the published file.
+    """
+
+    emit: ProgressCallback | None = None
+    reached: float = 0.0
+
+    def report(self, value: float) -> None:
+        """Record how far the job has got; report it only when it moved forward."""
+        if self.emit is None or value <= self.reached:
+            return
+        self.reached = min(value, 1.0)
+        self.emit(self.reached)
+
+    def stage(self, start: float, end: float) -> ProgressCallback | None:
+        """Map one child's local 0..1 onto ``[start, end]`` of this job."""
+        if self.emit is None:
+            return None
+
+        def mapped(fraction: float) -> None:
+            self.report(start + (end - start) * min(1.0, max(0.0, fraction)))
+
+        return mapped
 
 
 class RenderError(Exception):
@@ -814,6 +866,7 @@ def render(
     unanchored: set[tuple[str, int]] = set()
     inexact: set[tuple[str, int]] = set()
     measure = _stream_measure_lookups(request, cancel_event)
+    progress = _ProgressAccount(on_progress)
     try:
         item_count = len(plan.video_items) + len(plan.audio_items)
         if item_count <= request.chunk_item_limit:
@@ -824,12 +877,12 @@ def render(
             )
             unanchored.update(job.unanchored)
             inexact.update(job.inexact_picture)
-            _run(job, on_progress, cancel_event)
+            _run(job, progress.stage(0.0, ENCODE_STAGE_END), cancel_event)
             chunks = 1
         else:
             request.check_temp_space(plan)
             chunks = _render_chunked(
-                request, plan, sources, staging, token, ffmpeg, owned, on_progress,
+                request, plan, sources, staging, token, ffmpeg, owned, progress,
                 cancel_event, plans, unanchored, inexact,
             )
         container_duration = probe_duration(ffprobe, staging, cancel=cancel_event)
@@ -866,6 +919,9 @@ def render(
         owned.remove(staging)
         if request.cache is not None:
             request.cache.commit(request.destination)
+        # this is the job's own completion: the file is at the destination and, when
+        # there is one, registered with the cache. Nothing before here may say 1.0.
+        progress.report(1.0)
         return RenderResult(
             path=request.destination,
             duration=plan.duration,
@@ -972,7 +1028,7 @@ def _render_chunked(
     token: str,
     ffmpeg: str,
     owned: list[Path],
-    on_progress: ProgressCallback | None,
+    progress: _ProgressAccount,
     cancel_event: threading.Event | None,
     plans: list[RenderPlan] | None = None,
     unanchored: set[tuple[str, int]] | None = None,
@@ -984,10 +1040,18 @@ def _render_chunked(
     encode and to the join, and every intermediate this creates is in *owned*
     before it is written, so a cancellation or a refusal removes the chunks that
     were already encoded along with the concat list and the staging file.
+
+    A chunk reports progress only for **itself**, and the stages are weighted by
+    that chunk's own frame count: a 40-minute composition must not be reported as
+    nearly done because one short chunk finished, and the join — which produces the
+    delivery encode — gets its own stage after all the encodes together.
     """
     pieces = _chunk_ranges(plan, request.chunk_item_limit)
     intermediates: list[Path] = []
     measure = _stream_measure_lookups(request, cancel_event)
+    # render() has already refused an empty range, so these weights are never all 0
+    total_frames = plan.total_frames
+    encoded_frames = 0
     for index, piece in enumerate(pieces):
         intermediate = staging.with_name(f"{staging.stem}.chunk{index:03d}.mkv")
         intermediates.append(intermediate)
@@ -1004,29 +1068,24 @@ def _render_chunked(
             unanchored.update(job.unanchored)
         if inexact is not None:
             inexact.update(job.inexact_picture)
-        _run(job, _scaled_progress(plan, piece[0], on_progress), cancel_event)
+        weight = piece_plan.total_frames
+        _run(
+            job,
+            progress.stage(
+                ENCODE_CHUNKS_STAGE_END * encoded_frames / total_frames,
+                ENCODE_CHUNKS_STAGE_END * (encoded_frames + weight) / total_frames,
+            ),
+            cancel_event,
+        )
+        encoded_frames += weight
     list_file = staging.with_name(f"{staging.stem}.concat.txt")
     owned.append(list_file)
     # single-quoted paths only: FFmpeg's concat list format has no other escaping
     escaped = [p.as_posix().replace("'", "'\\''") for p in intermediates]
     list_file.write_text("".join(f"file '{p}'\n" for p in escaped), encoding="utf-8")
     job = _join_job(plan, list_file, staging, ffmpeg, request.preset)
-    _run(job, on_progress, cancel_event)
+    _run(job, progress.stage(ENCODE_CHUNKS_STAGE_END, ENCODE_STAGE_END), cancel_event)
     return len(pieces)
-
-
-def _scaled_progress(
-    plan: RenderPlan, piece_start: Fraction, on_progress: ProgressCallback | None
-) -> ProgressCallback | None:
-    if on_progress is None:
-        return None
-    total = float(plan.duration)
-
-    def report(fraction: float) -> None:
-        base = float(piece_start - plan.output_start) / total
-        on_progress(min(1.0, base + fraction * (1.0 - base)))
-
-    return report
 
 
 def _chunk_ranges(plan: RenderPlan, limit: int) -> list[tuple[Fraction, Fraction]]:
@@ -1484,7 +1543,10 @@ def _run(
     is now reported as it arrives instead of only when the previous ``readline``
     returned, and the one new freedom is that a line may still be reported within the
     runner's 0.02 s poll of a cancel request, because the wait no longer depends on
-    output at all.
+    output at all.  These numbers are **local to this child**: ``1.0`` means this
+    invocation encoded what it was asked for, never that the render finished — the
+    caller composes them through :class:`_ProgressAccount` and keeps the job's own
+    1.0 for the published file.
 
     Cancelling and failing stay different answers: the runner's
     :class:`ProcessCancelled` leaves as :class:`RenderCancelled`, while a non-zero

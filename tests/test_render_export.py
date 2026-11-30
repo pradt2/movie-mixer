@@ -395,14 +395,22 @@ def test_a_chunked_render_reports_exact_counts(tmp_path, built):
     project, paths = composition(steps, t660, t990)
     plan = build_plan(project, F(0), F(7))
     out = tmp_path / "chunk_counts.mp4"
+    seen: list[float] = []
     result = render(
         RenderRequest(project=project, asset_paths=paths, destination=out, out_end=F(7),
-                      chunk_item_limit=2)
+                      chunk_item_limit=2),
+        on_progress=seen.append,
     )
     assert result.chunks > 1
     assert result.produced_frames == plan.total_frames
     assert plan.total_samples - 1 <= result.produced_audio_samples
     assert result.produced_audio_samples <= plan.total_samples + 2048
+    # a chunked job still ends at 1.0 — through the staged accounting, so nothing
+    # before the published file may claim it, and no chunk or join may move it back
+    assert seen[-1] == pytest.approx(1.0), seen
+    assert seen == sorted(seen), seen
+    assert all(0.0 <= value < 1.0 for value in seen[:-1]), seen
+    assert out.is_file()
 
 
 def test_a_truncated_output_is_refused_even_though_it_reports_a_duration(tmp_path, built):

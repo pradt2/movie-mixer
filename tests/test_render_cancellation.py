@@ -685,9 +685,14 @@ def test_cancelling_the_final_verification_publishes_nothing(tmp_path, monkeypat
     out.write_bytes(original)
     canceller = Canceller(lambda: tools.wait_for_call("streams"))
     canceller.start()
+    seen: list[float] = []
     try:
         with pytest.raises(RenderCancelled):
-            render(request_for(tmp_path, tools, out, overwrite=True), cancel_event=canceller.event)
+            render(
+                request_for(tmp_path, tools, out, overwrite=True),
+                on_progress=seen.append,
+                cancel_event=canceller.event,
+            )
     finally:
         canceller.join()
     answered = time.monotonic() - canceller.set_at
@@ -696,6 +701,12 @@ def test_cancelling_the_final_verification_publishes_nothing(tmp_path, monkeypat
     assert out.read_bytes() == original, "a cancelled render changed the user's file"
     assert staging_files(tmp_path) == []
     assert tools.call_count("encode") == 1, "the encode itself still ran once"
+    # that encode ran to **its own** end, and the job still cannot claim 1.0: the
+    # furthest a finished encode gets is the encode stage (0.90), and a job whose
+    # file was never published never reports completion at all
+    assert seen, "the encode never reported progress"
+    assert all(fraction < 1.0 for fraction in seen), seen
+    assert max(seen) == pytest.approx(0.9), seen
 
 
 def test_a_hanging_join_after_lossless_chunks_is_cancelled_and_its_files_removed(
