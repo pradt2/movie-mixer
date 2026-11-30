@@ -17,6 +17,7 @@ import pytest
 
 from gui_helpers import install_document, media_record, offline_asset, pump_until
 from media_fixtures import HAS_FFMPEG, make_colour_steps, make_tone, picture_facts
+from test_prepared_audio_cache import prepare as store_prepare
 from video_editor.core.commands import (
     AddClipCommand,
     MoveClipCommand,
@@ -39,6 +40,8 @@ from video_editor.render.exporter import (
     RenderResult,
 )
 from video_editor.render.graph import RenderConfigError
+from video_editor.render.plan import build_plan
+from video_editor.render.prepared_audio import PreparedAudioCache, prepared_clip_key
 from video_editor.render.preview import PreviewError
 from video_editor.ui import render_worker as worker_module
 from video_editor.ui.main_window import MainWindow
@@ -1465,6 +1468,168 @@ def test_freeing_the_cache_deletes_only_its_own_files(window):
     assert foreign.read_bytes() == b"precious"
     assert win.output_viewer.state.text().startswith("Preview cache freed")
     assert "only files this application created" in win.statusBar().currentMessage()
+
+
+# ------------------------------------------------------------- prepared audio (28b3)
+
+
+def _clip_keys(win: MainWindow, *ranges: tuple[Fraction, Fraction, str]) -> list:
+    """The complete-clip keys of this window's own composition, for those ranges.
+
+    Built the way the renderer builds one — the window's document, its resolved asset
+    paths and its recorded identities — so the entries the tests put in the store are the
+    entries a preview of that range would look for.
+    """
+    sources = {(s.asset_id, s.stream_index): s for s in win.session.project.sources}
+    return [
+        prepared_clip_key(
+            build_plan(win.session.project, start, end, F(1)),
+            clip_id,
+            win._asset_paths(),
+            sources,
+            win._recorded_identities(),
+        )
+        for start, end, clip_id in ranges
+    ]
+
+
+def test_every_preview_of_one_window_reads_the_same_store(window, monkeypatch):
+    """The store is the window's, not the request's: two requests, one store.
+
+    Nothing regenerates it when the composition changes — the keys carry each clip's own
+    inputs, so an unchanged clip's processed sound is still there after an edit, and a
+    changed one simply misses.
+    """
+    win, _tmp, steps, tone = window
+    if not HAS_FFMPEG:  # pragma: no cover
+        pytest.skip("requires ffmpeg fixtures")
+    stores: list = []
+
+    def fake_render(request, on_progress, cancel_event):
+        stores.append(request.prepared_store)
+        request.destination.write_bytes(b"published preview")
+        return RenderResult(
+            path=request.destination, duration=F(2), produced_duration=F(2)
+        )
+
+    monkeypatch.setattr(worker_module, "render", fake_render)
+    _render_request(win, "0:00:00.000", "0:00:02.000")
+    assert win.preview_controller.wait_finished(20_000)
+    _render_request(win, "0:00:01.000", "0:00:03.000")
+    assert win.preview_controller.wait_finished(20_000)
+
+    assert len(stores) == 2, f"{len(stores)} renders reached the renderer"
+    assert all(store is not None for store in stores), "a preview asked for no prepared store"
+    assert stores[0] is stores[1], "two previews of this window were given different stores"
+    assert stores[0] is win._prepared_audio
+    assert isinstance(win._prepared_audio, PreparedAudioCache)
+
+    key = _clip_keys(win, (ZERO, F(2), "aud"))[0]
+    stored = store_prepare(win._prepared_audio, key)
+    win._prepared_audio.release(stored)
+    assert win._apply(MoveClipCommand("vid", output_start=F(1, 25))), "the edit was refused"
+    assert win._prepared_audio is stores[0], "an edit replaced this window's store"
+    assert win._prepared_audio.keys() == (key,), (
+        "an edit threw away the sound of a clip it did not touch"
+    )
+
+    # a second window over the same preview directory gets its own store: what one window
+    # prepared is not the other's, and it adopts nothing from the directory either
+    other = _media_window(
+        monkeypatch,
+        _tmp,
+        composition(),
+        (media_record(steps, "steps"), media_record(tone, "t660")),
+        name="previews",
+    )
+    try:
+        assert other._prepared_audio is not win._prepared_audio
+        assert other._prepared_audio.root == win._prepared_audio.root
+        assert other._prepared_audio.keys() == (), "a second window adopted this window's clip"
+    finally:
+        other.close()
+
+
+def test_freeing_the_cache_retires_prepared_audio_without_cutting_a_render_short(
+    window, monkeypatch
+):
+    """Free Cache gives up the request, then retires the entries — and waits for nobody.
+
+    The render in flight is holding one complete clip and filling another one's partial,
+    which is what :class:`PreparedAudioCache` (TASK_28b-clear) must leave alone: what Free
+    Cache promises is that an old key misses, not that a running render loses its files.
+    """
+    win, _tmp, _steps, _tone = window
+    if not HAS_FFMPEG:  # pragma: no cover
+        pytest.skip("requires ffmpeg fixtures")
+    store = win._prepared_audio
+    # a second sound clip, so one render can really be reading one clip while it prepares
+    # another: the two states a retirement must not disturb, in one request
+    assert win._apply(
+        AddClipCommand("t660", 0, "a", F(3), source_in=ZERO, source_out=F(1), clip_id="aud2")
+    )
+    reading, writing = _clip_keys(win, (ZERO, F(2), "aud"), (F(3), F(4), "aud2"))
+    finished = store_prepare(store, reading)  # a complete clip this window already stored
+    store.release(finished)
+    sentinel = store.root / "keep-me.f32"
+    sentinel.write_bytes(b"not the store's")
+
+    entered = threading.Event()
+    resume = threading.Event()
+    #: the render's own cancellation token, so "this render was told to stop" is read off it
+    render_token: list[threading.Event] = []
+    #: (the window's outstanding request, that token) at the moment the entries were retired
+    at_clear: list[tuple] = []
+
+    real_clear = store.clear
+
+    def record_clear() -> None:
+        at_clear.append((win._preview_request, render_token[0].is_set()))
+        real_clear()
+
+    monkeypatch.setattr(store, "clear", record_clear)
+
+    def fake_render(request, on_progress, cancel_event):
+        assert request.prepared_store is store, "this render was handed another window's store"
+        render_token.append(cancel_event)
+        lease = store.acquire(reading)  # reads that clip's stored sound for this job
+        assert lease is not None, "a complete entry this window stored missed its own lookup"
+        claim = store.reserve(writing)  # ... and prepares another clip whole
+        claim.partial.write_bytes(b"half of a preparation")
+        entered.set()
+        if not cancel_event.wait(PARK_TIMEOUT):
+            raise AssertionError("the window never asked this preview to stop")
+        if not resume.wait(PARK_TIMEOUT):
+            raise AssertionError("the test never let this render finish its own cleanup")
+        store.release(lease)  # the render's finally: the lease comes back to the store
+        store.abort(claim)
+        raise RenderCancelled("cancelled before publication")
+
+    monkeypatch.setattr(worker_module, "render", fake_render)
+    _render_request(win, "0:00:00.000", "0:00:02.000")
+    assert entered.wait(PARK_TIMEOUT)
+    assert win._preview_request is not None and win.preview_controller.running
+
+    win.output_viewer.freeCacheRequested.emit()  # the user's Free Cache, mid-render
+
+    # the request is given up first: its own token says so, and the window waits for no answer
+    assert at_clear == [(None, True)], f"prepared entries retired around the request: {at_clear}"
+    assert win._preview_request is None
+    assert win._prepared_audio is store, "Free Cache replaced the store instead of retiring it"
+    assert store.keys() == (), "Free Cache left a prepared clip registered"
+    assert store.acquire(reading) is None, "a retired key still answered a lookup"
+    # and the render that is still inside it keeps every path it is using
+    assert finished.path.is_file(), "Free Cache deleted a clip its render was reading"
+    assert store.acquire(writing) is None
+    assert sentinel.read_bytes() == b"not the store's", "Free Cache swept the store directory"
+
+    resume.set()
+    assert win.preview_controller.wait_finished(20_000)
+    assert not finished.path.exists(), "a retired clip outlived the render that was reading it"
+    assert store.total_bytes == 0, "Free Cache left bytes charged for entries it retired"
+    assert not win.preview_controller.running
+    assert win.cancel_preview_action.isEnabled() is False
+    assert win.preview_progress.isVisibleTo(win) is False
 
 
 def test_closing_the_window_releases_workers_and_owned_files(qapp_instance, tmp_path,

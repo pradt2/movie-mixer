@@ -82,6 +82,8 @@ from gui_helpers import install_document, media_record, offline_asset, parked_de
 from media_fixtures import HAS_FFMPEG, make_colour_steps, make_mixed, make_tone
 from test_import_jobs import files
 from test_import_stop import BarrierProbe
+from test_prepared_audio_cache import base_lookup, store_keys
+from test_prepared_audio_cache import prepare as store_prepare
 from test_preview_generation import _GatedRender
 from test_preview_gui import composition as preview_composition
 from test_relink_async import GatedProbe
@@ -98,6 +100,7 @@ from video_editor.diagnostics import MediaToolStatus, ToolStatus
 from video_editor.media import importer as importer_module
 from video_editor.media.extractor import StreamPreview, extract_stream_window
 from video_editor.media.ffprobe import CANCELLED_MESSAGE
+from video_editor.render.prepared_audio import PreparedAudioRefused
 from video_editor.ui import main_window as window_module
 from video_editor.ui import preview_worker, relink_worker, render_worker
 from video_editor.ui.main_window import (
@@ -1630,3 +1633,82 @@ def test_a_slow_export_defers_the_close_until_its_barrier_opens(
         )
         for path in scene.owned():
             assert not path.exists(), f"{path} outlived the deferred close"
+
+
+# ------------------------------------------------------- prepared audio (TASK_28b3)
+
+
+#: what a file this store never issued holds, so "untouched" is readable off the bytes
+PREPARED_FOREIGN_BYTES = b"not the store's"
+
+
+def _seed_prepared_store(win: MainWindow, tmp_path: Path) -> tuple[Path, Path, Path, tuple]:
+    """Put this window's prepared store in the two states a live preview leaves behind.
+
+    One complete clip that nobody is reading any more, and one writer's partial — the pair
+    ``PreparedAudioCache.close`` is only allowed to remove once every owner has joined. The
+    third path is a file in the same directory that this store did not issue.
+    """
+    store = win._prepared_audio
+    finished, mid_flight = store_keys(base_lookup(tmp_path), 2)
+    entry = store_prepare(store, finished)
+    store.release(entry)  # nobody is reading it: only the close may now remove it
+    claim = store.reserve(mid_flight)
+    claim.partial.write_bytes(b"half of a preparation")
+    foreign = store.root / "keep-me.f32"
+    foreign.write_bytes(PREPARED_FOREIGN_BYTES)
+    return entry.path, claim.partial, foreign, (finished, mid_flight)
+
+
+def test_prepared_audio_closes_only_after_the_preview_owner_that_made_it_joined(
+    qapp_instance, monkeypatch, tmp_path
+):
+    """The store is released with the window, not with the request — and never early.
+
+    A preview render is inside the encoder when the close is asked, so its own store entry
+    and the partial it is filling are still in use: the refused pass must leave them, and the
+    pass that finds every owner joined must remove them. ``VIDEO_EDITOR_KEEP_PREVIEWS`` is
+    not consent to keep prepared audio: it spares the rendered previews, and this store's
+    files still go, while a file the store did not issue stays either way.
+    """
+    monkeypatch.setattr(MainWindow, "SHUTDOWN_JOIN_MS", 200)
+    monkeypatch.setenv("VIDEO_EDITOR_KEEP_PREVIEWS", "1")
+    with preview_case(qapp_instance, monkeypatch, tmp_path) as scene:
+        win, store = scene.window, scene.window._prepared_audio
+        entry, partial, foreign, keys = _seed_prepared_store(win, tmp_path)
+
+        # 1. refused: the preview owner is still inside its job, so nothing prepared is touched
+        assert win.close() is False, "the window closed while its preview render was encoding"
+        assert win._closing and not win._media_released
+        assert win._shutdown_outstanding == ["composition preview"]
+        assert win._preview_request is None, "the close left this window waiting for a preview"
+        assert entry.is_file() and partial.is_file(), (
+            "prepared audio was removed before the render that uses it had joined"
+        )
+        assert store.keys() == (keys[0],), (
+            "the refused pass cleared or closed this window's prepared store"
+        )
+
+        # 2. the retry timer completes the close, and only that pass releases the store
+        scene.release()
+        assert wait_for(qapp_instance, lambda: win._media_released, 15.0), (
+            "the retry timer never released the prepared store after the barrier opened"
+        )
+        assert not entry.exists(), "a prepared clip outlived the window that stored it"
+        assert not partial.exists(), "a writer's partial outlived the window that reserved it"
+        assert store.keys() == ()
+        with pytest.raises(PreparedAudioRefused, match="closed"):
+            store.reserve(keys[1])  # closed, not merely cleared: it takes no new work
+        assert foreign.read_bytes() == PREPARED_FOREIGN_BYTES, (
+            "releasing prepared audio swept files this store never issued"
+        )
+        assert scene.cache_entry.is_file(), "keeping previews now kept prepared audio too"
+
+        # 3. the existing stale-completion gate is untouched: the stopped render publishes
+        #    nothing, attaches nothing, and its late answer changes nothing
+        scene.final(scene)
+        assert tuple(scene.late) == ("cancelled",), f"the preview answered {scene.late}"
+        before = scene.witness()
+        for _ in range(10):
+            qapp_instance.processEvents()
+        assert scene.witness() == before, "a late preview answer moved the closed window's UI"

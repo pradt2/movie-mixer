@@ -130,6 +130,7 @@ from ..render.cache import (
 from ..render.exporter import RenderRequest
 from ..render.graph import PREVIEW_H264_FAST
 from ..render.plan import Quantisation, RenderPlanError
+from ..render.prepared_audio import PreparedAudioCache
 from ..render.preview import PreviewError, playback_offset, prepare_preview, preview_range
 from .decorations import ClipDecorations, Decorations
 from .export_dialog import ExportDialog
@@ -2366,14 +2367,21 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------- composition preview
     def _build_preview_ui(self) -> None:
-        """Preview cache, background renderers and their signal wiring.
+        """Preview cache, prepared-audio store, background renderers and their wiring.
 
         The cache lives in a directory the application owns (temp directory by
         default, overridable with ``VIDEO_EDITOR_PREVIEW_DIR``) and is bounded by
-        bytes and entry count; only files it created are ever deleted.
+        bytes and entry count; only files it created are ever deleted. Beside it is
+        this window's own store of complete processed clips (TASK_28b3): one per
+        window, never shared with another one, and never rebuilt when the document
+        changes. What decides reuse is the clip's own processed inputs, so an edit, a
+        relink or a new document cannot answer for a changed clip, while an unchanged
+        clip's sound is still there for the next range. Only the preview worker reads
+        or writes it: nothing on this thread decodes audio into it.
         """
         root = Path(os.environ.get("VIDEO_EDITOR_PREVIEW_DIR") or Path(tempfile.gettempdir()))
         self.preview_cache = PreviewCache(root / "video-editor-previews")
+        self._prepared_audio = PreparedAudioCache(root / "video-editor-prepared-audio")
         self.preview_controller = PreviewController(self)
         self.still_controller = StillController(self)
         self.source_step_controller = SourceStepController(self)
@@ -2497,6 +2505,7 @@ class MainWindow(QMainWindow):
                 geometry_scale=scale,
                 asset_identities=self._recorded_identities(),
                 guard=self._write_guard(),
+                prepared_store=self._prepared_audio,
             )
         except (PreviewError, RenderPlanError) as exc:
             # a refusal about *this* range says nothing about a render in flight for a
@@ -2699,6 +2708,10 @@ class MainWindow(QMainWindow):
         self._void_preview_request()
         removed = self.preview_cache.close()
         self.preview_cache.prune_orphans()
+        # the same retirement for the clips this window's previews have already processed:
+        # this only unregisters, it never waits and never touches a file the render that is
+        # still winding down is reading or writing, so no prepared path goes out from under it
+        self._prepared_audio.clear()
         self._stills.clear()
         self._source_shown = None
         self._void_source_step()
@@ -3415,8 +3428,14 @@ class MainWindow(QMainWindow):
         it: the source viewer's stream preview file, and the ``ve_preview_*`` directory
         that extraction made for it, are the viewer's to release only once nothing is
         playing them — and only once the extraction that wrote them has joined, which is
-        what the caller has just established. What is released is only ever output this
-        application made for this window: this cache's own files and that one request's
+        what the caller has just established. The prepared-audio store closes in the same
+        place for the same reason (TASK_28b3): a preview worker that has not joined may
+        still be reading one of its entries or filling one of its partials, and closing
+        before that would cut its own files short. ``VIDEO_EDITOR_KEEP_PREVIEWS`` spares
+        the rendered preview files a person may still want; it says nothing about prepared
+        audio, which is machine intermediate and gains nothing by outliving the window.
+        What is released is only ever output this application made for this window: this
+        cache's own files, this store's own entries and partials, and that one request's
         own preview. Imported media is never in their number.
         """
         self._release_media_playback()
@@ -3424,6 +3443,7 @@ class MainWindow(QMainWindow):
         if os.environ.get("VIDEO_EDITOR_KEEP_PREVIEWS") != "1":
             self.preview_cache.close()  # only files this cache created
         self.preview_cache.prune_orphans()
+        self._prepared_audio.close()  # only entries and partials this store issued
         if self._quit_app_when_released:
             # ``run_app`` is keeping the event loop alive for exactly this moment, so
             # that the window is destroyed while Qt is still in charge of the order

@@ -9105,3 +9105,66 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   of the same range (`render/exporter.py:1429`), which is why the chunked case above
   compares as TASK_28b1's does. No existing task covers float staging; it belongs with
   TASK_28b4's warm/cold preview measurement. DONE.
+
+## TASK_28b3 — One window's previews share its own prepared-audio store — DONE
+
+- Outcome: `_build_preview_ui` now creates a second window-private cache beside the preview
+  cache, `self._prepared_audio = PreparedAudioCache(<preview dir>/video-editor-prepared-audio)`,
+  so `VIDEO_EDITOR_PREVIEW_DIR` relocates both, and `_on_preview_requested` passes it as
+  `prepare_preview`'s `prepared_store`. That is the one composition-preview request path, so
+  only the existing preview worker ever touches the store: no new worker, no new playback
+  path, no second generation, and nothing decodes on the GUI thread. Composition completion
+  stays gated by the existing session/request generation. `_free_preview_cache` retires the
+  store with `clear()` after the existing `_void_preview_request()` and the PreviewCache
+  close/prune, which never waits. `_release_owned_media_and_cache` calls `close()` in the
+  same place as the preview cache's release — hence only after the existing owners joined —
+  and **outside** the `VIDEO_EDITOR_KEEP_PREVIEWS` branch: sparing rendered previews is not
+  consent to adopt prepared files. Nothing clears or rebuilds the store on an edit, New or
+  Open, because reuse is what the content keys decide; unchanged content surviving requests is
+  intended. `PreviewCache` and the viewer contracts (TASK_32's pins) are untouched.
+- Acceptance:
+  - one store per window, shared by its requests
+    (`tests/test_preview_gui.py::test_every_preview_of_one_window_reads_the_same_store`): two
+    real render-button requests (0–2 s, then 1–3 s) record `request.prepared_store` inside the
+    fake renderer; both are non-`None`, `stores[0] is stores[1] is win._prepared_audio`, and
+    that object is a `PreparedAudioCache`. After an entry is stored for clip `aud`, a
+    `MoveClipCommand` on the *video* clip leaves the store object identical and
+    `keys() == (key,)`, i.e. no per-request or per-edit regeneration. A second window opened
+    over the same preview directory gets a different store whose `root` is the same directory
+    and whose `keys() == ()`: no sharing, and nothing adopted from that directory;
+  - Free Cache mid-render
+    (`tests/test_preview_gui.py::test_freeing_the_cache_retires_prepared_audio_without_cutting_a_render_short`):
+    a second sound clip is added through `AddClipCommand` so the render in flight really is
+    in both states — it `acquire`s the complete entry for `aud` and `reserve`s a partial for
+    `aud2` and parks until its own token is set. The store's `clear` records
+    `(win._preview_request, token.is_set()) == (None, True)`, so the request was withdrawn and
+    that render's cancellation token set before any entry was retired. Afterwards
+    `keys() == ()` and `acquire` misses for both keys, while the leased entry and the writer's
+    partial are both still on disk and a foreign `keep-me.f32` in the same root is byte-intact;
+    once the render gives its lease back and aborts its reservation, exactly those two files
+    are gone, `total_bytes == 0`, no render is running and Stop and the progress bar are gone.
+    The pre-existing `test_freeing_the_cache_deletes_only_its_own_files` still passes unchanged;
+  - shutdown order (`tests/test_window_shutdown.py::test_prepared_audio_closes_only_after_the_preview_owner_that_made_it_joined`,
+    driven by the existing real-owner `preview_case`: the gated `_GatedRender`, `SHUTDOWN_JOIN_MS`
+    200, no new barrier) with `VIDEO_EDITOR_KEEP_PREVIEWS=1` and the store holding one unleased
+    complete entry, one writer's partial and a foreign file. The refused first pass answers
+    `close() is False`, `_shutdown_outstanding == ["composition preview"]`,
+    `_preview_request is None`, and both prepared files are still there with
+    `keys() == (keys[0],)` — it neither cleared nor closed the store. After the barrier opens
+    and the window's own retry timer completes the release: both files gone, `keys() == ()`,
+    and a fresh `reserve` raises `PreparedAudioRefused` matching "closed" (closed, not merely
+    cleared), while the foreign file is unchanged and `cache_entry` survives — the previews
+    KEEP_PREVIEWS spares, the prepared audio it does not. The stale-completion gate is re-read
+    from the case's own `_preview_claim`: one render, `returned` and nothing published, its
+    destination absent, no request and no attached preview, plus `late == ("cancelled",)` and
+    ten event pumps leaving `witness()` identical.
+- Commands/results: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_preview_gui.py tests/test_preview_generation.py tests/test_window_shutdown.py`
+  -> **exit 0**, 78 passed in 105.90 s, 0 skipped (Python 3.15.2: 75 existing nodes + 3 new);
+  the three new nodes alone -> 3 passed in 3.73–6.53 s. `.venv/bin/ruff check
+  src/video_editor/ui/main_window.py tests/test_preview_gui.py tests/test_window_shutdown.py`
+  -> `All checks passed!`, exit 0.
+- Deferred: none observed in this boundary. Note for TASK_28b4's measurement only: the store's
+  root exists from window construction onwards, and TASK_28b-clear's finding still stands — an
+  abandoned prepared directory is never pruned (`PreviewCache.prune_orphans` covers only the
+  preview cache's own root). DONE.
