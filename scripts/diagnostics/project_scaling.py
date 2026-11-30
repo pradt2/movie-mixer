@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Seeded scaling fixtures plus the core/render-plan baseline (TASK_24, TASK_24-core).
+"""Seeded scaling fixtures plus the core, render-plan and Qt baselines
+(TASK_24, TASK_24-core, TASK_24a).
 
 Importable builder for the 1k/5k/10k-clip projects that the later scaling
 tasks (TASK_24-core onward) measure. Generation is deliberately *not* done by
 applying edit commands: constructing ten thousand AddClipCommands is a
 quadratic workload of its own, and generation/validation is never the timed
 part of those baselines. Valid immutable records are built directly here.
-No media generation, no Qt and no optimisation belong in this module.
+Importing this module pulls in no Qt and starts no subprocess; the Qt leg is
+entered only by ``--ui``, and nothing in ``src/`` is instrumented by it.
 
 Shape of every fixture (fixed by the task):
 
@@ -68,6 +70,14 @@ Usage:
     PYTHONPATH=src python scripts/diagnostics/project_scaling.py
     PYTHONPATH=src python scripts/diagnostics/project_scaling.py --section plan
     PYTHONPATH=src python scripts/diagnostics/project_scaling.py > scaling.log
+
+``--ui`` runs a different leg on the same fixtures: offscreen Qt paint, one
+still-frame decode and one short preview render per size, over generated
+synthetic media. It is documented in the ``Qt leg`` section below and reported
+separately, because its numbers are window/decoder numbers, not core numbers.
+
+    PYTHONPATH=src QT_QPA_PLATFORM=offscreen \\
+        python scripts/diagnostics/project_scaling.py --ui > scaling-ui.log
 """
 
 from __future__ import annotations
@@ -78,7 +88,9 @@ import os
 import platform
 import random
 import shlex
+import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -89,9 +101,14 @@ from pathlib import Path
 
 import video_editor
 from video_editor.core.model import Clip, Project, StreamSource, Track, TrackKind
+from video_editor.media.assets import Asset
+from video_editor.media.ffprobe import probe_file
+from video_editor.project.document import EditorDocument
 from video_editor.render.cache import render_fingerprint
+from video_editor.render.exporter import probe_duration
 from video_editor.render.graph import PREVIEW_H264_FAST
 from video_editor.render.plan import _peak_level, build_plan
+from video_editor.ui.format import format_time
 
 ZERO = F(0)
 TWO_HOURS = F(7200)
@@ -360,8 +377,13 @@ def memory_reading() -> tuple[float, float] | None:
     return found["VmRSS"] / 1024, found["VmHWM"] / 1024
 
 
-def environment_lines(seed: int, section: str) -> list[str]:
-    """What the numbers were produced on - part of the report, not a guess."""
+def environment_lines(seed: int, section: str, ui: bool = False) -> list[str]:
+    """What the numbers were produced on - part of the report, not a guess.
+
+    ``ui`` marks the TASK_24a leg, where FFmpeg really is invoked: the line about
+    media tools has to say what this run does, so it is swapped, and the repeat
+    count is the paint stage's own rather than the core sections'.
+    """
     cpu = "unknown"
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
@@ -370,6 +392,13 @@ def environment_lines(seed: int, section: str) -> list[str]:
                 break
     except OSError:  # pragma: no cover - /proc is there on Linux
         pass
+    tools = ("media tools   ffmpeg/ffprobe are invoked for real by the still decode and "
+             "the preview render (see the versions below)" if ui else
+             "media tools   none invoked: this baseline probes, plans and fingerprints only")
+    repeats = (f"repeats       {UI_PAINT_REPEATS} per paint stage; the still and the "
+               "preview are one request each" if ui else
+               f"repeats       {REPEATS} per workload; the median is shown, best and "
+               "worst beside it")
     return [
         f"command       PYTHONPATH={os.environ.get('PYTHONPATH', '<unset>')} "
         f"{shlex.join([sys.executable, *sys.argv])}",
@@ -382,8 +411,8 @@ def environment_lines(seed: int, section: str) -> list[str]:
         f"package       {Path(video_editor.__file__).parent} (version {video_editor.__version__})",
         f"platform      {platform.system()} {platform.release()} {platform.machine()}",
         f"cpu           {cpu}, logical CPUs {os.cpu_count()}",
-        "media tools   none invoked: this baseline probes, plans and fingerprints only",
-        f"repeats       {REPEATS} per workload; the median is shown, best and worst beside it",
+        tools,
+        repeats,
     ]
 
 
@@ -662,11 +691,753 @@ def hot_path_lines(results: dict[str, list[Row]]) -> list[str]:
     return lines
 
 
+# ----------------------------------------------------------------------- Qt leg
+#
+# TASK_24a measures the same fixtures inside a real ``MainWindow`` on the
+# offscreen Qt platform. Three costs are kept apart, because a user feels them
+# separately:
+#
+# ``enqueue``
+#     what the GUI thread spends to *ask* for the work: ``Timeline.set_view`` for
+#     a repaint, the playhead move for a still frame, the viewer's render button
+#     for a preview. The paint rows show that no painting happened inside those
+#     timed calls (the observer's count does not move).
+# ``actual``
+#     the work itself: the timeline's own paint execution, seen as a real
+#     ``QEvent::Paint`` delivered to the visible viewport, and separately as a
+#     synchronous ``viewport().grab()`` repaint; for a still or a preview, the
+#     real FFmpeg child that ran for it, read out of ``/proc``.
+# ``completion``
+#     request until the answer is delivered back on the GUI thread. It is only
+#     counted when that answer is real: a decoded picture for the clip the plan
+#     named, and a rendered preview file whose length ffprobe agrees with. A
+#     request that was never executed, an answer served from a cache and a job
+#     that produced no media are each reported as *not* observed.
+#
+# As in the core sections no timing is called good or bad. What this leg does
+# check is that the measured job ran at all, since a number for work that never
+# happened would be worthless. Nothing in ``src/`` is instrumented: the
+# observation devices are one ``QObject`` event filter on the timeline viewport
+# and a sampler of the desktop checks' ``/proc`` child listing.
+
+#: where the desktop-check driver, report and child sampler live
+DESKTOP_CHECKS = Path(__file__).resolve().parents[1] / "desktop_checks"
+
+#: one fixed viewport and one fixed probe per size, identical at every size
+UI_VIEW_OFFSET = F(3600)
+UI_VIEW_PPS = F(40)
+UI_STILL_TIME = F(3600)
+UI_PREVIEW_RANGE = (F(3600), F(3615))
+UI_PREVIEW_SCALE_TEXT = "1:2"
+
+#: repaints sampled per paint stage; still and preview are one request each
+UI_PAINT_REPEATS = 5
+
+#: waits that bound a failure rather than a measurement
+UI_PAINT_WAIT_S = 20.0
+UI_STILL_WAIT_S = 300.0
+UI_PREVIEW_WAIT_S = 900.0
+UI_SETTLE_WAIT_S = 300.0
+
+#: the seeded fixture addresses source times up to ``CATALOGUE_END`` (9000 s), so
+#: the synthetic editions that back it are longer still: a still or a preview then
+#: decodes real frames at the address the project names, which is what makes
+#: "the job really completed" observable rather than assumed.
+UI_BASE_SECONDS = 60
+UI_EDITION_LOOPS = 151  # 151 x 60 s = 9060 s, one minute past CATALOGUE_END
+UI_PICTURE = "1280x720"
+UI_SAMPLE_RATE = 48_000
+
+
+@dataclass(frozen=True)
+class UiEdition:
+    """How to build one synthetic edition, and what the fixture claims about it."""
+
+    asset_id: str
+    name: str
+    frame_rate: str
+    gop: int
+    tone_hz: int
+    #: ``-output_ts_offset``: the container offset the catalogue's origin implies
+    container_offset: str
+
+
+#: the two editions of ``source_catalogue()`` as files: filmA at 25 fps from zero,
+#: filmB at 24000/1001 carrying a half-second container offset, like an edition
+#: whose stream starts late. ``ui_media_checks`` compares what ffprobe says about
+#: each file against what the seeded fixture claims about it.
+UI_EDITIONS = (
+    UiEdition("filmA", "filmA_edition.mkv", "25", 25, 440, "0"),
+    UiEdition("filmB", "filmB_edition.mkv", "24000/1001", 24, 660, "0.5"),
+)
+
+#: the loops this leg sits on, read from the called code
+UI_HOT_PATHS = (
+    "  Timeline.set_view -> ClipDecorations.request: one scan of project.clips per view "
+    "change, which is what the enqueue row measures (its growth is clip-linear)",
+    "  Timeline._paint_track_row: project.clips is scanned once per track row, so one "
+    "paint costs tracks x clips rect tests however small the viewport is; the measured "
+    "paint row grows far less than those tests do, so at these sizes a paint is spent on "
+    "drawing what is on screen, not on rejecting what is not",
+    "  MainWindow._request_still: _missing_asset_names scans every clip per request (one "
+    "file stat per asset), then one bounded FFmpeg picture decode on a worker",
+    "  prepare_preview: render_fingerprint formats one part per clip, then the range's "
+    "plan is built, both on the GUI thread before the hand-off; the render itself runs "
+    "on a worker",
+    "  ClipDecorations: one thumbnail/waveform child per visible clip, bounded by the "
+    "decoration budgets, settled before every paint row here",
+)
+
+
+def _run_ffmpeg(args: list[str], destination: Path, timeout: float = 900.0) -> None:
+    """One ffmpeg call writing to *destination*; a non-zero exit says so, quoting it."""
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args, str(destination)],
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg exited {proc.returncode} for {destination.name}: "
+            f"{proc.stderr.decode(errors='replace').strip()[-300:]}"
+        )
+
+
+def make_ui_media(directory: Path) -> list[tuple[UiEdition, Path, bool]]:
+    """Generate - or reuse - the two long editions: ``(edition, path, generated)``.
+
+    A 60-second testsrc/sine clip is encoded once and then loop-copied, so the
+    long files are ordinary containers of real H.264 and FLAC frames at the rates
+    the fixture claims, at a fraction of the encode time a single 2.5-hour pass
+    would cost. A file that is already there is used as it stands, and its size
+    and mtime are re-read, so a re-run measures the same media.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    built: list[tuple[UiEdition, Path, bool]] = []
+    for edition in UI_EDITIONS:
+        path = directory / edition.name
+        if path.is_file():
+            built.append((edition, path, False))
+            continue
+        base = directory / f"{edition.asset_id}_base.mkv"
+        _run_ffmpeg(
+            [
+                "-f", "lavfi", "-i",
+                f"testsrc=size={UI_PICTURE}:rate={edition.frame_rate}"
+                f":duration={UI_BASE_SECONDS}",
+                "-f", "lavfi", "-t", str(UI_BASE_SECONDS), "-i",
+                f"sine=frequency={edition.tone_hz}:duration={UI_BASE_SECONDS}"
+                f":sample_rate={UI_SAMPLE_RATE}",
+                "-map", "0:v", "-map", "1:a", "-ac", "2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "fastdecode",
+                "-crf", "32", "-pix_fmt", "yuv420p", "-g", str(edition.gop),
+                "-c:a", "flac",
+            ],
+            base,
+        )
+        _run_ffmpeg(
+            [
+                "-stream_loop", str(UI_EDITION_LOOPS - 1), "-i", str(base),
+                "-c", "copy", "-output_ts_offset", edition.container_offset,
+            ],
+            path,
+        )
+        base.unlink()
+        built.append((edition, path, True))
+    return built
+
+
+def ui_scratch() -> tuple[Path, Path]:
+    """Scratch area for this leg, with the preview cache kept inside it.
+
+    The application writes real rendered files into its preview directory, so a
+    location outside this run's scratch area is refused rather than written into
+    (the same guard ``scripts/desktop_checks/export_check.py`` sets). The two
+    variables are set before ``driver`` is imported, which reads the first at
+    import time, and before the window is built, which reads the second.
+    """
+    root = Path(os.environ.get("VIDEO_EDITOR_SCALING_DIR")
+                or Path(tempfile.gettempdir()) / "video_editor_scaling_ui")
+    root.mkdir(parents=True, exist_ok=True)
+    previews = Path(os.environ.get("VIDEO_EDITOR_PREVIEW_DIR") or root / "previews")
+    os.environ.setdefault("VIDEO_EDITOR_CHECK_DIR", str(root / "check"))
+    os.environ["VIDEO_EDITOR_PREVIEW_DIR"] = str(previews)
+    resolved_root, resolved_previews = root.resolve(), previews.resolve()
+    if resolved_previews != resolved_root and resolved_root not in resolved_previews.parents:
+        raise RuntimeError(
+            f"refusing to run: VIDEO_EDITOR_PREVIEW_DIR={resolved_previews} is outside "
+            f"the scratch area {resolved_root}"
+        )
+    return root, previews
+
+
+def ui_media_lines(built: list[tuple[UiEdition, Path, bool]]) -> list[str]:
+    """The media this leg decodes, named and sized, generated or reused."""
+    lines = ["synthetic editions backing the seeded catalogue:"]
+    for edition, path, generated in built:
+        stat = path.stat()
+        lines.append(
+            f"  {edition.asset_id}: {path.name} {stat.st_size / 1_048_576:.1f} MiB, "
+            f"mtime_ns {stat.st_mtime_ns}, testsrc {UI_PICTURE} at {edition.frame_rate} fps "
+            f"with a {edition.tone_hz} Hz tone, GOP {edition.gop}, container offset "
+            f"{edition.container_offset} s, "
+            f"{'generated this run' if generated else 'reused from an earlier run'}"
+        )
+    return lines
+
+
+def ui_media_checks(project_sources: tuple[StreamSource, ...],
+                    paths: dict[str, Path]) -> list[tuple[bool, str]]:
+    """Does each real file back what the seeded catalogue claims about its streams?
+
+    The fixture is a set of records, so "the media really holds what the project
+    says it holds" has to be established before a decode can count as decoding
+    the composition. Every stream the fixture registers is compared with what
+    ffprobe says about the file behind it, and the covered range is checked as
+    ``file end >= claimed end``: the claims may be conservative, never bolder
+    than the file.
+    """
+    checks: list[tuple[bool, str]] = []
+    metadata: dict[str, object] = {}
+    for edition in UI_EDITIONS:
+        path = paths[edition.asset_id]
+        result = probe_file(path)
+        checks.append((
+            result.ok,
+            f"{edition.asset_id} ({path.name}): ffprobe read it"
+            + ("" if result.ok else f" - {result.error}"),
+        ))
+        if result.ok:
+            metadata[edition.asset_id] = result.metadata
+            offset = F(edition.container_offset)
+            container = result.metadata.container_start
+            checks.append((
+                container == offset,
+                f"{edition.asset_id}: the container starts at {container} s, exactly what the "
+                f"record claims{' - an edition with an offset really has one' if offset else ''}",
+            ))
+    for source in project_sources:
+        meta = metadata.get(source.asset_id)
+        if meta is None:  # pragma: no cover - the probe check above already failed
+            checks.append((False, f"{source.asset_id} stream {source.stream_index}: "
+                                  "no probe to compare the record with"))
+            continue
+        stream = meta.stream(source.stream_index)
+        if stream is None:
+            checks.append((False, f"{source.asset_id} stream {source.stream_index}: "
+                                  "the file holds no such stream"))
+            continue
+        wanted = "video" if source.kind is TrackKind.VIDEO else "audio"
+        problems: list[str] = []
+        if stream.kind.value != wanted:
+            problems.append(f"it is {stream.kind.value}")
+        if stream.origin != source.origin:
+            problems.append(f"origin {stream.origin}, not the claimed {source.origin}")
+        if stream.end_time is None or stream.end_time < source.end:
+            problems.append(f"end {stream.end_time} does not reach the claimed {source.end}")
+        if source.frame_rate is not None and stream.frame_rate != source.frame_rate:
+            problems.append(f"frame rate {stream.frame_rate}, not {source.frame_rate}")
+        if source.sample_rate is not None and stream.sample_rate != source.sample_rate:
+            problems.append(f"sample rate {stream.sample_rate}, not {source.sample_rate}")
+        if (source.channel_layout is not None
+                and stream.channel_layout != source.channel_layout):
+            problems.append(
+                f"channel layout {stream.channel_layout}, not {source.channel_layout}")
+        if (source.width is not None
+                and (stream.width, stream.height) != (source.width, source.height)):
+            problems.append(
+                f"picture {stream.width}x{stream.height}, not "
+                f"{source.width}x{source.height}")
+        checks.append((
+            not problems,
+            f"{source.asset_id} stream {source.stream_index} ({wanted}) really backs the "
+            f"record [{source.origin}..{source.end}): the file says "
+            f"[{stream.origin}..{stream.end_time}]"
+            + ("" if not problems else " - " + "; ".join(problems)),
+        ))
+    return checks
+
+
+def ui_assets(paths: dict[str, Path]) -> tuple[Asset, ...]:
+    """Catalogue records for the real files, keyed by the fixture's own asset ids.
+
+    This is the shape a saved project comes back in: an asset record whose
+    recorded size and mtime are what the file says now, so the window's
+    availability check finds it online and resolves the project's clips to it.
+    """
+    records = []
+    for asset_id, path in paths.items():
+        stat = path.stat()
+        records.append(Asset(id=asset_id, path=path, size_bytes=stat.st_size,
+                             mtime_ns=stat.st_mtime_ns, metadata=None))
+    return tuple(records)
+
+
+def sample_row(name: str, ops: int, samples: list[float], detail: str) -> Row:
+    """One :class:`Row` from explicit timing samples, in the core report's form."""
+    return Row(
+        name=name,
+        median=statistics.median(samples),
+        best=min(samples),
+        worst=max(samples),
+        repeats=len(samples),
+        ops=ops,
+        detail=detail,
+    )
+
+
+class ChildLog:
+    """The distinct child processes seen while a job runs, from ``/proc``.
+
+    ``sample`` is the desktop checks' own listing. "A real FFmpeg child ran for
+    this job" is then an observation: an unexecuted request, an answer taken from
+    a cache, or a stubbed decoder cannot produce one.
+    """
+
+    def __init__(self, sample: Callable[[], list[str]]) -> None:
+        self._sample = sample
+        self.seen: list[str] = []
+
+    def reset(self) -> None:
+        self.seen.clear()
+
+    def poll(self) -> None:
+        for command in self._sample():
+            if command not in self.seen:
+                self.seen.append(command)
+
+    def matching(self, *needles: str) -> list[str]:
+        return [command for command in self.seen
+                if all(needle in command for needle in needles)]
+
+
+def _paint_observer():
+    """A Qt event filter that counts real paint deliveries. Imported on this leg only.
+
+    ``QEvent::Paint`` is what the widget itself painted, so the count separates a
+    repaint that was asked for from one that actually ran, without changing or
+    wrapping the timeline's own ``paintEvent``.
+    """
+    from PySide6.QtCore import QEvent, QObject
+
+    class PaintObserver(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.count = 0
+            self.arrived_at: float | None = None
+
+        def eventFilter(self, watched, event) -> bool:
+            if event.type() == QEvent.Type.Paint:
+                self.count += 1
+                self.arrived_at = time.perf_counter()
+            return False
+
+    return PaintObserver()
+
+
+def ui_settle(win, pump: Callable[[int], None], label: str) -> str:
+    """Let the window's own background work finish, and say what it was.
+
+    Thumbnails and waveforms are decoded for the clips that are visible, and a
+    freshly installed document also asks for the still under its playhead. Those
+    jobs are real work and are left to finish before a paint or a probe is timed;
+    the returned line states what was running, so nobody reads a settled paint
+    number as the cost of a decode, or the other way round.
+    """
+    deadline = time.monotonic() + UI_SETTLE_WAIT_S
+    peak_pending = win.decorations.pending
+    while time.monotonic() < deadline and win.decorations.pending:
+        pump(50)
+        peak_pending = max(peak_pending, win.decorations.pending)
+    still_idle = win.still_controller.wait_idle(int(UI_SETTLE_WAIT_S * 1000))
+    return (
+        f"{label}: decoration jobs peaked at {peak_pending} pending, "
+        f"{win.decorations.cached_bytes} bytes of strips/envelopes cached, still worker "
+        f"idle after waiting: {still_idle}, {len(win.preview_cache.entries())} preview "
+        "file(s) in this window's cache"
+    )
+
+
+def ui_paint_rows(win, project: Project, observer, process: Callable[[], None],
+                  report) -> list[Row]:
+    """One fixed viewport, painted: enqueue, paint execution, delivered repaint."""
+    timeline = win.timeline
+    viewport = timeline.viewport()
+    scans = len(project.tracks) * len(project.clips)
+    start, end = timeline.view_range()
+    in_view = sum(1 for clip in project.clips
+                  if clip.output_start < end and start < clip.output_end)
+    where = (f"view [{start}..{end}) at {UI_VIEW_PPS} px/s over "
+             f"{viewport.width()}x{viewport.height()} px, {in_view} clips meet it, "
+             f"{scans} track x clip tests per paint")
+
+    enqueue: list[float] = []
+    queue_wait: list[float] = []
+    execution: list[float] = []
+    delivered: list[float] = []
+    paints_in_enqueue = 0
+    for _ in range(UI_PAINT_REPEATS):
+        before = observer.count
+        began = time.perf_counter()
+        timeline.set_view(UI_VIEW_OFFSET, UI_VIEW_PPS)
+        enqueue.append(time.perf_counter() - began)
+        paints_in_enqueue += observer.count - before
+        seen = observer.count
+        requested = time.perf_counter()
+        viewport.update()
+        deadline = time.monotonic() + UI_PAINT_WAIT_S
+        while time.monotonic() < deadline and observer.count == seen:
+            process()
+        if observer.count == seen:
+            break  # nothing was painted for that request: the rows below say so
+        arrived = observer.arrived_at
+        finished = time.perf_counter()
+        queue_wait.append(arrived - requested)
+        execution.append(finished - arrived)
+        delivered.append(finished - requested)
+
+    grab: list[float] = []
+    paints_in_grab = 0
+    for _ in range(UI_PAINT_REPEATS):
+        before = observer.count
+        began = time.perf_counter()
+        viewport.grab()
+        grab.append(time.perf_counter() - began)
+        paints_in_grab += observer.count - before
+
+    report.check("a repaint request really reached the timeline's paintEvent",
+                 len(delivered) == UI_PAINT_REPEATS,
+                 f"{len(delivered)} of {UI_PAINT_REPEATS} requests were answered by a "
+                 f"paint event, {observer.count} paints counted in total")
+    report.check("the timed enqueue performed no painting itself",
+                 paints_in_enqueue == 0,
+                 f"{paints_in_enqueue} paint events executed inside the timed "
+                 "set_view calls")
+    report.check("each synchronous grab() executed exactly one real paint",
+                 paints_in_grab == UI_PAINT_REPEATS,
+                 f"{paints_in_grab} paint events for {UI_PAINT_REPEATS} grab() calls")
+    rows = [
+        sample_row("set_view (enqueue only)", scans, enqueue, where),
+        sample_row("request -> paint started", scans, queue_wait,
+                   "queued repaint waiting for the event loop, "
+                   f"{observer.count} paints seen by the filter"),
+        sample_row("paint execution (delivered)", scans, execution,
+                   "inside the delivered QEvent::Paint, " + where),
+        sample_row("request -> paint delivered", scans, delivered,
+                   "the whole repaint a user would wait for, " + where),
+        sample_row("synchronous repaint grab()", scans, grab,
+                   "viewport().grab(): a full paint into an image, " + where),
+    ]
+    return rows
+
+
+def ui_still_rows(win, project: Project, children: ChildLog, pump: Callable[[int], None],
+                  report) -> list[Row]:
+    """The one still-frame probe, through the playhead path the user takes."""
+    expected = project.video_clip_at(UI_STILL_TIME)
+    report.check(
+        f"the fixed still probe (output {UI_STILL_TIME} s) has a picture to decode",
+        expected is not None,
+        f"the winning clip there is {expected.id} of {expected.asset_id}, so answering this "
+        "means really decoding it"
+        if expected is not None else
+        "no enabled video track covers that output time, so the still path would answer a "
+        "truthful black frame without touching a decoder and nothing would be measured",
+    )
+    if expected is None:
+        return []
+    # The window is reused from size to size and the still cache is keyed by output
+    # frame index alone. The product already drops those frames on a document swap
+    # (_refresh_timeline -> _invalidate_stills), but clearing here keeps the rule
+    # that this size's answer came from this size's decoder independent of the
+    # window's own bookkeeping; the child-process check below proves it.
+    win._stills.clear()
+    answers: list[object] = []
+    failures: list[str] = []
+    win.still_controller.finished.connect(lambda _gen, frame: answers.append(frame))
+    win.still_controller.failed.connect(lambda _gen, message: failures.append(message))
+    children.reset()
+    began = time.perf_counter()
+    win.timeline.set_playhead(UI_STILL_TIME, from_user=True)
+    enqueue = time.perf_counter() - began
+    deadline = time.monotonic() + UI_STILL_WAIT_S
+    while time.monotonic() < deadline and not answers and not failures:
+        children.poll()
+        pump(50)
+    completion = time.perf_counter() - began
+    decode_children = children.matching("-frames:v 1")
+    if not answers:
+        detail = (f"the request failed: {failures[0][:200]}" if failures
+                  else f"nothing arrived within {UI_STILL_WAIT_S} s")
+    else:
+        detail = f"{len(decode_children)} FFmpeg picture child(ren) seen while it ran"
+    report.check("the still request was answered by a decoded picture",
+                 bool(answers) and not failures, detail)
+    report.check("that picture came from a real FFmpeg decode of the media",
+                 bool(decode_children),
+                 decode_children[0][:200] if decode_children
+                 else f"no -frames:v 1 child seen; children seen were {children.seen[:2]}")
+    rows = [
+        sample_row("still request (enqueue)", len(project.clips), [enqueue],
+                   f"playhead move to {UI_STILL_TIME} s: availability scan over "
+                   f"{len(project.clips)} clips plus the worker hand-off"),
+    ]
+    if answers:
+        frame = answers[-1]
+        shown = getattr(win.output_viewer, "_frame", None)
+        report.check(
+            "the decoded picture is the clip the plan named, and not a filler",
+            (frame.clip_id == expected.id and frame.asset_id == expected.asset_id
+             and not frame.black and len(frame.rgb) == frame.width * frame.height * 3),
+            f"clip {frame.clip_id} of {frame.asset_id}, {frame.width}x{frame.height}, "
+            f"{len(frame.rgb)} bytes, black={frame.black}; the winner at "
+            f"{UI_STILL_TIME} s is {expected.id} of {expected.asset_id}")
+        report.check("that picture was the one the composition viewer went on to show",
+                     shown is frame, f"viewer holds {getattr(shown, 'clip_id', None)}")
+        rows.append(sample_row("still decode -> delivered", 1, [completion],
+                               f"clip {frame.clip_id} source {frame.source_pts} s, measured "
+                               f"PTS {frame.decoded_source_pts} s, grid exact "
+                               f"{frame.grid_exact}, {len(decode_children)} child(ren)"))
+    return rows
+
+
+def ui_preview_rows(win, children: ChildLog, pump: Callable[[int], None],
+                    report) -> list[Row]:
+    """The one short preview, through the viewer's own range fields and button."""
+    start, end = UI_PREVIEW_RANGE
+    viewer = win.output_viewer
+    answers: list[object] = []
+    failures: list[str] = []
+    ticks: list[float] = []
+    win.preview_controller.finished.connect(lambda _gen, result: answers.append(result))
+    win.preview_controller.failed.connect(lambda _gen, message: failures.append(message))
+    win.preview_controller.progress.connect(lambda _gen, value: ticks.append(value))
+    viewer.range_start.setText(format_time(start))
+    viewer.range_end.setText(format_time(end))
+    viewer.scale_box.setCurrentIndex(viewer.scale_box.findText(UI_PREVIEW_SCALE_TEXT))
+    pump(100)
+    children.reset()
+    began = time.perf_counter()
+    viewer.render_button.click()
+    enqueue = time.perf_counter() - began
+    deadline = time.monotonic() + UI_PREVIEW_WAIT_S
+    while time.monotonic() < deadline and not answers and not failures:
+        children.poll()
+        pump(100)
+    completion = time.perf_counter() - began
+    cache_root = str(win.preview_cache.root)
+    ffmpeg_path = shutil.which("ffmpeg") or "ffmpeg"
+    naming_cache = children.matching(cache_root)
+    renders = [command for command in naming_cache if command.startswith(ffmpeg_path)]
+    other_children = [command for command in naming_cache
+                      if not command.startswith(ffmpeg_path)]
+    reused = "reused from cache" in viewer.state.text()
+    if not answers:
+        if failures:
+            detail = f"the request failed: {failures[0][:200]}"
+        elif reused:
+            detail = ("the viewer answered from the cache, so no render ran for this "
+                      "request and nothing here is measured")
+        else:
+            detail = f"nothing arrived within {UI_PREVIEW_WAIT_S} s"
+    else:
+        detail = (f"{len(ticks)} progress line(s) and {len(renders)} FFmpeg child(ren) "
+                  "writing into this window's preview cache")
+    report.check("the preview request was answered by a finished render",
+                 bool(answers) and not failures, detail)
+    report.check("a real FFmpeg render wrote into this window's preview cache",
+                 bool(renders),
+                 f"{len(renders)} ffmpeg and {len(other_children)} other child(ren) named a "
+                 f"file under {cache_root}: " + (renders[0][:200] if renders else "none"))
+    rows = [
+        sample_row("preview request (enqueue)", len(win.session.project.clips), [enqueue],
+                   f"range {start}..{end} at {UI_PREVIEW_SCALE_TEXT}: fingerprint, "
+                   "cache lookup and the render hand-off"),
+    ]
+    if answers:
+        result = answers[-1]
+        path = Path(result.path)
+        ffprobe = shutil.which("ffprobe")
+        produced = probe_duration(ffprobe, path) if ffprobe else None
+        wanted = end - start
+        report.check("the rendered preview file is the range that was asked for",
+                     path.is_file() and path.stat().st_size > 0 and produced is not None
+                     and abs(produced - wanted) < F(1, 4),
+                     f"{path.name}, {path.stat().st_size // 1024} KiB, ffprobe says "
+                     f"{float(produced):.3f} s for {float(wanted)} s asked, the render "
+                     f"reported {result.produced_frames} picture frames and "
+                     f"{result.produced_audio_samples} samples per channel")
+        rows.append(sample_row("preview render -> delivered", 1, [completion],
+                               f"{path.name}, {path.stat().st_size // 1024} KiB, "
+                               f"{len(ticks)} progress line(s), {len(renders)} render "
+                               f"child(ren), warnings {list(result.warnings)}"))
+    return rows
+
+
+def ui_environment_lines(seed: int, driver_module) -> list[str]:
+    """What the Qt numbers were produced on, including the backend versions."""
+    from PySide6.QtCore import __version__ as pyside_version
+
+    from video_editor.diagnostics import check_media_tools
+
+    return [
+        f"platform       QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM', '<unset>')}; "
+        "the window is shown and its own paintEvent really runs, but there is no screen, "
+        "compositor or vsync",
+        f"qt             PySide6 {pyside_version}, desktop-check scratch "
+        f"{driver_module.WORKDIR}",
+        f"media tools    {check_media_tools().diagnostic()}",
+        f"fixture        seed {seed}, sizes {'/'.join(SIZES)}, one view at "
+        f"{UI_VIEW_OFFSET} s and {UI_VIEW_PPS} px/s, one still at {UI_STILL_TIME} s, one "
+        f"preview {window(*UI_PREVIEW_RANGE)} at {UI_PREVIEW_SCALE_TEXT}",
+        f"paint samples  {UI_PAINT_REPEATS} per stage; the still and the preview are one "
+        "request each, so their rows carry n=1",
+    ]
+
+
+def ui_limits_lines() -> list[str]:
+    """What this leg does not measure, stated instead of left to be assumed."""
+    return [
+        "what this leg is not:",
+        "  it is the offscreen Qt platform: the window is shown and really painted, but "
+        "there is no screen, no compositor and no vsync, and a grab() paints into an "
+        "image rather than a window surface",
+        "  the media is synthetic testsrc/sine at 1280x720, H.264 crf 32 with a 25-frame "
+        "GOP and FLAC sound: real encoded frames that really decode, but not film-like "
+        "motion, bitrate or GOP length, so a decode here is not a real film's decode",
+        "  one viewport at one zoom, one still probe and one 15-second preview per size: "
+        "these are single observations of fixed questions, not a distribution, and the "
+        "seeded fixture has no link groups, fades, gain or muted/disabled tracks",
+        "  decorations (thumbnails, waveforms) are allowed to finish before the paint "
+        "rows, so those rows are a settled view, not a scrubbing view; the settle line "
+        "says how much background work that was",
+        "  one run of each size in one process, sizes measured in order 1k, 5k, 10k, and "
+        "no number here is compared against a threshold",
+    ]
+
+
+def run_ui(seed: int) -> int:
+    """The TASK_24a leg: paint, still and preview latency for the seeded fixtures."""
+    # The scratch area and the preview directory are chosen before driver is imported:
+    # driver reads VIDEO_EDITOR_CHECK_DIR at import time and the window reads
+    # VIDEO_EDITOR_PREVIEW_DIR when it builds its preview cache. driver, Report and the
+    # /proc child sampler come from the desktop checks, and are imported here because
+    # this is the only leg of this script that needs Qt or a subprocess.
+    root, previews = ui_scratch()
+    sys.path.insert(0, str(DESKTOP_CHECKS))
+    import driver as G
+    from editions import Report
+    from long_project import child_commands
+
+    media = root / "media"
+    print("scaling baseline (TASK_24a, --ui): per-size measured values, and no time is "
+          "called good or bad")
+    for line in environment_lines(seed, "ui", ui=True):
+        print(line)
+    built = make_ui_media(media)
+    for line in ui_media_lines(built):
+        print(line)
+
+    report = Report()
+    paths = {edition.asset_id: path for edition, path, _generated in built}
+    print("\nthe media really backs the seeded catalogue (ffprobe against the records):")
+    for ok, text in ui_media_checks(source_catalogue(), paths):
+        report.check(text, ok)
+    for line in ui_environment_lines(seed, G):
+        print(line)
+
+    win = G.window()
+    observer = _paint_observer()
+    win.timeline.viewport().installEventFilter(observer)
+    children = ChildLog(child_commands)
+    print(f"\nwindow {win.width()}x{win.height()}, timeline viewport "
+          f"{win.timeline.viewport().width()}x{win.timeline.viewport().height()} px, "
+          f"preview cache {previews}")
+
+    results: dict[str, list[Row]] = {}
+    for size in SIZES:
+        gc.collect()
+        project = build_project(size, seed)
+        began = time.perf_counter()
+        win.install_document(EditorDocument(project=project, assets=ui_assets(paths)))
+        install = time.perf_counter() - began
+        G.pump(300)
+        G.output_mode()  # the composition viewer: the mode that asks for stills
+        G.pump(200)
+        print(f"\n== {size}: {len(project.clips)} clips on {len(project.tracks)} tracks, "
+              f"{len(project.sources)} catalogue streams, output end "
+              f"{project.output_end()} s, seed {seed}")
+        print(f"  document install {duration(install)} - the synchronous part only, the "
+              "route Open uses; its background work is settled below, not timed here")
+        print(f"  {ui_settle(win, G.pump, f'{size} after the install')}")
+        win.timeline.set_view(UI_VIEW_OFFSET, UI_VIEW_PPS)
+        G.pump(200)
+        print(f"  {ui_settle(win, G.pump, f'{size} at the fixed view')}")
+        after_install = memory_reading()
+        if after_install is not None:
+            print(f"  memory (whole process, not a row): RSS {after_install[0]:.1f} MiB "
+                  f"after the install, process peak so far {after_install[1]:.1f} MiB")
+
+        rows = ui_paint_rows(win, project, observer, G.app().processEvents, report)
+        print(f"  {ui_settle(win, G.pump, f'{size} after the paint rows')}")
+        rows += ui_still_rows(win, project, children, G.pump, report)
+        rows += ui_preview_rows(win, children, G.pump, report)
+        for row in rows:
+            print(row_line(row))
+        results[size] = rows
+
+        after_leg = memory_reading()
+        if after_leg is not None:
+            print(f"  memory (whole process, not a row): RSS {after_leg[0]:.1f} MiB "
+                  f"after the {size} leg, process peak so far {after_leg[1]:.1f} MiB")
+
+    print()
+    for line in ui_growth_lines(results):
+        print(line)
+    print()
+    for line in ui_limits_lines():
+        print(line)
+    peak = memory_reading()
+    if peak is not None:
+        print(f"\nprocess peak memory for the whole Qt run: VmHWM {peak[1]:.1f} MiB, current "
+              f"RSS {peak[0]:.1f} MiB (one fixture at a time in one window; this peak "
+              "belongs to the process, not to a row)")
+    closed = G.close_window()
+    report.check("the window shut down with its background owners stopped", closed)
+    from video_editor.ui.decorations import shutdown_all
+
+    shutdown_all()
+    print(f"\n{'NOT OBSERVED' if report.failures else 'COMPLETE'}: "
+          f"{report.failures} completion evidence check(s) did not hold")
+    return 1 if report.failures else 0
+
+
+def ui_growth_lines(results: dict[str, list[Row]]) -> list[str]:
+    """The measured growth of each Qt row, in the core report's form."""
+    lines = ["measured growth 1k -> 5k -> 10k (from the medians above; no thresholds, "
+             "no verdict):"]
+    for first in results.get("1k", []):
+        line = f"  {first.name:<34} 1k {duration(first.median)}"
+        for size in ("5k", "10k"):
+            later = next((row for row in results.get(size, []) if row.name == first.name),
+                         None)
+            if later is None:
+                continue
+            factor = later.median / first.median if first.median > 0 else 0.0
+            line += f" -> {size} {duration(later.median)} = {factor:5.1f}x"
+        lines.append(line)
+    lines.append("where that work happens (read from the called code, not inferred):")
+    lines.extend(UI_HOT_PATHS)
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "TASK_24 seeded scaling fixtures + TASK_24-core core/render-plan baseline "
-            "(measurement only: no thresholds and no product change)"
+            "TASK_24 seeded scaling fixtures + TASK_24-core core/render-plan baseline + "
+            "TASK_24a Qt paint/still/preview baseline (measurement only: no thresholds and "
+            "no product change)"
         )
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -679,7 +1450,20 @@ def main(argv: list[str] | None = None) -> int:
             "and the memory readings are separate measurements and always run."
         ),
     )
+    parser.add_argument(
+        "--ui",
+        action="store_true",
+        help=(
+            "run the TASK_24a Qt leg instead of the core sections: offscreen window paint, "
+            "one still-frame decode and one short preview per size, on generated synthetic "
+            "media. Fingerprinting, memory and the environment header are reported here too."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.ui:
+        if args.section != "all":
+            parser.error("--ui runs the Qt leg; --section names a core section")
+        return run_ui(args.seed)
     selected = SECTIONS if args.section == "all" else (args.section,)
 
     print("scaling baseline (TASK_24-core): per-size measured values, no pass/fail")

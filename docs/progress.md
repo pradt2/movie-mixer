@@ -7644,3 +7644,100 @@ test file was changed in this task.
   fingerprint scope. (3) the fixtures contain no link groups, fades or muted/disabled tracks, so
   `linked_clips`, fade change-points and track-filter rejections are measured only on their cheap
   paths; stated in the module docstring rather than worked around. DONE.
+
+## TASK_24a — Offscreen Qt paint, still-frame and preview latency baselined — DONE
+
+- Outcome: scripts/diagnostics/project_scaling.py gained a --ui leg that runs TASK_24's
+  seeded 1k/5k/10k fixtures inside one real MainWindow on QT_QPA_PLATFORM=offscreen and
+  reports, per size, timeline repaint, one still-frame decode and one short preview
+  render, keeping *enqueue*, *actual work* and *completion* as separate rows. Only that
+  script changed (git diff --stat: 1 file, +792/-8): nothing in src/ is instrumented, no
+  product behaviour was added and nothing was optimised. The observation devices are one
+  QObject event filter installed on timeline.viewport() (it counts delivered
+  QEvent::Paint, so an asked-for repaint and an executed one are distinguishable) and the
+  desktop checks' own /proc child-command sampler (long_project.child_commands). Reused
+  rather than duplicated: driver.window/pump/output_mode/close_window, editions.Report,
+  long_project.child_commands, video_editor.diagnostics media-tool status, and this
+  script's own Row/row_line/duration/memory_reading/environment_lines, so the Qt table
+  reads in the same form as the TASK_24-core table. The builder is untouched and the core
+  sections are unchanged: --ui with a non-default --section is refused (exit 2), and Qt
+  or subprocess imports live only inside the Qt leg.
+- Media: the fixture addresses source times up to 9000 s, so two 9060-s editions are
+  generated once (a 60 s testsrc/sine encode, then -stream_loop 150 -c copy, filmB with a
+  0.5 s -output_ts_offset) and reused from the scratch area afterwards; each file is
+  probed and compared against the catalogue record (kind, origin, end, frame rate, sample
+  rate, channel layout, picture size) before anything is timed, so a decode that later
+  "completes" is known to be decoding what the project claims to hold.
+- Acceptance — reproducible 1k/5k/10k table: one run, seed 24, sizes 1k/5k/10k, the same
+  fixed probe at every size (view offset 3600 s at 40 px/s over a 1098x427 px viewport,
+  one still at output 3600 s, one 15 s preview [3600..3615) at 1:2), echoed in the header
+  together with the exact command, PySide6 6.12.0 and ffmpeg/ffprobe 9.0.2, and the media
+  lines with their mtime_ns and 'reused from an earlier run'. Medians (1k / 5k / 10k):
+  set_view enqueue only 5.05 ms / 27.31 ms / 52.92 ms (5.4x, 10.5x); request -> paint
+  started 282.8 / 294.5 / 302.9 us; paint execution 24.36 / 60.39 / 72.20 ms (2.5x, 3.0x);
+  request -> paint delivered 24.61 / 60.69 / 72.50 ms; synchronous grab() 26.32 / 59.47 /
+  71.86 ms; still enqueue 439.1 / 569.5 / 701.8 us; still decode -> delivered 915.78 ms /
+  923.73 ms / 992.24 ms; preview enqueue 16.28 ms / 86.50 ms / 1.052 s (5.3x, 64.6x);
+  preview render -> delivered 3.245 s / 3.345 s / 6.246 s. Document install (synchronous
+  part only) 9.56 / 101.89 / 122.45 ms. Growth block and hot-path lines:
+  scaling-ui.log:118-133.
+- Acceptance — real paint completion per size: log:40-42, 68-70, 96-98 — 5 of 5 repaint
+  requests answered by a delivered paint event at each size (13 / 26 / 39 paints seen by
+  the filter), 0 paint events executed inside the timed set_view calls (so the enqueue row
+  is enqueue only), and 5 paint events for 5 viewport().grab() calls (each grab really
+  repaints). Nothing here counts a request that was never painted.
+- Acceptance — real still completion per size: log:44-48, 72-76, 100-104 — the fixed probe
+  has a picture to decode (winner c00100/c00278/c00357), a real FFmpeg picture child ran
+  (command line quoted, e.g. -ss 8019.097 -t 0.042 -i filmA_edition.mkv -map 0:v:0
+  -frames:v 1), the answer is a 1920x1080 non-black StillFrame for exactly that clip with
+  a measured source PTS, and the composition viewer went on to show that same frame
+  object. The still cache is cleared first, so the answer cannot be a frame decoded for a
+  smaller fixture.
+- Acceptance — real short preview completion per size: log:49-51, 77-79, 105-107 — the
+  PreviewController's finished signal fired with 3 progress lines, 2 FFmpeg children named
+  a file under this window's own preview cache, and ffprobe on the produced file agrees
+  with the request (15.000 s for the 15 s asked; 375 picture frames and 720000 samples per
+  channel at each size). A cache hit instead of a render is reported as not measured
+  rather than as a completion.
+- Acceptance — completion is not assumed: the rows for a still and a preview are emitted
+  only after the delivered signal, and every claim above is a Report.check on an observed
+  signal, child process, frame property or probed file; the leg exits 1 if any of them
+  does not hold. This run observed all of them (log:142 'COMPLETE: 0 completion evidence
+  check(s) did not hold', exit 0), so the failure branches themselves were not exercised.
+- Acceptance — memory: RSS 165.8 -> 178.6 MiB (1k), 187.5 -> 208.4 MiB (5k), 232.8 ->
+  247.2 MiB (10k), each labelled "whole process, not a row"; run peak VmHWM 247.2 MiB
+  (log:39, 61, 67, 89, 95, 117, 140). No VmHWM appears inside a timed row.
+- Acceptance — clear synthetic/offscreen limits: the printed 'what this leg is not' block
+  (log:134-139) states the offscreen platform (shown window, real paintEvent, no screen,
+  compositor or vsync; grab() paints into an image), the synthetic testsrc/sine media at
+  1280x720 H.264 crf 32 with a 25-frame GOP and FLAC sound (real frames that really decode,
+  but not a real film's bitrate or GOP), one viewport/zoom, one still and one 15 s preview
+  per size with n=1 on those rows, a settled (not scrubbing) decoration state with the
+  settle counts printed beside every size, and one run per size in one process with no
+  threshold anywhere.
+- Commands/results:
+  - PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python
+    scripts/diagnostics/project_scaling.py --ui -> exit 0, 36.56 s real (media reused),
+    146 lines in /tmp/opencode/task24a/scaling-ui.log; the run that generated the media is
+    /tmp/opencode/task24a/scaling-ui.generated-media.log. Scratch area
+    /tmp/video_editor_scaling_ui (839 MB: two ~419 MiB editions plus this run's preview
+    files) is outside the repository and no repo media was touched.
+  - .venv/bin/ruff check scripts/diagnostics/project_scaling.py -> 'All checks passed!',
+    exit 0.
+  - Smallest affected existing check: .venv/bin/python -m pytest tests/test_query_reference.py -q
+    -> 8 passed (it imports the builder, which is unchanged). Core leg still runs:
+    --section ids -> exit 0 (/tmp/opencode/task24a/scaling-core-ids.log); --ui --section
+    plan -> argparse error, exit 2.
+- Deferred: (1) prepare_preview costs 1.052 s of GUI-thread work at 10k before the render
+  hand-off (64.6x for 10x clips) while the render itself runs 6.246 s on a worker, so a
+  10k preview request blocks the window for about a second first; render_fingerprint is
+  computed twice per accepted request (ui/main_window.py:2664 and :2682) — TASK_31 owns
+  fingerprint scope and TASK_37b compares against this baseline. (2) The set_view enqueue
+  row is one scan of project.clips per view change (ClipDecorations.request,
+  ui/decorations.py:637) and is 52.92 ms at 10k, but the delivered paint grows only 3.0x
+  while its tracks x clips rect tests grow 28x (5000 -> 140000), so at these sizes a paint
+  is spent drawing the clips on screen rather than rejecting the ones that are not —
+  relevant before interval indexing (TASK_25/25b) is prioritised for repaint cost.
+  (3) Still wall time is near size-independent (915.78 / 923.73 / 992.24 ms) and dominated
+  by the single -frames:v 1 child seeking a 9060-s file with a 25-frame GOP, a property of
+  this synthetic media rather than a product cost curve. DONE.
