@@ -8967,3 +8967,53 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
 - Deferred: `src/video_editor/render/cache.py:256-257` — `PreviewCache.discard` ends with a
   second unreachable `return True` (dead statement only, no observed behaviour; PreviewCache is
   TASK_32's to change). DONE.
+
+## TASK_28b-clear — Prepared entries are retired safely by clear and close — DONE
+
+- Outcome: `PreparedAudioCache` gained `clear()` and `close()`, plus the two maps that make
+  retirement safe while work is in flight: `_withdrawn` (a reservation `clear` took off the key
+  map while its byte charge, slot and partial stay with the writer until that writer finishes)
+  and `_pinned` (an entry that eviction or `clear` unregistered while a reader still held its
+  file, so the last `release()` — never the retirement — removes it). `_retire` parks a leased
+  entry in `_pinned` instead of disowning its path; `release()` also handles a lease whose entry
+  is gone and touches only that one path; `commit()` refuses a withdrawn reservation's result
+  ("a cleared store publishes nothing") while still returning its charge and removing its own
+  partial; `abort()` still owns a withdrawn reservation; `reserve()` refuses once closed and
+  counts withdrawn slots in both budgets (`entry_count` and the `reserve`/`_make_room` capacity
+  tests). `close()` refuses new work, clears, and takes back the partials of writers whose
+  children have finished, so it is only called after the owning preview controller has joined.
+  Clear/close/release/abort are idempotent; nothing adopts or sweeps a directory this store did
+  not create. No consumer calls these yet (TASK_28b3 wires the window lifecycle).
+- Acceptance (`tests/test_prepared_audio_cache.py`, 2 new nodes; one deterministic interleaving
+  in a single thread with no spawned threads, the writer only leaving the promised bytes):
+  - clear with a reader and two writers in flight
+    (`test_clear_makes_old_keys_miss_while_what_is_in_use_finishes`): from acquire(entry) +
+    `reserve` x2 with partials on disk — (3, 3x, 2x) — `clear(); clear()` empties `keys()` and
+    every old key answers None, while all three files are still on disk and still named by
+    `owns()`/`owned_paths()`, and accounting is (2, 2x, 2x): the two unfinished writers stay
+    charged, the merely-read entry's capacity returns, and the user sentinel is untouched;
+  - the old writer cannot register a hit: its `commit` raises `PreparedAudioRefused`
+    ("cleared"), the lookup for that key still misses, only that partial is removed and its
+    charge returns (1, x, x), and a second `abort` of it changes nothing; `abort` of the other
+    writer returns (0, 0, 0) with only its own partial gone;
+  - a reservation made after the clear is independent: its path differs from all three retired
+    paths, the old readers' releases then remove exactly the old file — the first of two leaves
+    it, the last removes it — and leave its charge (1, x, x) and ownership alone; it then commits
+    normally (1, x, 0) and the directory holds only that entry and the sentinel;
+  - close (`test_close_takes_no_new_work_and_removes_only_what_nothing_holds`): with one
+    unleased entry, one leased entry and one finished writer, `close(); close()` removes the
+    unleased entry and the writer's partial, keeps the leased file (the only `owned_paths()`
+    member) and recharges to (0, 0, 0); `reserve` raises "closed", `commit` raises "not a live
+    reservation", both lookups miss, those attempts write and charge nothing, and `clear` and
+    `abort` after the close change nothing; the late `release` removes the retired file, and the
+    root still contains exactly the byte-identical user `keep-me.f32` and the foreign
+    `prepared-<0…0>.partial.f32`.
+- Commands/results: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_prepared_audio_cache.py` -> **exit 0**, 36 passed in 0.66 s, 0 skipped (Python
+  3.15.2: 34 existing nodes + 2 new lifecycle nodes); `.venv/bin/ruff check
+  src/video_editor/render/prepared_audio.py tests/test_prepared_audio_cache.py` ->
+  `All checks passed!`, exit 0.
+- Deferred: a store directory abandoned by a killed process keeps every file it held — nothing
+  here adopts or cleans a directory it did not create (documented in the `PreparedAudioCache`
+  docstring and in `close()`). No existing task reclaims those; `PreviewCache.prune_orphans`
+  runs over the preview cache's own root, not the prepared store's. DONE.

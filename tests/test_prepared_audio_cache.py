@@ -22,7 +22,10 @@ The second half measures ``PreparedAudioCache`` (TASK_28b-cache) the same way: t
 writer's output is faked by writing the exact byte count a preparation promises, which
 is all the store can see and all it decides on. What is held to there is the store's
 own bookkeeping — leases, reservations, eviction, refusal and ownership — asserted
-against the bytes and files actually on disk.
+against the bytes and files actually on disk. The last two tests drive TASK_28b-clear's
+retirement as one deterministic interleaving, with no threads: what a clear and a close
+make a key answer, what they leave on disk for the reader or writer still using it, and
+what they refuse to publish or to remove.
 """
 
 from __future__ import annotations
@@ -662,3 +665,141 @@ def test_the_provisional_budgets_are_defaults_and_are_configurable(tmp_path: Pat
     assert (DEFAULT_PREPARED_BYTES, DEFAULT_PREPARED_ENTRIES) == (16 * 1024**3, 64)
     with pytest.raises(ValueError, match="positive"):
         PreparedAudioCache(tmp_path / "other-store", max_bytes=0)
+
+
+# ----------------------------------------------------------------- retirement
+# TASK_28b-clear: clear and close happen while a reader is mid-read and a writer is
+# mid-decode. The interleaving is driven in one thread, in the order written here.
+
+
+def test_clear_makes_old_keys_miss_while_what_is_in_use_finishes(tmp_path: Path):
+    """Nothing is waited for, nothing is taken away, and nothing old gets published."""
+    base = base_lookup(tmp_path)
+    read, writing, stalled, fresh = store_keys(base, 4)
+    store = store_at(tmp_path, max_bytes=6 * ENTRY_BYTES, max_entries=6)
+    sentinel = store.root / "keep-me.f32"
+    sentinel.write_bytes(b"not the store's")
+
+    lease = prepare(store, read)
+    second = store.acquire(read)  # a second reader of that same file
+    writer = store.reserve(writing)
+    stuck = store.reserve(stalled)
+    # both writers are mid-flight: bytes are on disk, nothing has been published
+    writer.partial.write_bytes(b"half of a preparation")
+    stuck.partial.write_bytes(b"half of another preparation")
+    assert charge(store) == (3, 3 * ENTRY_BYTES, 2 * ENTRY_BYTES)
+
+    store.clear()
+    store.clear()  # idempotent
+
+    # every key made before the clear misses, and none of them is registered any more
+    assert store.keys() == ()
+    for key in (read, writing, stalled, fresh):
+        assert store.acquire(key) is None, "a cleared key still answered a lookup"
+    assert store.leases_of(read) == 0
+    # while what somebody is still using is untouched, and still this store's to clean up
+    for path in (lease.path, writer.partial, stuck.partial):
+        assert path.is_file(), f"clear removed {path} out from under its owner"
+        assert store.owns(path), f"clear disowned {path} instead of retiring it"
+    assert store.owned_paths() == frozenset({lease.path, writer.partial, stuck.partial})
+    # the two unfinished writers keep their bytes and slots; the entry only being read
+    # gives its capacity back, which is what lets a cleared store take new work at all
+    assert charge(store) == (2, 2 * ENTRY_BYTES, 2 * ENTRY_BYTES)
+    assert sentinel.read_bytes() == b"not the store's", "clear swept the directory"
+
+    # a cleared store takes no result from the writer that then finishes
+    with pytest.raises(PreparedAudioRefused, match="cleared"):
+        store.commit(writer, write_prepared(writer))
+    assert store.acquire(writing) is None, "a retired writer's result became a hit"
+    assert not writer.partial.exists(), "a finished writer kept its partial"
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+    store.abort(writer)  # idempotent: it gives up nothing a second time
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+
+    # a writer that gives up returns its room, and only its own partial goes
+    store.abort(stuck)
+    assert not stuck.partial.exists()
+    assert charge(store) == (0, 0, 0)
+
+    # asked for after the clear, the same kind of work is independent: path and charge
+    next_up = store.reserve(fresh)
+    assert next_up.partial not in {lease.path, writer.partial, stuck.partial}
+    assert not next_up.partial.exists(), "the new writer's path was pre-written"
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+
+    # the old readers finishing remove exactly their own file, and only at the last lease
+    store.release(second)
+    store.release(second)  # idempotent
+    assert lease.path.is_file(), "a release removed a file another reader still held"
+    store.release(lease)
+    assert not lease.path.exists(), "a cleared entry's file outlived its last lease"
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES), "an old release moved capacity"
+    assert store.owned_paths() == frozenset({next_up.partial})
+
+    # and the cleared store stores new work exactly as it did before
+    fresh_lease = store.commit(next_up, write_prepared(next_up))
+    assert store.keys() == (fresh,) and fresh_lease.path == next_up.partial
+    assert next_up.partial.stat().st_size == ENTRY_BYTES
+    assert charge(store) == (1, ENTRY_BYTES, 0)
+    assert {path.name for path in store.root.iterdir()} == {
+        sentinel.name,
+        next_up.partial.name,
+    }, "retirement left a file behind or took one it should not have"
+
+
+def test_close_takes_no_new_work_and_removes_only_what_nothing_holds(tmp_path: Path):
+    """Called once the window's owners have joined: its files go, foreign ones stay."""
+    base = base_lookup(tmp_path)
+    idle_key, held_key, unfinished_key, later_key = store_keys(base, 4)
+    store = store_at(tmp_path, max_bytes=6 * ENTRY_BYTES, max_entries=6)
+    sentinel = store.root / "keep-me.f32"
+    sentinel.write_bytes(b"not the store's")
+    stray = store.root / f"prepared-{'0' * 32}.partial.f32"  # our name shape, not ours
+    stray.write_bytes(bytes(ENTRY_BYTES))
+
+    idle = prepare(store, idle_key)
+    store.release(idle)  # nobody is reading this one, so close may remove it
+    held = prepare(store, held_key)  # a reader is still using this one
+    writer = store.reserve(unfinished_key)
+    writer.partial.write_bytes(b"finished its child, never published")
+    assert charge(store) == (3, 3 * ENTRY_BYTES, ENTRY_BYTES)
+
+    store.close()
+    store.close()  # idempotent
+
+    assert not idle.path.exists(), "close left an entry nothing was holding"
+    assert not writer.partial.exists(), "close left a finished writer's partial behind"
+    assert charge(store) == (0, 0, 0), "close left capacity charged for entries it retired"
+    assert store.keys() == ()
+    assert held.path.is_file(), "close removed a file its reader still held"
+    assert store.owns(held.path) and store.owned_paths() == frozenset({held.path})
+
+    # no new work through any door, and the attempts charge and write nothing
+    with pytest.raises(PreparedAudioRefused, match="closed"):
+        store.reserve(later_key)
+    result = PreparedAudio(
+        path=writer.partial,
+        samples=CLIP_SAMPLES,
+        sample_rate=48_000,
+        channel_layout="stereo",
+        channels=CHANNELS,
+    )
+    with pytest.raises(PreparedAudioRefused, match="not a live reservation"):
+        store.commit(writer, result)
+    assert store.acquire(idle_key) is None and store.acquire(held_key) is None
+    assert charge(store) == (0, 0, 0)
+    store.clear()  # a clear after close changes nothing
+    store.abort(writer)
+    assert charge(store) == (0, 0, 0)
+
+    # a lease handed out before the close still cleans up after itself, and only itself
+    store.release(held)
+    assert not held.path.exists(), "a closed store left a retired file for nobody"
+    assert store.owned_paths() == frozenset()
+    assert {path.name for path in store.root.iterdir()} == {
+        sentinel.name,
+        stray.name,
+    }, "close adopted or swept files it did not issue"
+    assert sentinel.read_bytes() == b"not the store's"
+    assert stray.read_bytes() == bytes(ENTRY_BYTES)
+

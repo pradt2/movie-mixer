@@ -36,6 +36,13 @@ The contract this module owns:
   pins a file with a read lease, and removes only files it handed out itself — never a
   file from an earlier run and never anything it did not create.
 
+* **A clear or a close never adopts in-flight work** (TASK_28b-clear).
+  :meth:`PreparedAudioCache.clear` retires everything at once, so an old key misses
+  immediately while a file a reader holds, or a partial a writer is still filling, stays
+  where its owner left it; a result prepared under a cleared store is refused rather than
+  published, and :meth:`PreparedAudioCache.close` afterwards takes back only what nobody
+  is holding any more.
+
 * **Identity is what reuse keys on** (TASK_28b-key). :func:`prepared_clip_key` names
   "this clip's complete processed sound" from records alone — the clip and stream it
   came from, the asset's resolved path and the identity
@@ -467,7 +474,10 @@ class PreparedAudioCache:
       so a file from an earlier run is not adopted as an entry — and not deleted either,
       because it is not this store's. Nothing outside ``root``, and nothing whose name
       this store did not issue, is ever removed: a user's file sitting in the same
-      directory survives every eviction, abort and failed publication.
+      directory survives every eviction, abort and failed publication. The corollary is a
+      documented limit: a store directory abandoned by a killed process keeps every file
+      it held, because nothing here looks inside a directory it did not create (reclaiming
+      one is later work).
     * **A lookup answers with a lease, not a path.** :meth:`acquire` pins what it hands
       out and :meth:`release` takes back the exact lease it gave, so a reader can never
       have its file removed underneath it.
@@ -485,12 +495,20 @@ class PreparedAudioCache:
       no queue, and no lock held across FFmpeg work: the lock covers the bookkeeping maps
       and the retirement of files this store owns (which must happen before free space is
       measured), so a long preparation never blocks another request.
+    * **Retirement is not a wait** (TASK_28b-clear). :meth:`clear` unregisters everything
+      at once, so an old key misses immediately, and then leaves alone whatever somebody
+      is still using: a leased file stays on disk, still owned by this store, until the
+      last :meth:`release` removes it, and a writer that has not published keeps its byte
+      charge, its slot and its partial until it calls :meth:`commit` — which publishes
+      nothing into a cleared store — or :meth:`abort`. :meth:`close` additionally refuses
+      new work and takes back the partials of writers whose work is over, so it is only
+      called once this window's owners have joined.
 
     Entry *counts* include live reservations: a clip being prepared occupies a slot and a
     byte charge that a competing request must be told about, which is what makes
-    :attr:`total_bytes` and :attr:`entry_count` exact rather than optimistic.
-    Lifecycle — clearing the store while a job still holds leases, and closing it after
-    the window's owners have joined — is TASK_28b-clear's.
+    :attr:`total_bytes` and :attr:`entry_count` exact rather than optimistic. Withdrawn
+    reservations (TASK_28b-clear) are charged in the same way until the writer that made
+    them finishes.
     """
 
     def __init__(
@@ -509,10 +527,18 @@ class PreparedAudioCache:
         #: least-recently-used first; touched by ``acquire`` and by ``commit``
         self._entries: OrderedDict[PreparedClipKey, _EntryState] = OrderedDict()
         self._reservations: dict[PreparedClipKey, PreparedReservation] = {}
+        #: reservations a ``clear`` withdrew: still charged, never published, and their
+        #: partials belong to a writer that is still running
+        self._withdrawn: dict[Path, PreparedReservation] = {}
+        #: entries eviction or ``clear`` unregistered while a reader still held them:
+        #: the store still owns the file and the last ``release`` removes it
+        self._pinned: dict[Path, _EntryState] = {}
         #: the paths this store issued and has not removed: entries plus live partials
         self._issued: set[Path] = set()
         self._stored_bytes = 0
         self._reserved_bytes = 0
+        #: set by ``close``: the store takes no new work after its owners have joined
+        self._closed = False
 
     # ------------------------------------------------------------------- reading
     def acquire(self, key: PreparedClipKey) -> PreparedLease | None:
@@ -534,7 +560,14 @@ class PreparedAudioCache:
             return PreparedLease(entry=state.record)
 
     def release(self, lease: PreparedLease) -> None:
-        """Give back one lease, and nothing else. Releasing it again does nothing."""
+        """Give back one lease, and nothing else. Releasing it again does nothing.
+
+        The last release of an entry that eviction or :meth:`clear` had already
+        retired is what removes its file: until then it stayed on disk because
+        somebody was reading it, and it is still this store's file to remove. A
+        release only ever touches that one path, so an entry or partial made after
+        the retirement is untouched by it.
+        """
         if lease.released:
             return
         lease.released = True
@@ -542,17 +575,82 @@ class PreparedAudioCache:
             state = self._entries.get(lease.key)
             if state is not None and state.record is lease.entry and state.leases:
                 state.leases -= 1
+                return
+            retired = self._pinned.get(lease.path)
+            if retired is None or retired.record is not lease.entry or not retired.leases:
+                return  # not this store's, or this lease's pin is already gone
+            retired.leases -= 1
+            if retired.leases == 0:
+                del self._pinned[lease.path]
+                self._remove(lease.path)
+
+    # -------------------------------------------------------------- lifecycle
+    def clear(self) -> None:
+        """Unregister everything this store holds, without waiting for anybody.
+
+        Every key made before this call misses from here on: :meth:`acquire` answers
+        None and :meth:`keys` is empty. What happens to the files depends on who is
+        still using them:
+
+        * an entry nobody is reading is removed, and its charge returns;
+        * an entry a reader holds stays on disk, still owned by this store, and its
+          last :meth:`release` removes it. Its charge has already returned, which is
+          what lets a cleared store take new work while an old reader finishes;
+        * a reservation that has not published yet is withdrawn: its byte charge and
+          its slot stay spoken for until that writer finishes, and its partial is
+          removed only then — by a :meth:`commit` that publishes nothing into a
+          cleared store, or by :meth:`abort`. Deleting it here would not stop the
+          child that is writing it, so this call never touches it. Its key is free
+          again: a later request for that clip gets its own path and its own charge,
+          and nothing the withdrawn writer then does reaches it.
+
+        Nothing is waited for, nothing is swept, and nothing this store did not issue
+        is looked at or removed. Idempotent.
+        """
+        with self._lock:
+            for key, state in list(self._entries.items()):
+                self._retire(key, state, delete=True)
+            for key, reservation in list(self._reservations.items()):
+                del self._reservations[key]
+                # the writer is still running: its charge, slot and partial all stay
+                # where they are until it finishes with them
+                self._withdrawn[reservation.partial] = reservation
+
+    def close(self) -> None:
+        """Shut the store down: no new work, and every owned file nobody holds is gone.
+
+        Only safe once this window's owners have joined, so that every child which
+        could write one of these partials has finished — close removes the partials of
+        writers that never published, and doing that while one was still decoding
+        would cut a running job short. Afterwards :meth:`reserve` refuses and
+        :meth:`commit` publishes nothing, while :meth:`release` and :meth:`abort` still
+        clean up after themselves, so a lease handed out before the close removes its
+        own file when it comes back.
+
+        ``root`` itself is left in place, along with every file this store did not
+        issue: close is not a sweep of old temporary files, and a directory abandoned
+        by a killed process is a known limit for later recovery work. Idempotent.
+        """
+        with self._lock:
+            self._closed = True
+            self.clear()
+            # those writers are finished by the time the owners join, so what clear
+            # left in their hands — and the capacity they held — comes back now
+            for partial, reservation in list(self._withdrawn.items()):
+                del self._withdrawn[partial]
+                self._reserved_bytes -= reservation.budget_bytes
+                self._remove(partial)
 
     # ------------------------------------------------------------------ writing
     def reserve(self, key: PreparedClipKey) -> PreparedReservation:
         """Claim a fresh path and an exact byte/count budget for one writer of *key*.
 
         Raises :class:`PreparedAudioRefused` — having created nothing and charged
-        nothing — when the store already holds this entry complete, when another writer
-        already holds it, when the budget cannot hold another entry because what is
-        there is in use, or when the volume lacks the bytes plus the usual margin. On
-        success the charge and the path are registered, so the space is spoken for
-        before the caller starts decoding.
+        nothing — when this store is closed, when it already holds this entry complete,
+        when another writer already holds it, when the budget cannot hold another entry
+        because what is there is in use, or when the volume lacks the bytes plus the
+        usual margin. On success the charge and the path are registered, so the space is
+        spoken for before the caller starts decoding.
         """
         channels = LAYOUT_CHANNELS.get(key.channel_layout)
         if channels is None:
@@ -562,6 +660,10 @@ class PreparedAudioCache:
             )
         budget = key.clip_samples * channels * BYTES_PER_SAMPLE
         with self._lock:
+            if self._closed:
+                raise PreparedAudioRefused(
+                    "this store is closed: it takes no new prepared audio work"
+                )
             if key in self._entries:
                 raise PreparedAudioRefused(
                     "this store already holds the complete clip for this key: acquire "
@@ -574,14 +676,17 @@ class PreparedAudioCache:
                 )
             pinned_bytes = sum(s.charge for s in self._entries.values() if s.leases)
             pinned_count = sum(1 for s in self._entries.values() if s.leases)
+            # a cleared store still owes a withdrawn writer its room: its child is
+            # still running and may still fill the bytes it paid for
+            held = len(self._reservations) + len(self._withdrawn)
             if (
                 pinned_bytes + self._reserved_bytes + budget > self.max_bytes
-                or pinned_count + len(self._reservations) + 1 > self.max_entries
+                or pinned_count + held + 1 > self.max_entries
             ):
                 raise PreparedAudioRefused(
                     f"no room in this store for another {budget} byte entry: "
                     f"{pinned_bytes + self._reserved_bytes} bytes and "
-                    f"{pinned_count + len(self._reservations)} entries are already held "
+                    f"{pinned_count + held} entries are already held "
                     f"by entries in use, out of {self.max_bytes} bytes and "
                     f"{self.max_entries} entries, and this store never evicts what a "
                     "reader is using or a writer is filling"
@@ -628,27 +733,44 @@ class PreparedAudioCache:
         The writer gets a lease on what it published: the file it is about to read is
         pinned until it releases, so a competing request cannot evict a result that was
         just paid for.
+
+        A reservation that :meth:`clear` withdrew publishes nothing: a store that has
+        been cleared does not gain an entry nobody asked it to keep any more. What that
+        writer finishing costs it is the same as any other refusal — its own partial is
+        removed and its capacity returns — and a lookup for its key still misses.
         """
         with self._lock:
-            if self._reservations.get(reservation.key) is not reservation:
+            withdrawn = self._withdrawn.get(reservation.partial) is reservation
+            if withdrawn:
+                problem = (
+                    "this store was cleared while this entry was being prepared, and a "
+                    "cleared store publishes nothing"
+                )
+            elif self._reservations.get(reservation.key) is not reservation:
                 raise PreparedAudioRefused(
                     f"{reservation.partial} is not a live reservation of this store for "
                     "this key: an old or foreign reservation publishes nothing"
                 )
-            problem = self._why_unpublishable(reservation, prepared)
-            if problem is None:
-                state = _EntryState(
-                    record=PreparedEntry(key=reservation.key, prepared=prepared),
-                    charge=reservation.budget_bytes,
-                    leases=1,
-                )
-                self._entries[reservation.key] = state
-                self._entries.move_to_end(reservation.key)
+            else:
+                problem = self._why_unpublishable(reservation, prepared)
+                if problem is None:
+                    state = _EntryState(
+                        record=PreparedEntry(key=reservation.key, prepared=prepared),
+                        charge=reservation.budget_bytes,
+                        leases=1,
+                    )
+                    self._entries[reservation.key] = state
+                    self._entries.move_to_end(reservation.key)
+                    del self._reservations[reservation.key]
+                    self._reserved_bytes -= reservation.budget_bytes
+                    self._stored_bytes += reservation.budget_bytes
+                    return PreparedLease(entry=state.record)
+            # whichever check failed, this writer is finished with the reservation: its
+            # capacity comes back and its partial goes with it
+            if withdrawn:
+                del self._withdrawn[reservation.partial]
+            else:
                 del self._reservations[reservation.key]
-                self._reserved_bytes -= reservation.budget_bytes
-                self._stored_bytes += reservation.budget_bytes
-                return PreparedLease(entry=state.record)
-            del self._reservations[reservation.key]
             self._reserved_bytes -= reservation.budget_bytes
         # the writer's bytes are only ever this store's own partial: it goes back with
         # the charge, so nothing that failed these checks can be read as a hit
@@ -662,33 +784,48 @@ class PreparedAudioCache:
 
         Idempotent, and tied to this object — an older reservation of the same key (one
         already committed or aborted, or one from another store) gives up nothing, so a
-        late abort cannot cut short the entry or partial that replaced it.
+        late abort cannot cut short the entry or partial that replaced it. A reservation
+        that :meth:`clear` withdrew is still this store's to abort: that abort, and not
+        the clear, is what returns its capacity and removes its partial, because only
+        this call knows the writer is finished with it.
         """
         with self._lock:
-            if self._reservations.get(reservation.key) is not reservation:
+            withdrawn = self._withdrawn.get(reservation.partial) is reservation
+            if not withdrawn and self._reservations.get(reservation.key) is not reservation:
                 return
-            del self._reservations[reservation.key]
+            if withdrawn:
+                del self._withdrawn[reservation.partial]
+            else:
+                del self._reservations[reservation.key]
             self._reserved_bytes -= reservation.budget_bytes
         self._remove(reservation.partial)
 
     # --------------------------------------------------------------- accounting
     @property
     def total_bytes(self) -> int:
-        """Bytes charged, live reservations included."""
+        """Bytes charged, live reservations and withdrawn ones included."""
         return self._stored_bytes + self._reserved_bytes
 
     @property
     def reserved_bytes(self) -> int:
-        """Bytes held by writers that have not published anything yet."""
+        """Bytes held by writers that have not published anything yet.
+
+        A reservation a :meth:`clear` withdrew is in that total until the writer
+        finishes with it: the bytes are still spoken for.
+        """
         return self._reserved_bytes
 
     @property
     def entry_count(self) -> int:
-        """Stored entries plus live reservations: everything holding a slot."""
-        return len(self._entries) + len(self._reservations)
+        """Stored entries plus live and withdrawn reservations: everything holding a slot."""
+        return len(self._entries) + len(self._reservations) + len(self._withdrawn)
 
     def keys(self) -> tuple[PreparedClipKey, ...]:
-        """Stored keys only, least-recently-used first."""
+        """Stored keys only, least-recently-used first.
+
+        An entry that eviction or :meth:`clear` has retired is not in here, even while
+        a reader still holds its file: retiring it is what makes the key miss.
+        """
         with self._lock:
             return tuple(self._entries)
 
@@ -704,7 +841,11 @@ class PreparedAudioCache:
             return Path(path) in self._issued
 
     def owned_paths(self) -> frozenset[Path]:
-        """Every path this store can still remove: its entries and its live partials."""
+        """Every path this store can still remove.
+
+        Its stored entries, its live partials, and the files of entries it retired
+        while somebody was reading them — those go with the last lease.
+        """
         with self._lock:
             return frozenset(self._issued)
 
@@ -726,8 +867,8 @@ class PreparedAudioCache:
         for key, state in list(self._entries.items()):
             if (
                 self._stored_bytes + self._reserved_bytes + budget <= self.max_bytes
-                and len(self._entries) + len(self._reservations) + 1
-                <= self.max_entries
+                and len(self._entries) + len(self._reservations) + len(self._withdrawn)
+                + 1 <= self.max_entries
             ):
                 return
             if state.leases:
@@ -738,12 +879,15 @@ class PreparedAudioCache:
         """Unregister one entry, and delete its file if nobody is reading it.
 
         Call under the lock. A leased entry is only unregistered: the reader still holds
-        that path, and its owner removes it (TASK_28b-clear makes that explicit).
+        that path, so the file stays on disk and stays this store's, parked in
+        :attr:`_pinned` until the last :meth:`release` removes it (TASK_28b-clear). Its
+        charge is given back either way — that is what lets a cleared or full store take
+        new work while somebody finishes reading what it no longer registers.
         """
         self._entries.pop(key, None)
         self._stored_bytes -= state.charge
         if state.leases:
-            self._issued.discard(state.record.path)
+            self._pinned[state.record.path] = state
         elif delete:
             self._remove(state.record.path)
 
