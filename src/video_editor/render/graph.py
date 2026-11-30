@@ -83,11 +83,18 @@ How the plan maps onto FFmpeg
      a chunk or preview window that begins mid-fade continues the ramp.
   6. ``atrim=start_sample=<pre>:end_sample=<pre+samples>`` — this range's piece
      of that clip.
-  7. positioned at its exact global sample offset by concatenating leading
-     silence, then padded to the whole range so the mix stays anchored.
+  7. assembled **per track**: that track's pieces, in ``start_sample`` order, are
+     ``concat``ened with silence for the gap before the first of them and for every
+     gap between two of them, and the result is padded to the whole range. Clips of
+     one track do not overlap, so their intervals tile the track, and the placement is
+     exact integer sample arithmetic; a snapshot that holds an overlap on one track is
+     refused rather than quietly played early.
 
-  Contributions are summed with
-  ``amix=normalize=0`` — a plain sum, never per-clip normalisation.
+  The one stream per track is then summed with
+  ``amix=normalize=0`` — a plain sum, never per-clip normalisation. The mix's fan-in
+  therefore counts tracks, while more clips only lengthen that track's own chain:
+  mixing every contribution separately, which this graph used to do, needs one
+  range-length anchored copy of every clip.
 * Picture and audio are assembled as **two independent timelines** (picture by
   ``concat``, audio by globally anchored summation). Doing both inside one
   ``concat`` would let per-segment rounding of one stream drag the other.
@@ -863,7 +870,7 @@ class GraphBuilder:
             total = 1  # containers want *some* audio track; one sample is silent
         if not self.plan.audio_items:
             return self._pure_silence(total)
-        labels = [self._audio_item(item) for item in self.plan.audio_items]
+        labels = self._track_streams(total)
         if len(labels) == 1:
             out = self._label("a")
             self.filter_parts.append(
@@ -892,38 +899,78 @@ class GraphBuilder:
         )
 
     def _pure_silence(self, total: int) -> str:
+        return self._silence(total)
+
+    def _silence(self, samples: int) -> str:
+        """A run of exactly ``samples`` silent samples in the output's own format.
+
+        A count, never a duration: ``atrim`` in samples cannot be rounded, which is
+        what makes a gap between two clips land on the sample the plan named.
+        """
         q = self.plan.quantisation
-        out = self._label("silence")
+        out = self._label("sil")
         self.filter_parts.append(
             f"anullsrc=r={q.sample_rate}:cl={self.layout},"
-            f"atrim=start_sample=0:end_sample={total},{self._aformat()}[{out}]"
+            f"atrim=start_sample=0:end_sample={samples},{self._aformat()}[{out}]"
         )
         return out
 
-    def _audio_item(self, item: AudioItem) -> str:
-        """One contribution, anchored at sample 0 of the render range.
+    def _track_streams(self, total: int) -> list[str]:
+        """One stream per track that has something to play, in first-clip order.
 
-        TASK_27 split this from the processing: all that is left here is placement —
-        exact leading silence when the clip starts inside the range, and the tail pad
-        that makes every contribution the same length as the range.
+        The mix therefore fans in one branch per contributing track, whatever the
+        number of clips on it: with 132 short clips over 6 tracks the final ``amix``
+        has 6 inputs, not 132. The order is the order the plan lists the tracks, which
+        fixes the sum's input order (a plain float sum is not associative, so a mix
+        that re-ordered its tracks could differ in its last bits between runs).
         """
-        sliced = self._processed_clip_audio(item)
-        if item.start_sample <= 0:
-            placed = sliced
+        by_track: dict[str, list[AudioItem]] = {}
+        for item in self.plan.audio_items:
+            by_track.setdefault(item.clip.track_id, []).append(item)
+        return [self._track_audio(items, total) for items in by_track.values()]
+
+    def _track_audio(self, items: list[AudioItem], total: int) -> str:
+        """This track's contributions as one stream exactly as long as the range.
+
+        A track's clips are placed by concatenation, in ``start_sample`` order, with
+        silence for the gap before the first of them and for every gap between two of
+        them; the pad then covers the material-free tail. That is exact integer
+        sample arithmetic throughout, and it is what the timeline's own rule makes
+        possible — clips on one track do not overlap, so their output intervals tile
+        the track. Contributions of *different* tracks are never concatenated: they
+        are summed, because overlapping sound on separate tracks is the point of
+        having tracks.
+
+        ``concat`` also rebases what it joins, so a contribution arriving with its
+        own timestamps starts where the silence in front of it ends.
+        """
+        pieces: list[str] = []
+        cursor = 0
+        for item in sorted(items, key=lambda a: a.start_sample):
+            if item.start_sample < cursor:
+                # The domain refuses such a snapshot and ``validate_project`` reports
+                # it; the planner still lists both items, and concatenating an overlap
+                # would quietly play the second clip early rather than over the first.
+                raise RenderConfigError(
+                    f"Clip {item.clip.id} starts at sample {item.start_sample} on track "
+                    f"{item.clip.track_id}, before the end ({cursor}) of the clip placed "
+                    "before it; clips on one track are concatenated, so they must not "
+                    "overlap (put the overlap on another track)"
+                )
+            if item.start_sample > cursor:
+                pieces.append(self._silence(item.start_sample - cursor))
+            pieces.append(self._processed_clip_audio(item))
+            cursor = item.end_sample
+        if len(pieces) == 1:
+            placed = pieces[0]
         else:
-            q = self.plan.quantisation
-            silence = self._label("sil")
-            self.filter_parts.append(
-                f"anullsrc=r={q.sample_rate}:cl={self.layout},"
-                f"atrim=start_sample=0:end_sample={item.start_sample},{self._aformat()}"
-                f"[{silence}]"
-            )
             placed = self._label("ap")
+            chain = "".join(f"[{piece}]" for piece in pieces)
             self.filter_parts.append(
-                f"[{silence}][{sliced}]concat=n=2:v=0:a=1[{placed}]"
+                f"{chain}concat=n={len(pieces)}:v=0:a=1[{placed}]"
             )
-        # Padded to the whole range before mixing so every contribution is
-        # anchored to the same output sample 0; the mix is then cut once.
+        # Padded to the whole range so every track's stream spans the same output
+        # samples and the mix, cut once, cannot be anchored differently per track.
         return self._pad_tail(placed)
 
     def _processed_clip_audio(self, item: AudioItem) -> str:

@@ -8228,3 +8228,95 @@ test file was changed in this task.
   - `.venv/bin/ruff check src/video_editor/render/graph.py tests/test_render_graph.py` →
     `All checks passed!`, exit 0.
 - Deferred: none observed inside this boundary. DONE.
+
+## TASK_27b — Audio assembled from range-local per-track streams — DONE
+
+- Outcome: `render/graph.py::build_audio` no longer anchors and mixes every
+  contribution. `_track_streams` groups the plan's `AudioItem`s by `clip.track_id`
+  (first-clip order, so the mix's input order is fixed) and `_track_audio` builds one
+  stream per track: that track's `_processed_clip_audio` contributions — reused
+  unchanged — concatenated in `start_sample` order with an `anullsrc` run of exactly
+  `next.start_sample - previous.end_sample` samples for the leading and every interior
+  gap (integer sample arithmetic, never a rounded duration), then the existing
+  `_pad_tail` to the whole range, so every track stream spans exactly the range before
+  `amix=inputs=<tracks>:normalize=0`. Clips of different tracks are never concatenated.
+  `_audio_item` is gone; its silence chain became `_silence`, which `_pure_silence` now
+  shares. Chunk planning, pre-processing, gain/tempo/fades, sample format, layout and
+  clipping semantics are untouched. One new refusal: a snapshot whose same-track items
+  overlap in sample space cannot be concatenated without playing the later clip early,
+  so it is refused by clip id and sample (`AddClipCommand` rejects such a placement and
+  `validate_project` reports it, but the planner still lists both items).
+- Acceptance:
+  - short varied fixture keeps its exact sample count and PCM: `varied_mix`
+    (2 tracks, 3 clips: 1/3 s stagger + 25/24 retime + 20 ms fade-in + 1/5 gain from
+    44.1 kHz; same track's second clip at output 5 s with a 131 840-sample interior gap
+    and a 40 ms fade-out; other track a 96 kHz stream whose own timeline starts at 1 s,
+    2/5 gain, overlapping across tracks and ending 3 s before the composition). Plan
+    promises and the decoded `pcm_f32le` file answers **288 000** samples before and
+    after; decoded float PCM compared sample for sample: **worst difference exactly
+    0.0, 0 of 288 000 samples differ** (`/tmp/opencode/task27b/pcm-compare.log` against
+    `/tmp/opencode/task27b/baseline-capture.log` captured from `HEAD`'s graph). The
+    documented tolerance was therefore never used — the change is sample-identical here,
+    inside `CHUNK_JOIN_EXACT = 0.0` and the `1e-6` fade-measurement tolerance. Fixture
+    graph: 14 → 12 chains, `amix=inputs=3` (3 clips) → `inputs=2` (2 tracks), pads to
+    the range 3 → 2, concats `n=2`×3 → `n=4` + `n=2`, graph 1737 → 1650 B.
+    Baseline data is scratch only, as the task allows.
+  - independent timing/fade assertions: new
+    `tests/test_render_audio_timing.py::test_a_tracks_own_gaps_are_exact_silence_at_sample_resolution`
+    asserts the plan's own integers (`(start_sample, samples)` = (16000, 92160),
+    (240000, 48000), (48000, 96000)), `decoded_sample_count == plan.total_samples ==
+    288000`, exact-zero leading silence `[0,16000)`, exact-zero output over
+    `[144000,240000)` with material on the samples either side of both boundaries,
+    A1's 330 Hz tone gone in the 480 samples after its end while B1's 660 Hz carries on
+    across it, the two gains summing at 1:2 in the overlap, and the fade-out full at
+    `end-2400..end-1920` and under a quarter at `end-480..end`. It **passed against
+    `HEAD`'s graph too** (`/tmp/opencode/task27b/pre-change-timing.log`: 2 passed), so
+    these expectations are not a description of the new placement.
+  - final `amix` branch count follows active tracks, unit level: new
+    `test_a_tracks_clips_are_concatenated_with_the_gaps_of_that_track` (5 clips / 3
+    tracks → one mix, `amix=inputs=3`, exactly 3 pads to `end_sample=192000`, per-track
+    piece counts [1, 2, 4] with the 4-piece track holding 3 contributions + 1 silence,
+    every `as` label consumed exactly once by a track stream) and
+    `test_the_mix_follows_active_tracks_when_clips_are_dense` (30 clips / 6 tracks →
+    `amix=inputs=6` and 6 range pads; muting 2 tracks → 20 items, `amix=inputs=4`, 4
+    pads). Both, plus `test_clips_overlapping_on_one_track_are_refused_not_shifted`,
+    failed against `HEAD` (`/tmp/opencode/task27b/pre-change-focused.log`: 4 failed) —
+    they distinguish the old per-clip anchoring from the new placement.
+  - dense fixture measured through the product (seed 24, 132 clips / 6 audio tracks),
+    TASK_24b baseline → after, both from the same script and fixture
+    (`/tmp/opencode/task24b/dense-audio.log` → `/tmp/opencode/task27b/dense-audio.log`):
+    `build_job [8..20)` 58 inputs / **226 branches** / amix sums **58** / 54 placement
+    chains / graph 26,812 B / argv 32,176 B → 58 inputs / **126 branches** / amix sums
+    **6** / 0 per-clip placement chains / graph 22,162 B / argv **27,526 B**;
+    `build_job [0..30)` 132 inputs / 530 branches / amix 132 / graph 61,475 B / argv
+    73,298 B → 132 inputs / 278 branches / amix **6** / graph 49,699 B / argv 61,522 B.
+    Real renders: window median **2.267 s → 1.951 s** (best 1.949, worst 1.991, chunks 1
+    both), whole 30 s **7.582 s → 6.319 s** (chunks 2 both); published files unchanged:
+    576,000 samples per channel (+0) and 1,440,099 (+99 AAC), 300/300 and 750/750 frames,
+    progress ending at 1.0. Memory: largest waited-for child (`RUSAGE_CHILDREN`)
+    **815.6 → 816.0 MiB** (748.9 MiB above the 67.2 MiB pre-render mark), process RSS
+    26.9 → 27.0 MiB — that high-water did **not** move, while branches halved; the
+    sampled per-child graph figure the baseline had (812.2 MiB, argv 32,189 B) is
+    missing from this run, see Deferred. No threshold claimed, per the task.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_render_graph.py tests/test_render_audio_timing.py` → exit 0, **64 passed
+    in 29.69 s**, no skips (`/tmp/opencode/task27b/pytest.log`: 42 graph, 22 audio
+    timing; Python 3.15.2, ffmpeg/ffprobe 9.0.2).
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/dense_audio.py` once →
+    **exit 1**, 72 lines (`/tmp/opencode/task27b/dense-audio.log`): every product check
+    printed `observed` (range probe, decoded sample count inside the exporter's own
+    allowance, progress 1.0) but its own *sampling* check reported `NOT OBSERVED` for
+    both ranges, so the script exits non-zero — see Deferred.
+  - `.venv/bin/ruff check src/video_editor/render/graph.py tests/test_render_graph.py
+    tests/test_render_audio_timing.py` → `All checks passed!`, exit 0.
+- Deferred: (1) `scripts/diagnostics/dense_audio.py`'s `/proc` sampler caught **no**
+  `-filter_complex` child in this run (0 of 3 window renders, 0 of 1 whole render;
+  `dense-audio.log:38,44,50,52,58,60`), so the live-child branch/argv/`VmHWM` rows are
+  absent and the comparison above rests on the built argv plus the whole-run children
+  high-water; the sampler has missed these children before (`task24b/dense-audio.log:50`
+  one of three, `task24b/dense-audio.prev.log:51` all three). (2) TASK_24b's deferred
+  memory observation is still open after this change: the largest child's high-water is
+  816.0 MiB against 815.6 MiB even though the per-contribution `apad`+`atrim` copies are
+  gone (530 → 278 branches), so that peak is not the per-clip padding
+  (`/tmp/opencode/task27b/dense-audio.log:62`). DONE.

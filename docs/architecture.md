@@ -694,7 +694,7 @@ Four separate gaps, each fixed and measured:
 
 | Gap | Now |
 | --- | --- |
-| one sample-count cap, whose meaning depended on where FFmpeg inserted a resampler | sample-rate conversion written explicitly, then every count in one unambiguous axis (`render/plan.py:AudioItem`, `render/graph.py:_audio_item`) |
+| one sample-count cap, whose meaning depended on where FFmpeg inserted a resampler | sample-rate conversion written explicitly, then every count in one unambiguous axis (`render/plan.py:AudioItem`, `render/graph.py:_processed_clip_audio`) |
 | fades as `volume=…:eval=frame` expressions — one level per filter frame | `afade` addressed by `start_sample`/`nb_samples`, anchored to the whole clip |
 | the input was read to the end of the file for every clip | `-ss <clip start>` plus `-t <clip source duration>`, and a cap in **source** samples |
 | an export was believed if its duration matched | frames counted in the file, sound decoded and measured, the end of a depended-on source stream measured before encoding |
@@ -707,8 +707,11 @@ stream's own axis) → `aresample=<output rate>` → `aformat=sample_fmts=fltp:�
 output axis, exactly the clip's length whatever the resampler and tempo left
 behind) → `afade` stages → constant `volume` when the clip has gain → the render
 range cut `atrim=start_sample=pre:end_sample=pre+samples` followed by
-`asetpts=PTS-STARTPTS` → leading silence `concat` → tail `apad` →
-`amix=inputs=N:normalize=0`.
+`asetpts=PTS-STARTPTS` → **per track**: `concat` of that track's contributions with
+`anullsrc` silence for its leading and interior gaps (integer sample counts, never a
+rounded duration) → tail `apad` → `amix=inputs=<tracks>:normalize=0`. The mix's
+fan-in counts tracks that have something to play, not clips; clips of one track are
+concatenated because they cannot overlap, and clips of different tracks are summed.
 
 - **Why the clip is built whole and the range cut afterwards.** A chunk or a
   preview window that starts inside a clip must continue that clip, not restart

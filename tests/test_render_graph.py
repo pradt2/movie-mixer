@@ -505,6 +505,141 @@ def test_contributions_are_summed_without_normalisation():
     assert "amix=inputs=2:normalize=0" in graph
 
 
+def chain_inputs(part: str, filter_name: str) -> list[str]:
+    """The labels a chain feeds into ``filter_name``, in order."""
+    head = part[: part.index(filter_name)]
+    return [chunk[:-1] for chunk in head.split("[")[1:] if chunk.endswith("]")]
+
+
+def audio_tracks(count: int) -> Project:
+    """The base streams with ``count`` audio tracks and no video track."""
+    return make_base().with_tracks(
+        tuple(Track(f"t{n}", TrackKind.AUDIO, f"A{n + 1}") for n in range(count))
+    )
+
+
+def test_a_tracks_clips_are_concatenated_with_the_gaps_of_that_track():
+    """One track's own stream: three contributions and one gap, joined by one concat.
+
+    Hand-worked for the range ``[0, 4)`` at 48 kHz (``total_samples`` 192000). Track
+    ``at`` holds ``[0,1)``, ``[2,3)`` and ``[3,4)``, so its stream is its three
+    contributions with one 1 s silence between the first and the second —
+    ``concat=n=4`` — padded to the range once. ``at2`` holds ``[1,2)``, i.e. one
+    contribution behind 1 s of silence (``concat=n=2``). ``at3`` holds ``[0,2)`` and
+    needs no concat at all. Five clips over three tracks, so the mix fans in three.
+    """
+    p = make_base().with_tracks((
+        Track("at", TrackKind.AUDIO, "A1"),
+        Track("at2", TrackKind.AUDIO, "A2"),
+        Track("at3", TrackKind.AUDIO, "A3"),
+    ))
+    p = add_clip(p, "c1", "at", ZERO, F(1), asset="aa", stream=1)
+    p = add_clip(p, "c2", "at", F(2), F(1), asset="aa", stream=1)
+    p = add_clip(p, "c3", "at", F(3), F(1), asset="aa", stream=1)
+    p = add_clip(p, "c4", "at2", F(1), F(1), asset="aa", stream=1)
+    p = add_clip(p, "c5", "at3", ZERO, F(2), asset="aa", stream=1)
+    plan = build_plan(p, ZERO, F(4))
+    assert len(plan.audio_items) == 5 and plan.total_samples == 192000
+    parts = graph_parts(job_for(p, ZERO, F(4)))
+
+    mixes = [part for part in parts.values() if "amix=" in part]
+    assert len(mixes) == 1, "the graph has exactly one mix"
+    assert "amix=inputs=3:normalize=0" in mixes[0]
+    track_streams = chain_inputs(mixes[0], "amix=")
+    assert len(track_streams) == 3, "the mix's branches are tracks, not clips"
+    pads = {label: parts[label] for label in track_streams}
+    assert all("apad,atrim=start_sample=0:end_sample=192000" in part for part in pads.values()), (
+        "each track is padded to the range once, whatever clips it holds"
+    )
+
+    # what each pad is padded from: the track's own concat, or, for a track with
+    # nothing to place, its single contribution
+    per_track: list[list[str]] = []
+    for label, part in pads.items():
+        filled = chain_inputs(part, "apad")
+        assert len(filled) == 1, f"{label} is padded from more than one stream"
+        source = parts[filled[0]]
+        per_track.append(chain_inputs(source, "concat=") if "concat=" in source else filled)
+    assert sorted(len(pieces) for pieces in per_track) == [1, 2, 4]
+    four = next(pieces for pieces in per_track if len(pieces) == 4)
+    assert sum(1 for label in four if label.startswith("as")) == 3, (
+        "the three clips of track A1 share one concat stage"
+    )
+    assert sum(1 for label in four if label.startswith("sil")) == 1, (
+        "only the one interior gap of that track is silence"
+    )
+    assert sum(1 for part in parts.values() if "concat=n=2:v=0:a=1" in part) == 1
+    assert sum(1 for part in parts.values() if "concat=n=" in part) == 2, (
+        "a track whose first clip starts the range needs no leading silence"
+    )
+    # every contribution is consumed exactly once, inside its own track's stream
+    contributions = [label for pieces in per_track for label in pieces
+                     if label.startswith("as")]
+    sliced = [label for label in parts if label.startswith("as")]
+    assert len(sliced) == 5
+    assert sorted(contributions) == sorted(sliced)
+
+
+def test_the_mix_follows_active_tracks_when_clips_are_dense():
+    """30 short clips over 6 tracks fan in 6 branches, and 4 after two are muted.
+
+    This is the dense case ``scripts/diagnostics/dense_audio.py`` measures for real:
+    five 0.6 s clips per track on a 1 s slot, each track offset so the clip boundaries
+    interleave across tracks. The number of clips must not change the mix's fan-in;
+    only muting a track does.
+    """
+    p = audio_tracks(6)
+    for track in range(6):
+        offset = F(track, 10)
+        for clip in range(5):
+            p = add_clip(p, f"c{track}{clip}", f"t{track}", offset + F(clip), F(3, 5),
+                         asset="aa", stream=1)
+    total = 288000  # the range [0, 6) at 48 kHz
+    plan = build_plan(p, ZERO, F(6))
+    assert len(plan.audio_items) == 30 and plan.total_samples == total
+    graph = graph_of(job_for(p, ZERO, F(6)))
+    assert graph.count("amix=inputs=") == 1
+    assert "amix=inputs=6:normalize=0" in graph
+    assert graph.count(f"apad,atrim=start_sample=0:end_sample={total}") == 6
+
+    muted = p.with_tracks(tuple(
+        Track(t.id, t.kind, t.name, muted=t.id in ("t1", "t3")) for t in p.tracks
+    ))
+    muted_plan = build_plan(muted, ZERO, F(6))
+    assert len(muted_plan.audio_items) == 20, "the muted tracks contribute no items"
+    muted_graph = graph_of(job_for(muted, ZERO, F(6)))
+    assert "amix=inputs=4:normalize=0" in muted_graph
+    assert muted_graph.count(f"apad,atrim=start_sample=0:end_sample={total}") == 4
+
+
+def test_clips_overlapping_on_one_track_are_refused_not_shifted():
+    """Concatenation cannot express an overlap, so it is refused by name.
+
+    ``AddClipCommand`` rejects the placement and ``validate_project`` reports it, but a
+    snapshot that already holds it still plans both items (see
+    ``tests/test_render_plan.py``). Mixing every contribution separately used to sum
+    the pair; concatenating them would play the second one early, which is a different
+    composition, so the graph says so instead of writing it.
+    """
+    from video_editor.core.model import Clip
+
+    p = make_base().with_tracks((Track("at", TrackKind.AUDIO, "A1"),))
+    p = p.with_clips((
+        Clip("first", "aa", 1, "at", ZERO, F(3), ZERO),
+        Clip("second", "aa", 1, "at", F(2), F(4), F(2)),
+    ))
+    plan = build_plan(p, ZERO, F(4))
+    assert [(i.clip.id, i.start_sample) for i in plan.audio_items] == [
+        ("first", 0), ("second", 96000)
+    ]
+    sources = {(s.asset_id, s.stream_index): s for s in p.sources}
+    with pytest.raises(RenderConfigError) as caught:
+        build_job(plan, dict(PATHS), sources, DEFAULT_DEST, FFMPEG, MP4_H264_AAC)
+    message = str(caught.value)
+    assert "second starts at sample 96000" in message, message
+    assert "must not overlap" in message, message
+
+
 def test_offset_contribution_gets_exact_leading_silence():
     p = make_base()
     p = add_clip(p, "a1", "at", F(1), F(3), asset="aa", stream=1)

@@ -496,3 +496,141 @@ def test_staggered_clips_from_different_rates_mix_as_a_plain_sum(tmp_path):
     assert gained > 0.005 and full > 0.005, "one of the two contributions is missing"
     ratio = gained / full
     assert 0.35 < ratio < 0.65, f"the half-gain clip contributes {ratio:.3f} of the other"
+
+
+# ------------------------------------------------- one track's own sample timeline
+
+
+def varied_mix(tmp_path: Path) -> tuple[Project, dict[str, Path]]:
+    """One short composition holding every placement case at once.
+
+    Track A1 carries **two** clips with a real gap between them, so that track needs
+    leading, interior and trailing silence of its own; its first clip is staggered to
+    1/3 s, retimed 25/24 and faded, from a 44.1 kHz stream. Track B1 is one clip from a
+    96 kHz stream whose own timeline starts at 1 s, overlapping A1 across tracks, and
+    closing 3 s before the composition does. Every clip edge lands on a whole number of
+    48 kHz output samples, so each position below is an exact integer the clip records
+    already state — the expectation is arithmetic, not a measurement of the graph.
+    """
+    a_media = sectioned_source(tmp_path, 44100)
+    a = audio_source(a_media, "a")
+    b_media = offset_source(tmp_path, 96000, F(1))
+    b = audio_source(b_media, "b")
+    assert b.origin == F(1), f"fixture needs a nonzero stream origin, got {b.origin}"
+
+    project = Project(output=OutputSettings(64, 64, FPS, 48000, "stereo"))
+    project = RegisterSourceCommand(a).apply(project)
+    project = RegisterSourceCommand(b).apply(project)
+    project = project.with_tracks(
+        (Track("a", TrackKind.AUDIO, "A1"), Track("b", TrackKind.AUDIO, "B1"))
+    )
+    # A1 clip 1: the 330 Hz block, 2 source seconds -> 48/25 output seconds, so the
+    # clip covers output [1/3, 169/75) = samples [16000, 108160)
+    project = AddClipCommand(
+        "a", a.stream_index, "a", F(1, 3), source_in=a.origin, source_out=a.origin + F(2),
+        rate=F(25, 24), clip_id="a1",
+    ).apply(project)
+    project = SetFadesCommand("a1", F(1, 50), F(0)).apply(project)  # 20 ms in
+    project = SetGainCommand("a1", F(1, 5)).apply(project)
+    # A1 clip 2: the 990 Hz block at output [5, 6) = samples [240000, 288000), so the
+    # same track has a gap of 131840 samples in front of it, and a 40 ms fade out
+    # finishing on its last sample
+    project = AddClipCommand(
+        "a", a.stream_index, "a", F(5), source_in=a.origin + F(4),
+        source_out=a.origin + F(5), clip_id="a2",
+    ).apply(project)
+    project = SetFadesCommand("a2", F(0), F(2, 50)).apply(project)
+    # B1: the 660 Hz block of the offset 96 kHz stream at output [1, 3) = samples
+    # [48000, 144000), overlapping A1; this track has 144000 samples of trailing silence
+    project = AddClipCommand(
+        "b", b.stream_index, "b", F(1), source_in=b.origin + F(2),
+        source_out=b.origin + F(4), clip_id="b1",
+    ).apply(project)
+    project = SetGainCommand("b1", F(2, 5)).apply(project)
+    return project, {"a": a_media, "b": b_media}
+
+
+def test_a_tracks_own_gaps_are_exact_silence_at_sample_resolution(tmp_path):
+    """Two clips on one track keep their gap; nothing leaks across it.
+
+    The composition ends at 6 s, so the plan promises exactly 288 000 output samples,
+    and the lossless intermediate gives back exactly that many. The windows checked
+    below are the boundaries themselves: the sample after a clip ends is silent and
+    the sample before it is still the clip's tone, which a mix of globally anchored
+    copies and a concatenation of the track's own stream must both get right.
+    """
+    project, paths = varied_mix(tmp_path)
+    plan = build_plan(project)
+    out = tmp_path / "track_mix.mkv"
+    render_exact(project, paths, out)
+
+    items = {item.clip.id: item for item in plan.audio_items}
+    assert len(items) == 3
+    a1, a2, b1 = items["a1"], items["a2"], items["b1"]
+    # the positions the clip records already state, at 48 kHz
+    assert (a1.start_sample, a1.samples) == (16000, 92160)
+    assert (a2.start_sample, a2.samples) == (240000, 48000)
+    assert (b1.start_sample, b1.samples) == (48000, 96000)
+    total = 288000
+    assert plan.total_samples == total
+    assert decoded_sample_count(out) == total
+    samples = audio_samples(out, 0, total, 48000)
+    assert len(samples) == total, "the rendered sound is not the length the plan promised"
+
+    def level(start: int, end: int) -> float:
+        return rms(samples[start:end])
+
+    def at(start: int, end: int, frequency: float) -> float:
+        return goertzel(samples[start:end], frequency, 48000)
+
+    def loudest(start: int, end: int) -> int:
+        return tone_here(samples[start:end], 48000)[0]
+
+    def silent(start: int, end: int) -> bool:
+        """Exactly zero samples — the lossless path invents no dither or tail."""
+        return all(sample == 0.0 for sample in samples[start:end])
+
+    # leading silence: the composition starts 1/3 s before the first clip, and the
+    # material begins on that sample, not a frame or a buffer later
+    assert silent(0, a1.start_sample)
+    assert max(abs(s) for s in samples[a1.start_sample:a1.start_sample + 480]) > 0
+    assert loudest(a1.start_sample + 2400, a1.start_sample + 7200) == 330
+    # the 20 ms fade is there at the clip's own start, and it is not silence
+    fading = level(a1.start_sample, a1.start_sample + 480)
+    steady = level(a1.start_sample + 2400, a1.start_sample + 7200)
+    assert fading > 0.001, "the clip's first 10 ms is silent: the fade never started"
+    assert fading < steady * 0.6, f"no fade at the clip's start: {fading:.5f} vs {steady:.5f}"
+    # cross-track overlap: both contributions are heard at the same output samples, at
+    # their own gains (one fifth against two fifths)
+    gained = at(b1.start_sample + 4800, b1.start_sample + 9600, 330.0)
+    full = at(b1.start_sample + 4800, b1.start_sample + 9600, 660.0)
+    assert gained > 0.005 and full > 0.005, "one of the two tracks is missing"
+    assert 0.35 < gained / full < 0.65, f"gain ratio {gained / full:.3f} is not 1:2"
+
+    # A1's first clip stops on its planned last sample: its tone is still there in the
+    # 480 samples before the boundary and gone in the 480 after it, while B1 carries on
+    # across it. That is what a track gap is, and a leak is not.
+    inside = at(a1.end_sample - 480, a1.end_sample, 330.0)
+    beyond = at(a1.end_sample, a1.end_sample + 480, 330.0)
+    assert inside > 0.005, "A1's first clip stops before its planned last sample"
+    assert beyond < inside / 4, f"A1 runs into its own gap: {beyond:.6f} vs {inside:.6f}"
+    assert at(a1.end_sample, a1.end_sample + 480, 660.0) > 0.02, "B1 stopped early"
+
+    # B1 ends at sample 144000 and A1's second clip starts at 240000: everything
+    # between them is exactly silent - B1's trailing silence and A1's interior gap,
+    # summed - and both boundaries land on the sample the plan names
+    assert max(abs(s) for s in samples[b1.end_sample - 480:b1.end_sample]) > 0
+    assert silent(b1.end_sample, a2.start_sample)
+    assert max(abs(s) for s in samples[a2.start_sample:a2.start_sample + 480]) > 0
+
+    # the second clip of A1, with its fade-out finishing inside the clip's own samples
+    mid990 = level(a2.start_sample + 9600, a2.start_sample + 14400)
+    assert loudest(a2.start_sample + 9600, a2.start_sample + 14400) == 990
+    assert mid990 > 0.05, "the second clip of A1 does not sound at all"
+    assert a2.fade_out_samples == 1920, "40 ms at 48 kHz is 1920 samples"
+    assert level(a2.end_sample - 2400, a2.end_sample - 1920) > mid990 * 0.7, (
+        "the clip is already ramping down before its fade-out starts"
+    )
+    assert level(a2.end_sample - 480, a2.end_sample) < mid990 * 0.25, (
+        "the fade-out has not reached the bottom by the clip's last sample"
+    )
