@@ -8831,3 +8831,63 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   pure, no child and no write — which is what lets it count the exact slice bytes; and
   `estimate_intermediate_bytes` still sizes sound from `{"mono", "stereo"}.get(layout, 6)`, the
   TASK_28b finding already recorded with follow-up TASK_30a.) DONE.
+
+## TASK_28b-key — Complete processed clips have one frozen identity key — DONE
+
+- Outcome: `render/prepared_audio.py` gained `PreparedClipKey` and `prepared_clip_key()` — a
+  plain frozen record usable directly as a dict key, with no serialization or hashing scheme of
+  its own. **In**: the `Clip` and resolved `StreamSource` records whole (conservative: an
+  omitted field serves wrong samples, an extra one costs one preparation), the resolved asset
+  path, `recorded_identity` when the project recorded one **plus** the `actual_identity`
+  `fs.identity.check` measured while the key was made, output `sample_rate` and canonical
+  `channel_layout`, the whole-clip `clip_samples`/`fade_in_samples`/`fade_out_samples`, and
+  `semantics_version`. **Out**: range-local `start_sample`/`pre_samples`/`samples`, picture
+  geometry and preset, other tracks/clips and the document revision — a clip's processed branch
+  is built from the clip alone (the mix sums branches afterwards), so the full-clip context is
+  carried rather than inferred from the requested range. Key creation never decodes: two dict
+  lookups, plan counts already computed and one `stat()`; a clip with no contribution, an
+  unregistered stream, or a missing/changed/unreadable asset raises `RenderError` instead of
+  naming an entry. With no recorded identity the asset is still keyed — by the identity measured
+  now — so a file swapped at the same path either refuses (recorded, `CHANGED`) or yields a
+  different key; the old key cannot cover it.
+  Two reviewer decisions are recorded in the docstrings. *Position*: `output_start` and
+  `track_id` are part of the `Clip` record, so moving or re-tracking a clip conservatively
+  invalidates its entry — deliberately not excluded, because reading a stale stream back for a
+  moved contribution would silently serve a different composition. *Semantics version*:
+  `cache.SEMANTICS_VERSION` is reused rather than adding a prepared-audio constant, because a
+  change to what the graph/plan does to samples always raises it and a second constant would be
+  a rule to remember twice in exactly the case where forgetting it serves wrong sound; the
+  accepted cost is that a picture-only bump discards still-valid prepared audio (one
+  re-preparation). *Prefix vs complete clip*: the key names only the complete clip, and
+  `PreparedClipKey.holds_the_complete_clip(PreparedAudio)` requires
+  `samples == clip_samples` and matching rate/layout, so a TASK_28b1 job-local prefix (shorter
+  by construction) can never answer a full-clip lookup; `prepare_clip_audio` and the exporter's
+  chunk path are untouched, and no store exists yet to connect them.
+- Acceptance (`tests/test_prepared_audio_cache.py`, 16 nodes, no ffmpeg or media encode — assets
+  are small `tmp_path` files whose size/mtime carry the identity):
+  - shared key (`test_only_the_clips_processing_inputs_identify_a_prepared_clip`, cases
+    `same`): a later range of the same clip (`[2,3)` -> `pre_samples` 96 000, `samples` 48 000
+    against 0/192 000 whole) and an added clip `b` later on the same track (plan now holds 2
+    audio items) both keep the key, as does `geometry_scale=1/2`; the non-vacuity of the slice
+    and whole-clip counts is asserted in the case itself;
+  - differ/refuse (same node, cases `differ`/`refuses`): tempo 25/24 (clip_samples 184 320),
+    source slice `1..5`, gain 1/2, fades 1 s/2 s (48 000/96 000 samples), output 44.1 kHz
+    (clip_samples 176 400), layout `5.1`, relink to another file with its identity re-recorded,
+    and a re-encode at the same path with nothing recorded all produce a different key; a
+    re-encode against a recorded identity raises `RenderError` "not the file recorded", a deleted
+    asset "is not there", and a directory "not a regular file";
+  - swapped identity cannot be accepted under the old key
+    (`test_a_swapped_asset_cannot_be_found_under_the_key_that_named_the_old_file`): the key is
+    deterministic and works as a dict key, and after the in-place swap `after != old`,
+    `after.actual_identity == Identity.of(path)` while `old.actual_identity` still names the
+    file it was made for — clip, source and path unchanged;
+  - prefix namespace (`test_a_job_local_prefix_is_not_the_complete_clip_a_key_names`): a
+    96 000-sample `PreparedAudio` is refused against a 192 000-sample key, as are a matching
+    count at 44.1 kHz or in `mono`; the whole-clip descriptor is accepted;
+  - the key carries the live `cache.SEMANTICS_VERSION` (asserted against the constant, so a
+    hardcoded version would fail).
+- Commands/results: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_prepared_audio_cache.py` -> **exit 0**, 16 passed in 0.44 s, 0 skipped (Python
+  3.15.2); `.venv/bin/ruff check src/video_editor/render/prepared_audio.py
+  tests/test_prepared_audio_cache.py` -> `All checks passed!`, exit 0.
+- Deferred: none new. DONE.

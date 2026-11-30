@@ -30,6 +30,18 @@ The contract this module owns:
 * **Layout is stated, never guessed.** The channel count comes from the plan's
   normalised layout, the same layout the graph pins with ``aformat``; an unsupported
   layout is refused by that normalisation rather than quietly down-mixed.
+* **Identity is what reuse keys on** (TASK_28b-key). :func:`prepared_clip_key` names
+  "this clip's complete processed sound" from records alone — the clip and stream it
+  came from, the asset's resolved path and the identity
+  :mod:`video_editor.fs.identity` measures for it, the output rate and layout, and the
+  whole-clip counts the chain runs on. Making one never decodes media and refuses a
+  missing, changed or unreadable asset, so an entry is never named by a source nobody
+  could reproduce.
+
+Reusing a stream prepared by an earlier job is only safe when it is the *same complete
+clip*, which is a different question from "which render range am I drawing": what the
+chain did to this clip's samples does not depend on where the render range happens to
+start, so the key deliberately holds the whole-clip context and nothing range-local.
 """
 
 from __future__ import annotations
@@ -40,8 +52,9 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from ..core.model import StreamSource
+from ..core.model import Clip, StreamSource
 from ..fs.identity import Identity, check
+from .cache import SEMANTICS_VERSION
 from .exporter import RenderCancelled, RenderError, _run
 from .graph import (
     BYTES_PER_SAMPLE,
@@ -79,6 +92,162 @@ class PreparedAudio:
     def duration(self) -> Fraction:
         """How much output time the prepared prefix covers."""
         return Fraction(self.samples, self.sample_rate)
+
+
+@dataclass(frozen=True)
+class PreparedClipKey:
+    """The identity of *one clip's complete processed sound* (TASK_28b-key).
+
+    A plain frozen record, used directly as a dict key: two projects share a reusable
+    entry exactly when these fields are equal, so the fields are what the audio chain
+    actually ran on, and nothing else.
+
+    What is in it, and why:
+
+    * :attr:`clip` and :attr:`source` — the records the graph built this clip's branch
+      from: source slice, tempo, gain, fades, the stream's origin, bounds, sample rate,
+      addressing and input offset. The whole records are kept rather than a chosen
+      subset: a conservative extra field costs one more preparation, an omitted one
+      serves the wrong samples.
+    * :attr:`asset_path` plus :attr:`recorded_identity` and :attr:`actual_identity` —
+      which file the samples were decoded from. Decoding the same records from a
+      different file is a different clip, and a file replaced at the same path cannot
+      be accepted under the key that named the old one (see :mod:`..fs.identity` for
+      what identity can and cannot prove).
+    * :attr:`sample_rate` and :attr:`channel_layout` — the output the samples were
+      resampled and laid out for.
+    * :attr:`clip_samples`, :attr:`fade_in_samples` and :attr:`fade_out_samples` — the
+      whole-clip counts the chain was told to produce, so a stored stream can be
+      checked against the clip it claims to be without processing it again.
+    * :attr:`semantics_version` — the render layer's own version, because these bytes
+      *are* media this package's renderer produced; see
+      :data:`video_editor.render.cache.SEMANTICS_VERSION`. One version rather than a
+      prepared-audio second one: whatever the graph or plan does to samples raises it,
+      so a prepared entry can never outlive a change to its own samples. A picture-only
+      bump does discard prepared audio that would still be valid, and that is the
+      accepted cost — one more preparation, rather than a rule nobody has to remember
+      twice in the case where forgetting it serves wrong sound.
+
+    What is deliberately **not** in it: the range-local ``start_sample`` /
+    ``pre_samples`` / ``samples`` of any plan, picture geometry or preset, other
+    tracks and clips, and the document's revision. A clip's processed branch is built
+    from the clip alone — the mix sums branches afterwards — so two different render
+    ranges of one unchanged clip name the same entry, and an edit somewhere else in the
+    timeline does not invalidate it. The clip's *position* (``output_start``, and the
+    track it sits on) is part of :attr:`clip` and therefore does invalidate it:
+    conservatively, because a moved or re-tracked clip is not the contribution that was
+    prepared, and reading a stale stream back for it would silently serve a different
+    composition.
+
+    The scope is the **complete** clip. :meth:`holds_the_complete_clip` is what keeps a
+    shorter job-local prefix (TASK_28b1) from answering a lookup made with this key.
+    """
+
+    #: the contribution's record: source slice, placement, tempo, gain, fades, track
+    clip: Clip
+    #: the stream record that clip was addressed through
+    source: StreamSource
+    #: the asset file the samples come from, as resolved for this project
+    asset_path: Path
+    #: what the project recorded for that asset, when it recorded anything
+    recorded_identity: Identity | None
+    #: what ``fs.identity`` measured for it while this key was made
+    actual_identity: Identity
+    #: output sample rate the samples were resampled to
+    sample_rate: int
+    #: canonical output layout the samples were written in (``aformat``'s spelling)
+    channel_layout: str
+    #: the clip's whole length in output samples
+    clip_samples: int
+    fade_in_samples: int
+    fade_out_samples: int
+    #: the render-layer semantics these bytes are valid for
+    semantics_version: str
+
+    def holds_the_complete_clip(self, prepared: PreparedAudio) -> bool:
+        """Whether *prepared* is the whole stream this key names, rather than part of it.
+
+        A TASK_28b1 job-local slice stops at the deepest chunk boundary inside the clip,
+        so it holds fewer samples than :attr:`clip_samples` and this answers False: that
+        is the check that keeps a partial prefix out of a complete entry, and it also
+        refuses a descriptor prepared for another rate or layout. The store's own byte
+        and identity checks (TASK_28b-cache) sit on top of this one.
+        """
+        return (
+            prepared.samples == self.clip_samples
+            and prepared.sample_rate == self.sample_rate
+            and prepared.channel_layout == self.channel_layout
+        )
+
+
+def prepared_clip_key(
+    plan: RenderPlan,
+    clip_id: str,
+    asset_paths: dict[str, Path],
+    sources: dict[tuple[str, int], StreamSource],
+    recorded_identities: Mapping[str, Identity] | None = None,
+) -> PreparedClipKey:
+    """Name the complete processed-clip stream that clip's records describe.
+
+    Same inputs as :func:`prepare_clip_audio` — any plan containing the clip supplies
+    the whole-clip counts and the output format, ``sources`` the resolved stream — and
+    the same refusal for a clip that contributes no sound, an unregistered stream or an
+    asset with no path. **Nothing is decoded**: the work is two dict lookups, the
+    plan's already-computed counts and one ``stat()``, so a lookup can ask the question
+    before deciding whether preparation is worth starting.
+
+    A missing, changed or unreadable asset is refused rather than named: an entry keyed
+    by a file that is not there, or not the recorded one, could only be filled by
+    decoding something else. An asset with **no recorded identity** still gets a key —
+    and that key carries the identity measured now, which is what a later lookup
+    compares against. So a file swapped in at the same path either refuses the key
+    (recorded identity supplied, ``CHANGED``) or yields a *different* key (nothing
+    recorded): the old key cannot cover it either way.
+    """
+    item = next((a for a in plan.audio_items if a.clip.id == clip_id), None)
+    if item is None:
+        raise RenderError(
+            f"Clip {clip_id} contributes no sound to this plan: there is nothing "
+            "to identify for it"
+        )
+    clip = item.clip
+    asset_id = clip.asset_id
+    source = sources.get((asset_id, clip.stream_index))
+    if source is None:
+        raise RenderError(
+            f"Stream {asset_id}#{clip.stream_index} is not registered: clip {clip_id} "
+            "cannot be identified, let alone prepared"
+        )
+    source_path = asset_paths.get(asset_id)
+    if source_path is None:
+        raise RenderError(
+            f"Asset {asset_id} is not available for rendering (renamed or moved? "
+            "relink it before identifying its audio)"
+        )
+    source_path = Path(source_path)
+    recorded = (recorded_identities or {}).get(asset_id)
+    availability = check(source_path, recorded, source_path.name)
+    if not availability.usable or availability.found is None:
+        raise RenderError(
+            f"Asset {asset_id} cannot identify prepared audio: {availability.describe()}"
+        )
+    layout = normalise_layout(plan.channel_layout)
+    if LAYOUT_CHANNELS.get(layout) is None:  # normalise_layout already refused it
+        raise RenderError(f"Channel layout {layout!r} has no known channel count")
+
+    return PreparedClipKey(
+        clip=clip,
+        source=source,
+        asset_path=source_path,
+        recorded_identity=recorded,
+        actual_identity=availability.found,
+        sample_rate=plan.quantisation.sample_rate,
+        channel_layout=layout,
+        clip_samples=item.clip_samples,
+        fade_in_samples=item.fade_in_samples,
+        fade_out_samples=item.fade_out_samples,
+        semantics_version=SEMANTICS_VERSION,
+    )
 
 
 def prepare_clip_audio(
