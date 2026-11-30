@@ -11,10 +11,12 @@ dialogs are located and answered programmatically.
 import contextlib
 import os
 import tempfile
+import time
 from fractions import Fraction as F
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
@@ -72,15 +74,17 @@ def adopt_window(win: MainWindow) -> None:
     _win = win
 
 
-def close_window() -> None:
-    """Close the current window properly (workers, caches) and forget it.
+def close_window(budget_s: float = 30.0) -> bool:
+    """Release, close, and actually delete the current window; forget it only after success.
 
     Project checks need a *second* window to reopen a saved project in, and a
-    window must not be dropped without stopping its render/decode threads.
+    window must not be dropped without stopping its render/decode threads. A false
+    return leaves the wrapper owned: deleting it while an owner is live, or merely
+    hiding it while the C++ object survives, is not a completed close.
     """
     global _win
     if _win is None:
-        return
+        return True
     # Teardown is the check's own decision, never a prompt: a window with unsaved
     # scratch work would otherwise answer its own "Unsaved work?" question (or
     # block waiting for one) and stay open, corrupting every later leg. Legs that
@@ -88,12 +92,30 @@ def close_window() -> None:
     previous = MainWindow.quit_confirm_required
     MainWindow.quit_confirm_required = False
     try:
-        _win._shutdown_preview()
+        if not _win._shutdown_preview():
+            deadline = time.monotonic() + budget_s
+            while time.monotonic() < deadline and not _win._media_released:
+                pump(100)
+            if not _win._media_released:
+                print(
+                    f"window close refused: still winding down {_win._shutdown_outstanding}",
+                    flush=True,
+                )
+                return False
         _win.close()
+        _win.deleteLater()
+        pump(200)
+        if shiboken6.isValid(_win):
+            QCoreApplication.sendPostedEvents(_win, QEvent.Type.DeferredDelete)
+        pump(200)
+        destroyed = not shiboken6.isValid(_win)
+        if not destroyed:
+            print("window close did not destroy the C++ window object", flush=True)
+            return False
+        _win = None
+        return True
     finally:
         MainWindow.quit_confirm_required = previous
-    pump(200)
-    _win = None
 
 
 _deadline = None

@@ -7209,3 +7209,30 @@ BLOCKED
   - `ruff check src/video_editor/ui/main_window.py tests/test_gui_smoke.py`
     -> All checks passed!, exit 0.
 - Deferred: none.
+
+## TASK_22c-fix5 — Make shutdown-check deletion evidence truthful — DONE
+
+- Outcome: `driver.close_window()` now reads the owner-release result, waits through the
+  window's own bounded retry path, closes and schedules deletion only for a released
+  window, explicitly delivers `DeferredDelete`, verifies the C++ object is invalid, and
+  keeps the wrapper owned if any step fails. `shutdown_check`'s delete mode does the same
+  and reports actual destruction; exit mode explicitly states that it leaves the stopped
+  window for interpreter shutdown and does not claim prior deletion.
+
+- Acceptance:
+  - The one-iteration `bare/delete` worker run reports `window_destroyed=true`, zero worker
+    failures, and parent exit 0. Its summary labels the mode as "explicit DeferredDelete
+    delivered and actual C++ destruction checked".
+  - `scripts/ab_workflow_check.py` completes the close/reopen persistence legs and exits 0;
+    the driver did not discard a live window or worker at close.
+
+- Commands/results:
+  - `VIDEO_EDITOR_CHECK_DIR=/tmp/opencode/m22f-fix5 PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/shutdown_check.py --iterations 1`
+    -> 1/1 process passed, exit codes `[0]`, `window_destroyed_by_iteration=[true]`, exit 0,
+    worker elapsed 7.23 s.
+  - `VIDEO_EDITOR_CHECK_DIR=/tmp/opencode/m22f-fix5 PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/ab_workflow_check.py`
+    -> `OK: 0 failed check(s)`, exit 0.
+  - `ruff check scripts/shutdown_check.py scripts/desktop_checks/driver.py`
+    -> All checks passed!, exit 0.
+
+- Deferred: none.

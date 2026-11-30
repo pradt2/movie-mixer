@@ -332,7 +332,8 @@ def run_worker(args: argparse.Namespace) -> int:
     os.environ["VIDEO_EDITOR_RECOVERY_DIR"] = str(run_dir / "recovery")
     os.environ["VIDEO_EDITOR_AUTOSAVE_SECONDS"] = "0"
 
-    from PySide6.QtCore import qInstallMessageHandler
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent, qInstallMessageHandler
 
     qt_messages: list[str] = []
     qthread_reports: list[str] = []
@@ -402,9 +403,28 @@ def run_worker(args: argparse.Namespace) -> int:
                  not answerer.unexpected, str(answerer.unexpected))
     answerer.stop()
 
+    window_destroyed: bool | None = None
     if args.teardown == "delete":
-        win.deleteLater()
-        G.pump(400)
+        released = win._shutdown_preview()
+        report.check("delete teardown releases the window before deleting it", released,
+                     f"outstanding={list(win._shutdown_outstanding)}")
+        if released:
+            win.deleteLater()
+            G.pump(400)
+            if shiboken6.isValid(win):
+                QCoreApplication.sendPostedEvents(win, QEvent.Type.DeferredDelete)
+            G.pump(400)
+            window_destroyed = not shiboken6.isValid(win)
+            report.check("delete mode actually destroyed the C++ window", window_destroyed,
+                         f"shiboken6.isValid={shiboken6.isValid(win)}")
+        else:
+            window_destroyed = False
+    else:
+        # Historical exit mode: owners are stopped, but the stopped C++ window is
+        # intentionally left for interpreter shutdown. This run cannot claim that it
+        # was destroyed earlier, and the parent labels this outcome accordingly.
+        print("exit teardown: window left for interpreter shutdown; actual deletion not checked",
+              flush=True)
     # "exit": the window and its (stopped) owners are left as they are, so interpreter
     # shutdown destroys them - the configuration the original abort came from
     children_at_exit = child_commands()
@@ -416,6 +436,12 @@ def run_worker(args: argparse.Namespace) -> int:
         "iteration": args.iteration,
         "scenario": args.scenario,
         "teardown": args.teardown,
+        "window_destroyed": window_destroyed,
+        "teardown_note": (
+            "explicit DeferredDelete delivered and actual C++ destruction checked"
+            if args.teardown == "delete"
+            else "stopped owners retained for interpreter shutdown; no actual deletion claimed"
+        ),
         "clips": clips,
         "accepted": took_work,
         "live_at_close": sorted(live_at_close),
@@ -530,6 +556,8 @@ def run_launcher(args: argparse.Namespace) -> int:
                               if not done)
             if unjoined:
                 problems.append(f"owners still holding work: {unjoined}")
+            if result["teardown"] == "delete" and result.get("window_destroyed") is False:
+                problems.append("delete teardown did not destroy the C++ window")
             if result["children_after_close"] or result["children_at_exit"]:
                 problems.append(f"children at exit: {result['children_after_close']}/"
                                 f"{result['children_at_exit']}")
@@ -571,6 +599,10 @@ def run_launcher(args: argparse.Namespace) -> int:
                                        for row in rows],
         "close_first_pass_by_iteration": [
             (row["result"] or {}).get("close_first_pass") for row in rows],
+        "window_destroyed_by_iteration": [
+            (row["result"] or {}).get("window_destroyed") for row in rows],
+        "teardown_note_by_iteration": [
+            (row["result"] or {}).get("teardown_note") for row in rows],
         "timeouts": sum(1 for row in rows if row["timed_out"]),
         "nonzero_exits": sum(1 for row in rows if row["code"] != 0),
         "signals": [row["code"] for row in rows if row["code"] < 0],
