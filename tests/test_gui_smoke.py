@@ -10,6 +10,54 @@ from video_editor.app import MainWindow
 from video_editor.diagnostics import MediaToolStatus, ToolStatus
 
 
+def test_released_windows_are_destroyed_before_qapp(qapp_instance: QApplication, window_cleanup):
+    """A successful shutdown is not enough: the C++ window object must actually go."""
+    import shiboken6
+
+    first = MainWindow()
+    second = MainWindow()
+    first.show()
+    second.show()
+    qapp_instance.processEvents()
+
+    failures = window_cleanup([first, second])
+
+    assert failures == []
+    assert not shiboken6.isValid(first), "the released window survived the cleanup"
+    assert not shiboken6.isValid(second), "the second released window survived the cleanup"
+
+
+def test_one_failed_release_is_reported_without_destroying_another_window(
+    qapp_instance: QApplication, monkeypatch, window_cleanup
+):
+    """A window with live work is kept; its failure cannot cancel another window's cleanup."""
+    import shiboken6
+
+    failed = MainWindow()
+    released = MainWindow()
+    failed.show()
+    released.show()
+    qapp_instance.processEvents()
+    failed._shutdown_outstanding = ("injected owner",)
+    monkeypatch.setattr(failed, "_shutdown_preview", lambda: False, raising=False)
+
+    try:
+        failures = window_cleanup([failed, released])
+
+        assert len(failures) == 1, failures
+        reported, owners = failures[0]
+        assert reported is failed
+        assert owners == ("injected owner",)
+        assert shiboken6.isValid(failed), "the unreleased window was destroyed"
+        assert not shiboken6.isValid(released), "one failed release cancelled another cleanup"
+    finally:
+        monkeypatch.undo()
+        del failed._shutdown_outstanding
+        assert failed._shutdown_preview() is True, "the injected failure could not be released"
+        assert window_cleanup([failed]) == []
+        assert not shiboken6.isValid(failed), "the test did not clean up its own window"
+
+
 def test_main_window_launches(qapp_instance: QApplication):
     window = MainWindow()
     window.show()

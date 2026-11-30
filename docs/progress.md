@@ -7167,3 +7167,25 @@ BLOCKED
   end-to-end; the tests write snapshots through the same code path the timer
   uses, and the restore path is exercised in-window, but no test has killed the
   process and restarted the application.
+
+## TASK_22c-fix3 — Actually destroy released test windows before QApplication — DONE
+
+- Outcome: the session cleanup path is now callable directly, releases each targeted
+  window first, schedules deletion only for released windows, and explicitly delivers
+  `DeferredDelete` while `QApplication` lives. Windows whose shutdown answer is false are
+  returned with their owners and remain valid.
+- Acceptance:
+  - `test_released_windows_are_destroyed_before_qapp` creates two real `MainWindow`s, calls
+    the actual fixture cleanup, and asserts `shiboken6.isValid` is false for both. With the
+    original process-events-only path it failed red: "the released window survived the
+    cleanup".
+  - `test_one_failed_release_is_reported_without_destroying_another_window` injects one false
+    shutdown, verifies its owner is reported and its C++ object remains valid while the other
+    window is destroyed, then restores the failure and safely releases it. It failed red for
+    the same unverified-deletion defect before the fix.
+- Commands/results:
+  - red baseline (process-events-only cleanup): two focused new tests, 2 failed, exit 1.
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_gui_smoke.py tests/test_import_session_isolation.py`
+    -> 20 passed, 0 failed, 0 skipped, exit 0, 9.53 s.
+  - `ruff check tests/conftest.py tests/test_gui_smoke.py` -> All checks passed!, exit 0.
+- Deferred: none.

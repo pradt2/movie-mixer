@@ -40,8 +40,9 @@ def qapp_instance():
     yield app
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _no_window_outlives_the_session(qapp_instance):
+def _destroy_released_windows(
+    qapp, widgets: list[object] | None = None
+) -> list[tuple[object, tuple[str, ...]]]:
     """No window, and so no background thread, may outlive the test session.
 
     A test that forgets to close its window leaves behind the preview/still/render
@@ -70,11 +71,14 @@ def _no_window_outlives_the_session(qapp_instance):
     named in the error this fixture then raises. Other windows are still shut down
     first, so one bad window cannot abandon the rest into Qt's exit teardown.
     """
-    yield
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent
+
     from video_editor.ui.decorations import shutdown_all
 
+    targets = list(qapp.topLevelWidgets() if widgets is None else widgets)
     unreleased: list[tuple[object, tuple[str, ...]]] = []
-    for widget in list(qapp_instance.topLevelWidgets()):
+    for widget in targets:
         renderer = getattr(widget, "render_controller", None)
         if renderer is not None and getattr(renderer, "running", False):
             renderer.cancel()
@@ -94,13 +98,35 @@ def _no_window_outlives_the_session(qapp_instance):
     # `unreleased` holds the Python wrappers of the windows that were not released, so
     # the identity used here is still the one `topLevelWidgets()` answers with below.
     still_owned = {id(widget) for widget, _owners in unreleased}
-    for widget in list(qapp_instance.topLevelWidgets()):
-        if id(widget) in still_owned:
-            continue  # a window whose workers are live is never scheduled for deletion
+    scheduled = []
+    for widget in targets:
+        if id(widget) in still_owned or not shiboken6.isValid(widget):
+            continue  # live-owned or already deleted objects are never scheduled again
         widget.deleteLater()
+        scheduled.append(widget)
     for _ in range(5):
-        qapp_instance.processEvents()
+        qapp.processEvents()
+    # ``processEvents()`` alone does not guarantee delivery of ``DeferredDelete``
+    # outside a running event loop. Send that posted event to each receiver before
+    # leaving, so the fixture can verify actual C++ destruction, not merely hidden.
+    for widget in scheduled:
+        if shiboken6.isValid(widget):
+            QCoreApplication.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
+    for _ in range(5):
+        qapp.processEvents()
     gc.collect()
+    return unreleased
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_window_outlives_the_session(qapp_instance):
+    """Run the shared cleanup when the session ends; expose it for a regression."""
+
+    def cleanup(widgets: list[object] | None = None):
+        return _destroy_released_windows(qapp_instance, widgets)
+
+    yield cleanup
+    unreleased = cleanup()
     if unreleased:
         described = "; ".join(
             f"{type(widget).__name__} at 0x{id(widget):x} still winding down: "
@@ -108,3 +134,9 @@ def _no_window_outlives_the_session(qapp_instance):
             for widget, outstanding in unreleased
         )
         raise RuntimeError(f"window shutdown did not complete, so it was left live: {described}")
+
+
+@pytest.fixture(scope="session")
+def window_cleanup(_no_window_outlives_the_session):
+    """The actual session cleanup path, callable against windows created by a test."""
+    return _no_window_outlives_the_session
