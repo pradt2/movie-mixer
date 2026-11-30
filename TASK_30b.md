@@ -1,10 +1,10 @@
 # TASK_30b — Refuse insufficient staging space and clean up ENOSPC
 
-Prerequisite: TASK_30. Scope: exporter disk policy and publication failure handling.
+Prerequisite: TASK_30a. Scope: exporter disk policy and publication failure handling.
 
 ## Change
 
-Use 30 estimate before staging and between pieces; check free space on actual staging and destination filesystems. Handle exhausted disk with actionable diagnostic, cleanup all owned intermediate/slice files and preserve existing destination. Safe refusal for insufficient capacity is the chosen policy in this task; do not add streaming or change codec/join behavior. If TASK_30 shows an ordinary feature-length 4K mix cannot fit the agreed budget, record it as a readiness blocker and request a narrow bounded-staging corrective assignment, rather than claiming that refusal fulfils the project goal.
+Use 30a estimate before staging and between pieces; check remaining work and free space on actual staging and destination filesystems, combining requirements when they share a filesystem. Do not double-count intermediates already on disk. Handle exhausted disk with actionable diagnostic, cleanup all owned intermediate/slice files and preserve existing destination. Safe refusal for insufficient capacity is the chosen policy in this task; do not add streaming or change codec/join behavior. If TASK_30a shows an ordinary feature-length 4K mix cannot fit the agreed budget, record it as a readiness blocker and request a narrow bounded-staging corrective assignment, rather than claiming that refusal fulfils the project goal.
 
 ## Acceptance
 

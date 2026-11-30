@@ -1,16 +1,30 @@
-# TASK_24 — Baseline core and render-plan scaling
+# TASK_24 — Prepare repeatable scaling fixtures and query references
 
-Prerequisite: TASK_23b. Scope: diagnostics only; no product changes.
+Prerequisite: TASK_23b. Scope: diagnostics and pure query tests only.
 
 ## Change
 
-Create scripts/diagnostics/project_scaling.py with reproducible seeded two-hour projects of 1k, 5k and 10k clips, common synthetic assets, mixed rates and overlaps across tracks. Measure ID/point/interval queries, plan build, fingerprint and memory separately; report operation counts where easily available. Add simple independent linear reference queries in tests for later differential checks. Keep the benchmark reusable after later changes. Provide a simple --section selector for ids, queries, plan and audio-warnings (default all), preserving identical fixtures/settings.
+Create scripts/diagnostics/project_scaling.py with an importable seeded
+fixture builder for 1k, 5k and 10k clips over two hours. Use a small shared
+source catalogue, mixed rates, gaps, and overlaps only across tracks.
+Construct valid immutable records directly rather than applying 10k edit
+commands; generation/validation is not the timed workload. Reuse this
+builder in later scaling tasks. No media generation, Qt or optimisation yet.
+
+In tests/test_query_reference.py add simple independent linear reference
+queries for track/clip/source ID, point winners/audio and interval hits.
+Preserve observable ordering (including original clip order for
+audio_clips_at and clips_in_interval), exact rational boundaries and
+current missing/empty-range behaviour. Hand-check a small fixture; if a
+semantic discrepancy is discovered, record it rather than silently changing
+the production contract in this preparation task.
 
 ## Acceptance
 
-- Report per-size values, commands, environment/version and identified measured hot paths. Reference queries cover exact boundary/gap and track ordering on a small hand-checked fixture.
-- Do not assert machine-dependent speed thresholds or implement optimisations.
+- Fixture sizes, duration, valid nonoverlapping same-track clips and
+  deterministic seed are checked (sort intervals once per track, not a
+  quadratic validation audit), with no timing assertion.
+- A small test compares current queries to the independent references at
+  boundaries, gaps and overlapping tracks, with known expected results.
 
-Run `PYTHONPATH=src python scripts/diagnostics/project_scaling.py` and `PYTHONPATH=src python -m pytest -q tests/test_query_reference.py` (create it). Lint changed Python files; record baseline.
-
-Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.
+Run only `PYTHONPATH=src python -m pytest -q tests/test_query_reference.py` and lint changed Python. Create the named test file. Commit and stop; TASK_24-core adds timings.

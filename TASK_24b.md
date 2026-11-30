@@ -4,7 +4,7 @@ Prerequisite: TASK_24a. Scope: diagnostics only; short real FFmpeg render.
 
 ## Change
 
-Use 100+ short clips, gaps and dense overlaps from shared generated fixtures; record graph input/branch count, command bytes, render time and memory without encoding a two-hour film. Preserve fixture and invocation for 27. Late-range audio and disk measurements belong to 28a and 30 respectively, not here.
+Use 100+ short clips, gaps and dense overlaps from shared generated fixtures; record graph input/branch count, command bytes, render time and memory without encoding a two-hour film. Preserve fixture and invocation for 27b. Late-range audio and disk measurements belong to 28a and 30 respectively, not here.
 
 ## Acceptance
 

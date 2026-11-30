@@ -33,6 +33,9 @@ for context isolation, not parallel throughput.
   worktree. Read the relevant diff, acceptance tests and progress entry. Check
   that each behavioral claim has corresponding evidence and that tests assert
   the promised result (including error paths), not merely that a command passed.
+  For example, False-return coverage does not establish exception safety, and
+  measurements after exposure to a larger workload are not a clean small-workload
+  baseline. Review the actual branch or observation order, not just the summary.
   Do not rerun the worker's checks or carry out an independent implementation.
 - If evidence is missing or the commit is absent/wrong, resume the same worker
   for the specific missing work if possible (or use one fresh worker), only
@@ -140,15 +143,25 @@ was superseded by TASK_12b onward. TASK_PLAN.md defines the order. Do not read
 old task instructions as additional requirements, revise the roadmap yourself
 or implement future work. Record unrelated defects rather than solving them.
 
-TASK_19b–22b2 are complete; the checkpoint remains BLOCKED at `14e1535`.
-Next assignment is TASK_22c-fix3. Complete fix3–fix7 and verify2, then TASK_23
-only if the checkpoint passes. Execute only the currently assigned task; if assigned the batch, advance through the active
-sequence in TASK_PLAN.md one verified commit at a time. Stop on a blocked task
-or at either human readiness gate (TASK_37c and TASK_37d); continue only after the required human evidence is recorded. Both must pass before assisted alignment.
+TASK_22c-verify2 passed at `04e15b6`: 24 clean shutdown processes,
+1226 passing tests and the revised long-project check. The two reviewer
+follow-ups are TASK_22c-fix8 (exception isolation) and TASK_22c-fix9
+(uncontaminated resource baseline). Do not reopen the previous checkpoint
+or repeat its full suite. After both pass, continue at TASK_23 in the order
+in TASK_PLAN.md.
+
+For this batch, stop after TASK_28a and its commit, or earlier if BLOCKED.
+The review of measured join fidelity and late audio work must precede
+authorisation of TASK_28b's processing strategy. This is a review handoff,
+not failure of a diagnostic assignment. Later tasks remain queued. Once
+authorised to resume, advance one verified commit at a time. Stop at either
+human readiness gate (TASK_37c or TASK_37d) until the required human evidence
+is recorded; both must pass before assisted alignment.
+
 Preserve TASK_09–11 safety/document/audio behaviour and the picture contracts
-completed in TASK_12b–12n. TASK_22c-fix6 is specifically authorised to replace
-the historical 16-thread check with resource-growth evidence; never simply
-raise the limit. The original SIGSEGV's exact native stack is not known. Never overwrite or delete imported media, or overwrite an
+completed in TASK_12b–12n. The comparative resource-growth criterion
+from TASK_22c-fix6 remains in force with the corrected measurement order;
+never simply raise the old absolute thread limit. The original SIGSEGV's exact native stack is not known. Never overwrite or delete imported media, or overwrite an
 existing output without explicit consent. Use disposable synthetic fixtures.
 
 ## Proposed technical defaults (change only with rationale)

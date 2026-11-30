@@ -4,7 +4,7 @@ Prerequisite: TASK_26. Scope: render/plan.py _peak_level and warnings only.
 
 ## Change
 
-Measure the audio-warning portion of 24 fixture. If not a demonstrated bottleneck, leave code unchanged and add comparison coverage. Otherwise sweep start/end and piecewise-linear fade/gain breakpoints, comparing both sides of discontinuities. Preserve existing warning semantics exactly, no graph changes.
+Measure the audio-warning portion of 24 fixture. If not a demonstrated bottleneck, leave code unchanged and add comparison coverage. Otherwise sweep the existing _peak_level evaluation points (including start + 1 ms where it currently applies) using active intervals and piecewise-linear gain. Preserve the current sampling points and half-open inclusion exactly; do not replace its sampling rule with a different theoretical peak/discontinuity criterion. Record any discrepancy separately. No graph changes.
 
 ## Acceptance
 

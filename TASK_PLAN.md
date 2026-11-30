@@ -10,26 +10,31 @@ and evidence-linked acceptance are mandatory. The new suffixes are ordered
 by the list below, not numeric sorting. Earlier completed task files are
 historical specifications and do not impose new obligations.
 
-Start at **TASK_22c-fix3**. At commit `14e1535` the agent had completed
-TASK_19b–22b2 and attempted the TASK_22c checkpoint twice. Historical
-follow-ups 22c-fix1 (`19f79f6`, test-double interface) and 22c-fix2
-(`56d49fd`, idle import pool) are retained; 22c-verify (`14e1535`) is
-BLOCKED (24 successful subprocesses; 1223 tests and ruff green; 18 OS
-threads vs 16). Do not reopen that work or rerun the old checkpoint.
-The reviewer confirmed real deferred-deletion bugs and authorised a
-resource-growth criterion, superseding the old absolute count. Complete
-fix3–fix7 and then verify2 before TASK_23. Group D's CI and final
-verification belong to TASK_35b and TASK_37 respectively. Diagnostic tasks may explicitly report
-red baseline measurements; do not weaken contracts. Stop on BLOCKED for
-reviewer decision. The tracker is the commit log and docs/progress.md;
-do not revise this plan as tasks finish.
+Start at **TASK_22c-fix8**. The corrected shutdown checkpoint passed in
+`04e15b6` (TASK_22c-verify2): 24 clean shutdown processes, 1226 passing
+tests, lint and long-project check. Historical 22c-fix1/2 and attempts,
+and completed fix3–fix7/verify2, are not to be repeated. Two narrow
+review findings remain: isolate errors in test-window release (fix8)
+and measure the small project before installing the long one (fix9).
+Once both pass, proceed to TASK_23; no full-suite rerun is required here.
+
+**Next batch ends after TASK_28a**, including its commit. Stop for review of
+the actual audio join/late-range evidence before starting TASK_28b's
+processing strategy. This is a handover checkpoint for the reviewer,
+not another full-suite run; report the commit range and progress entries.
+The remainder below preserves the readiness target and is queued for
+subsequent authorisation. Group D's full automated verification belongs
+to TASK_35b and TASK_37. Stop earlier if BLOCKED; diagnostic measurements
+can legitimately report red evidence, but do not weaken contracts.
+The tracker is the commit log and docs/progress.md; do not revise
+this plan as tasks finish.
 
 | Group | Scope | Current sequence (in order) | Exit criterion |
 |---|---|---|---|
 | A | Unfinished TASK_12 (complete) | 12b–12n | Truthful picture and source navigation |
 | B (complete pilot) | Former TASK_13 | 13–17, 17b, 17b2, 17c, 18, 18b, 19 | Bounded media primitives and individual jobs |
-| B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c (attempted), 22c-fix3, 22c-fix4, 22c-fix5, 22c-fix6, 22c-fix7, 22c-verify2, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
-| C | Former TASK_14 | 24, 24a, 24b, 25, 25b, 26, 26b, 27, 28, 28a, 28b, 28b2, 28c, 28d, 29, 29b, 30, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
+| B | Remaining former TASK_13 | 19b, 19c, 19d, 19e, 20, 20b, 20c, 20d, 21, 21b, 21c, 21d, 22, 22a1, 22a2, 22a3, 22a4, 22a5, 22a6, 22a7, 22b, 22b2, 22c (attempted), 22c-fix3, 22c-fix4, 22c-fix5, 22c-fix6, 22c-fix7, 22c-verify2, 22c-fix8, 22c-fix9, 23, 23b | Reliable cancellation, session isolation and teardown; monotonic progress |
+| C | Former TASK_14 | 24, 24-core, 24a, 24b, 25, 25b, 26, 26b, 27, 27b, 28, 28a, **review**, 28b, 28b1, 28b2, 28c, 28d, 29, 29a, 29b, 30, 30a, 30b, 31, 31b, 32, 32b, 32c, 32d | Measured scaling and bounded resource policy; verified joins and safe cache |
 | D | Former TASK_15 | 33, 34, 34b, 35, 35b, 36, 36b, 36c, 37, 37b, 37c, 37d | Small orchestration seam, stale-safe edit proposals, recovery, successful full-film mix and human approval |
 
 ## Reviewer decisions carried across the assignments
@@ -136,7 +141,7 @@ substitute. No matching or alignment assistance until both gates pass.
 - [TASK_22b2.md](TASK_22b2.md) — Exercise window close against real owner wiring
 - [TASK_22c.md](TASK_22c.md) — Original checkpoint (attempted; see 7ed1e76 and follow-ups; not to be re-executed)
 
-**Active remainder (start here):**
+**Completed corrective assignments (04e15b6):**
 
 - [TASK_22c-fix3.md](TASK_22c-fix3.md) — Actually destroy released test windows before QApplication
 - [TASK_22c-fix4.md](TASK_22c-fix4.md) — Destroy the actual application window before Qt exits
@@ -144,28 +149,41 @@ substitute. No matching or alignment assistance until both gates pass.
 - [TASK_22c-fix6.md](TASK_22c-fix6.md) — Test bounded resource growth rather than a fixed OS thread count
 - [TASK_22c-fix7.md](TASK_22c-fix7.md) — Remove the known still-mailbox test timing trap
 - [TASK_22c-verify2.md](TASK_22c-verify2.md) — Close the corrected lifecycle checkpoint
+
+**Active remainder (start here):**
+
+- [TASK_22c-fix8.md](TASK_22c-fix8.md) — Isolate exceptions during test-window release
+- [TASK_22c-fix9.md](TASK_22c-fix9.md) — Measure small resource baseline before loading long project
 - [TASK_23.md](TASK_23.md) — Make render progress monotonic until publication
 - [TASK_23b.md](TASK_23b.md) — Report truthful render progress in the window
 
 ### C — Scalability and cache safety
 
-- [TASK_24.md](TASK_24.md) — Baseline core and render-plan scaling
+- [TASK_24.md](TASK_24.md) — Prepare scaling fixtures and independent query reference
+- [TASK_24-core.md](TASK_24-core.md) — Measure core and render-plan scaling
 - [TASK_24a.md](TASK_24a.md) — Baseline timeline paint and job latency
 - [TASK_24b.md](TASK_24b.md) — Baseline dense audio graph work
 - [TASK_25.md](TASK_25.md) — Index stable IDs within immutable snapshots
 - [TASK_25b.md](TASK_25b.md) — Index half-open timeline queries
 - [TASK_26.md](TASK_26.md) — Sweep video boundaries instead of rescanning clips
 - [TASK_26b.md](TASK_26b.md) — Sweep audio warning breakpoints if measured useful
-- [TASK_27.md](TASK_27.md) — Assemble audio from range-local track streams
+- [TASK_27.md](TASK_27.md) — Extract processed clip audio from range padding
+- [TASK_27b.md](TASK_27b.md) — Assemble audio from range-local track streams
 - [TASK_28.md](TASK_28.md) — Measure PCM and lossy-source join fidelity
 - [TASK_28a.md](TASK_28a.md) — Measure late-range audio work
-- [TASK_28b.md](TASK_28b.md) — Reuse contiguous processed audio within one render job
+
+**Batch handover: stop after 28a. Resume below only after reviewer approval.**
+
+- [TASK_28b.md](TASK_28b.md) — Prepare one lossless processed audio clip
+- [TASK_28b1.md](TASK_28b1.md) — Reuse prepared audio across chunks in one render job
 - [TASK_28b2.md](TASK_28b2.md) — Bound independent late audio previews
 - [TASK_28c.md](TASK_28c.md) — Measure late picture and still work
 - [TASK_28d.md](TASK_28d.md) — Bound excessive picture-range work or refuse honestly
-- [TASK_29.md](TASK_29.md) — Partition pieces by actual render graph budget
+- [TASK_29.md](TASK_29.md) — Put candidate chunk cuts on the global frame lattice
+- [TASK_29a.md](TASK_29a.md) — Preflight actual graph budget for each chunk
 - [TASK_29b.md](TASK_29b.md) — Verify forced graph-budget chunk joins
-- [TASK_30.md](TASK_30.md) — Estimate lossless staging and reserve capacity
+- [TASK_30.md](TASK_30.md) — Measure lossless staging size
+- [TASK_30a.md](TASK_30a.md) — Account for staging, prepared audio and final-output capacity
 - [TASK_30b.md](TASK_30b.md) — Refuse insufficient staging space and clean up ENOSPC
 - [TASK_31.md](TASK_31.md) — Fingerprint resolved content rather than the entire project
 - [TASK_31b.md](TASK_31b.md) — Prove range-local cache reuse against decoded output
@@ -198,7 +216,8 @@ substitute. No matching or alignment assistance until both gates pass.
   TASK_22c-fix6 explicitly supersedes that absolute thread-count assertion
   with a comparative resource-growth check; preserve worker/child/queue
   safety and all meaningful render/persistence checks. Never pass by
-  simply raising the old limit. The 22c-verify2 checkpoint is mandatory.
+  simply raising the old limit. The 22c-verify2 checkpoint passed; fix9
+  corrects measurement order without reopening it.
 - Reviewer reproduced the earlier test-double teardown abort (SIGABRT);
   the specific Fedora SIGSEGV stack is still unknown. Fix3–5 prove actual
   Qt object destruction. Record real signal and native trace if another

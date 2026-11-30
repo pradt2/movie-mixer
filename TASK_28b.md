@@ -1,18 +1,35 @@
-# TASK_28b — Reuse contiguous processed audio within one render job
+# TASK_28b — Prepare one lossless processed audio clip for reuse
 
-Prerequisite: TASK_28a. Scope: render-job-owned audio slice processing, not cross-job cache.
+Prerequisite: TASK_28a. Scope: reusable clip-processing helper and its focused
+real-media test; no exporter chunk-loop or independent-preview changes yet.
 
 ## Change
 
-Prefer one contiguous lossless processed clip slice reused across chunks, cut at exact integer output samples. Preserve global phase, gain and fade envelope. If 28a establishes no repeated processing, retain existing strategy with evidence. A new intermediate must be job-owned, cancel/cleanup correctly, with explicit disk cost; integrate stage sizing into 30 later. Do not implement independent preview optimisation here. If data does not justify a safe strategy, BLOCKED with a small reproducer rather than speculative rewrites.
+First use the measured result from 28a. If it establishes that processing
+is already bounded and not repeated, record that evidence and finish with
+no implementation. Otherwise, use 27's clip-processing seam to produce one
+contiguous lossless processed clip slice on the output-sample axis.
+Preserve the complete clip's existing resampling, tempo, gain and fade
+context; do not rerun those operations on the resulting samples. Use
+lossless float PCM (or a measured equivalent preserving the existing
+numeric tolerance), a caller-provided job-owned path and the existing
+cancellable process runner. Ordinary cut offsets are sample indices.
+
+Do not introduce a slice cache, new mixer, lossy re-encode or a second
+processing implementation. If existing processing cannot safely be reused,
+or the measured joins show unresolved fidelity problems, record BLOCKED
+with evidence and request reviewer direction instead of inventing another
+algorithm.
 
 ## Acceptance
 
-- Forced multiple ranges compare to 28 contiguous PCM/codec references: exact count/fade placement, no new gaps/priming, documented measured tolerance.
-- Measure repeated processing count, disk/time versus 28a, and test cancellation removes owned temporary slice without touching source/destination.
+- For one short real retimed clip, decode the prepared slice and compare
+  same-rate sample count, fade placement and measured samples with the
+  contiguous reference from 28. A late subrange cut from the slice has
+  the expected indices and samples. Reuse the existing diagnostic fixture;
+  no exhaustive codec/rate matrix.
+- Record actual slice bytes. A cancelled preparation does not publish a
+  usable slice; it leaves no owned partial output, source untouched.
+  Integration with the exporter job's ownership list is TASK_28b1.
 
-Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_audio_slice_reuse.py tests/test_render_cancellation.py` and lint changed Python files. Run `PYTHONPATH=src python scripts/diagnostics/audio_ranges.py --late` once.
-
-Create the focused regression file(s) named above if absent: `tests/test_audio_slice_reuse.py`.
-
-Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_audio_slice_reuse.py` and lint changed Python. Create the named file if needed. If already bounded, record 28a evidence instead of creating an unused helper/test. Commit and stop.

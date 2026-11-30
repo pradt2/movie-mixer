@@ -1,16 +1,22 @@
-# TASK_27 — Assemble audio from range-local track streams
+# TASK_27 — Separate processed clip audio from range padding
 
-Prerequisite: TASK_26b. Scope: audio graph construction only; preserve TASK_11 source processing.
+Prerequisite: TASK_26b. Scope: render/graph.py audio construction only.
 
 ## Change
 
-Concatenate processed per-track clip contributions in time order and actual gaps/tail, then sum equal-span track streams. Use integer global output-sample positions and exact gaps/rebase; no one-full-duration padded stream per clip. Keep clip fades, tempo, gain and clipping warnings; capture short old-graph decoded PCM reference before changing graph, using same fixture. Do not touch chunk planning.
+GraphBuilder._audio_item currently both processes a clip and places/pads
+the result to full range length. Extract its existing processed and sliced
+audio contribution (through atrim and timestamp rebase, before leading
+silence/tail padding) into one private helper. Leave _audio_item and
+build_audio with the same behaviour and graph order, including gain,
+whole-clip tempo/fades, source reads and sample caps. Do not change the
+mix strategy yet. This seam is reused in 27b and, if justified, 28b.
 
 ## Acceptance
 
-- Real decoded PCM comparison covers stagger, silence, fades, overlap, different source sample rates, fractional position and retime: exact sample count and measured samples within existing documented tolerance.
-- Graph test confirms 100+ clips do not each feed full-duration silence to amix; compare actual branch count/time/memory using dense_audio baseline.
+- Existing graph and selected decoded audio timing tests pass unchanged in meaning;
+  small graph test demonstrates a sliced contribution still has precisely
+  the requested sample extent before placement. No graph/PCM semantics
+  change and no new abstraction beyond the helper.
 
-Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_graph.py tests/test_render_audio_timing.py` and lint changed Python files. Run `PYTHONPATH=src python scripts/diagnostics/dense_audio.py` once after change.
-
-Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_graph.py tests/test_render_audio_timing.py::test_a_range_cut_inside_a_fade_continues_the_ramp tests/test_render_audio_timing.py::test_a_retimed_clip_across_a_chunk_boundary_stays_within_tolerance` and lint changed Python files. Record evidence and commit.

@@ -1,6 +1,6 @@
 # TASK_28b2 — Bound independent late audio previews
 
-Prerequisite: TASK_28b. Scope: audio range preflight for independent previews.
+Prerequisite: TASK_28b1. Scope: audio range preflight for independent previews.
 
 ## Change
 

@@ -1,18 +1,21 @@
-# TASK_30 — Estimate lossless staging and reserve capacity
+# TASK_30 — Measure lossless staging size
 
-Prerequisite: TASK_29b. Scope: exporter estimate, measurements and pure tests.
+Prerequisite: TASK_29b. Scope: diagnostics only; no estimator or exporter change.
 
 ## Change
 
-Measure short representative synthetic FFV1/PCM outputs at 1080p/4K and different channel counts. Derive conservative estimate including dimensions, frame/sample counts/layout, active pieces, job-owned audio slices from 28b, final output and filesystem reserve. Label any estimate not a hard upper bound; never assume compressed bitrate guarantees. No streaming or full-film encode.
+Create scripts/diagnostics/staging_size.py. Measure a few short representative
+synthetic FFV1/PCM outputs (about one or two seconds each) at 1080p/4K and differing channel counts. Use the
+actual intermediate preset and report dimensions, frame/sample counts,
+layout, measured file sizes, existing estimate_intermediate_bytes values
+and assumptions. Include the measured prepared audio slice cost from 28b1,
+if applicable. Keep one reusable fixture/invocation, no full-film encode
+or claim of a compression-derived strict upper bound.
 
 ## Acceptance
 
-- Table measured sizes vs estimate and explicit extrapolation assumptions. Pure tests show multichannel, 4K, final-output/staging and reserve accounting; documented underestimation limits.
-- Apply the same estimator to a representative 120-minute 3840×2160 timeline with enough edits to require chunks; report peak temporary and final storage separately, including reusable audio. Compare with available/agreed workstation capacity (or clearly identify missing budget). If the normal mix cannot fit, record the blocker for reviewer decision before implementing an unrelated strategy. This is a calculation from the short measurements, not a full-film render.
+- Reproducible table of actual bytes vs existing estimate, explicit
+  assumptions/limitations, command and environment. Measurements are actual
+  short encodes, extrapolation labelled separately. No product change.
 
-Create and run `PYTHONPATH=src python scripts/diagnostics/staging_size.py` once; Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_disk_estimate.py` and lint changed Python files.
-
-Create the focused regression file(s) named above if absent: `tests/test_disk_estimate.py`.
-
-Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.
+Run `PYTHONPATH=src python scripts/diagnostics/staging_size.py` once and lint changed Python. Record evidence and commit.

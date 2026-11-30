@@ -4,7 +4,7 @@ Prerequisite: TASK_28b2. Scope: diagnostics only; no sampling contract changes.
 
 ## Change
 
-Extend existing picture diagnostics with long synthetic ordinary/long-GOP sources and VFR edge. At distant seeks measure actual decode/read extent, process count and time for render range and still, not just runtime. Compare identities with whole/short reference at exact global frame indices and legal/tail boundaries.
+Extend existing picture diagnostics with long synthetic ordinary/long-GOP sources and VFR edge. At distant seeks measure actual decode/read extent, process count and time for render range and still, not just runtime. Reuse existing picture_phase.py where applicable; record actual input seeks/read bounds and observed decoding work separately, with a tiny-resolution long-duration fixture rather than a long 4K encode. Do not claim configured bounds are measured work. Compare identities with whole/short reference at exact global frame indices and legal/tail boundaries.
 
 ## Acceptance
 

@@ -1,6 +1,6 @@
 # TASK_28 — Measure PCM and lossy-source join fidelity
 
-Prerequisite: TASK_27. Scope: diagnostic only, audio joins.
+Prerequisite: TASK_27b. Scope: diagnostic only, audio joins.
 
 ## Change
 
@@ -8,7 +8,7 @@ Create scripts/diagnostics/audio_ranges.py and small independently checked varie
 
 ## Acceptance
 
-- Reproducible table for codec/rate cases; positions independently known, sample counts and deviations reported. Quantify supported tolerance from evidence; red lossy comparison is a diagnostic result, not a pass of join correctness.
+- Reproducible table for codec/rate cases; positions independently known, sample counts and deviations reported. Report deviations against existing tolerances, separately for codec and tempo effects; propose any new tolerance for review rather than selecting one to make the measured cases pass. Red lossy comparison is diagnostic, not a pass of join correctness.
 
 Run `PYTHONPATH=src python scripts/diagnostics/audio_ranges.py --joins` once and `PYTHONPATH=src python -m pytest -q tests/test_render_audio_timing.py::test_a_retimed_clip_across_a_chunk_boundary_stays_within_tolerance`; lint changed Python files.
 

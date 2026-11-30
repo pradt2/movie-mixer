@@ -10,6 +10,6 @@ Use exporter outcome/progress contract from 23 in export and preview status. Com
 
 - Drive actual controller/UI callbacks with deterministic progress, cancellation, validation error and successful completion; status and progress agree with terminal outcome.
 
-Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_export_gui.py` and lint changed Python files.
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_export_gui.py tests/test_preview_gui.py` and lint changed Python files.
 
 Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.

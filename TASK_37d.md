@@ -4,7 +4,7 @@ Prerequisite: TASK_37c (real workflow verified). Scope: one human-supervised rep
 
 ## Change
 
-Use the saved full-duration project from 37c on the intended workstation, not a shorter/easier surrogate. Confirm output 3840×2160, intended frame rate, selected audio streams, delivery settings, duration and available staging/destination capacity against TASK_30 estimates. Agree the usable time and disk budget with the human before starting. Use the normal editor export path. Do not perform the encode in routine CI or repeat it merely for reassurance. Measure wall time, peak owned staging usage, final size and outcome; keep progress/cancellation visible. Only use media and destination authorised by the human.
+Use the saved full-duration project from 37c on the intended workstation, not a shorter/easier surrogate. Confirm output 3840×2160, intended frame rate, selected audio streams, delivery settings, duration and available staging/destination capacity against TASK_30a estimates. Agree the usable time and disk budget with the human before starting. Use the normal editor export path. Do not perform the encode in routine CI or repeat it merely for reassurance. Measure wall time, peak owned staging usage, final size and outcome; keep progress/cancellation visible. Only use media and destination authorised by the human.
 
 ## Acceptance
 

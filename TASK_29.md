@@ -1,18 +1,25 @@
-# TASK_29 — Partition pieces by actual render graph budget
+# TASK_29 — Put candidate chunk cuts on the global frame lattice
 
-Prerequisite: TASK_28d. Scope: exporter _chunk_ranges and graph-budget preflight.
+Prerequisite: TASK_28d. Scope: exporter _chunk_ranges only, not graph budgets.
 
 ## Change
 
-Choose piece cuts on global output frame boundaries using exact corresponding sample lattice. Verify actual candidate plan and command budgets (items, active inputs, graph and argv bytes) before accepting piece. Use existing configured limits or explicit justified conservative limits; no zero-frame pieces. Refuse overlap that cannot fit even one frame, never drop streams. Join behavior verification is 29b.
+Use the existing item-boundary heuristic to propose cuts, but make every
+internal cut a global output-frame time. Reuse Quantisation's exact
+ceil-frame/sample rules, retaining the requested outer range endpoints.
+Discard duplicate/non-progressing cuts and pieces with zero output frames.
+Do not use a separate floating-point audio clock. Keep the existing item
+limit as a candidate heuristic only: actual graph-budget checking is 29a.
 
 ## Acceptance
 
-- Synthetic 100+ edits, dense simultaneous tracks, crossing clips, fractional rates, short audio boundaries, zero-frame candidate and argv budget: every accepted piece fits all budgets and exact full index coverage.
-- Impossible overlap or byte budget produces actionable refusal before rendering; record counts/limits.
+- One hand-checked fractional-range case with a non-frame-aligned audio
+  event and another with coincident/zero-frame candidate cuts. For each,
+  replan the pieces: contiguous frame and sample index coverage exactly
+  equals the whole plan, all pieces have frames, internal cuts are on the
+  global frame grid.
+- Existing chunk coverage and under-limit tests pass; name the new test(s)
+  test_chunk_ranges_... so the focused selection includes them. Do not claim an
+  actual command budget guarantee from candidate cuts.
 
-Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_chunk_budget.py tests/test_render_exporter.py` and lint changed Python files.
-
-Create the focused regression file(s) named above if absent: `tests/test_chunk_budget.py`.
-
-Follow AGENTS.md: record evidence for each acceptance item, defer unrelated findings, commit this task and stop.
+Run only `PYTHONPATH=src QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_render_exporter.py -k "chunk_ranges or single_range_when_under_the_limit or audio_heavy_compositions_are_chunked"` and lint changed Python. Reuse existing chunk tests. Commit and stop.

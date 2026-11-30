@@ -1,10 +1,10 @@
 # TASK_29b — Verify forced graph-budget chunk joins
 
-Prerequisite: TASK_29. Scope: real synthetic join regression; only fix partition bugs within 29 scope.
+Prerequisite: TASK_29a. Scope: real synthetic join regression; only fix partition bugs within 29/29a scope.
 
 ## Change
 
-Force several chunks under 29 configured budgets. Use distinguishable pictures and PCM; measure decoded frame/sample identities at boundaries against single-pass output. Include retime, non-frame-aligned audio, crossing clips and a lossy input using verified 28 tolerance. Do not change graph or codec strategy.
+Force several chunks under 29a configured budgets. Use distinguishable pictures and PCM; measure decoded frame/sample identities at boundaries against single-pass output. Include retime, non-frame-aligned audio, crossing clips and a lossy input using verified 28 tolerance. Do not change graph or codec strategy.
 
 ## Acceptance
 

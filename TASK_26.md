@@ -4,7 +4,7 @@ Prerequisite: TASK_25b. Scope: render/plan.py video planning only.
 
 ## Change
 
-Use sorted start/end events and active winner ordered by track priority. End before start at ties; preserve exact global frame lattice, zero-length quantised boundaries and contiguous item merging. Keep independent simple old planner for test oracle, not a second production path.
+Use sorted start/end events and active winner ordered by track priority. End before start at ties; preserve exact global frame lattice, zero-length quantised boundaries and contiguous item merging. Use one small brute-force test reference (reuse 24 query helpers), resolving winners on exact intervals and checking complete VideoItem fields on a few targeted/seeded small projects. Do not maintain a second production planner.
 
 ## Acceptance
 
