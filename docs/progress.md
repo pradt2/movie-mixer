@@ -9168,3 +9168,78 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   root exists from window construction onwards, and TASK_28b-clear's finding still stands — an
   abandoned prepared directory is never pruned (`PreviewCache.prune_orphans` covers only the
   preview cache's own root). DONE.
+
+## TASK_28b4 — Observe cold and warm late-film preview cost — DONE; cold latency left for review
+
+- Outcome: measurement only, no product change. A one-off scratch script
+  (`/tmp/opencode/task28b4/late_preview_cost.py`, untracked; log `/tmp/opencode/task28b4/late-run.log`)
+  drives the actual preview path — `preview_range` → `prepare_preview(..., preset=FLOAT_PCM,
+  prepared_store=…)` → `exporter.render` — against a disposable `PreparedAudioCache` at TASK_28b3's
+  location (`<preview dir>/video-editor-prepared-audio`). Fixture: one 5400 s mono 44.1 kHz AAC stream
+  (six 900 s tones, 192 kbit/s, 91 092 217 bytes) and one faded clip over the whole stream retimed
+  25/24, so the clip is 5184 s of output / 248 832 000 samples at 48 kHz and one complete entry is
+  995 328 000 bytes. Picture: 64x64 at 25 fps output with no picture source, i.e. black by the
+  uncovered-is-black rule and nothing encoded — the same shape as TASK_28b2's `late_case` — so **no
+  picture cost is in these numbers**. Counts come from the existing wrappers (`watch_prepared_work`,
+  `prepared_reads`) plus one pass-through around `exporter.run_process` that times each child, so a
+  verification read is named as itself rather than folded into a case. One invocation per case; the
+  cancellation cases of 28b2/28b3 were not rerun.
+- Acceptance:
+  - early, cold and warm actually complete on the ordinary long clip (`late-run.log:8,16,26`): ranges
+    [0,10), [4194,4204), [4401,4411) output seconds with `pre_samples` 0 / 201 312 000 / 211 248 000;
+    all four requests had `reused == False`, `warnings == ()` and `produced_audio_samples == 480 000 ==
+    plan.total_samples` (`late-run.log:122,201,264,328`);
+  - warm equals the independent reference in decoded count and values, reading only prepared PCM
+    (`late-run.log:47`): the reference is the same range with `prepared_store=None` into a **fresh**
+    `PreviewCache` root (cache B holds 1 entry, cache A 3 — `late-run.log:45`), so it really rendered
+    rather than being served the warm file; 480 000 decoded samples each, worst per-sample difference
+    0.000e+00 over 480 000 compared samples. Non-vacuity: the cold window's first 0.1 s is the 880 Hz
+    section and the warm/reference windows' is 990 Hz (`late-run.log:49-51`), so an offset taken from
+    the other request would have matched neither;
+  - the warm read's actual input arguments (`late-run.log:26-33`): exactly one input — the store's own
+    file at `-skip_initial_bytes 844 992 000` (= 211 248 000 samples × 1 channel × 4 bytes) — with the
+    source path and any `-ss` absent and the graph's audio stages only `aformat`, `apad`, `atrim`; that
+    child ran 0.162 s. The literal flag form of that input is asserted verbatim by TASK_28b-read/28b2,
+    so it is not re-quoted here;
+  - early miss stays direct (`late-run.log:8-15`): no preparation at all, one input which is the source
+    with the full chain (`afade`, `atempo`, `aresample`, `atrim`) and no `-skip_initial_bytes`, child
+    0.203 s. Its `-t` bound is the clip's whole source extent (5400.25 s) — a bound, not measured work;
+  - exactly one complete entry is reused, within the configured budget, with owned paths released on
+    close (`late-run.log:42-44,52`): one preparation of 248 832 000 samples = 995 328 000 bytes at a
+    path under the store's own root; after both late requests `entries 1`, `total_bytes 995 328 000`,
+    `reserved 0` against `DEFAULT_PREPARED_BYTES` 17 179 869 184 bytes / 64 entries, and
+    `leases_of(key) == 0` for every key; after `close()` `owned_paths() == ()` and that file is gone;
+  - separate reads, labelled as such: each request also ran two ffprobe passes (staging duration,
+    stream facts) and one `ffmpeg -f null` decode of the **staged preview** (`measure_decoded_span`),
+    0.14–0.18 s each. No source-tail read appeared in any case, because a late mid-clip range never
+    presents the stream's end (`exporter.check_source_tails` skips it), so no tail cost is inside the
+    cold/warm figures.
+- Commands/results: `T28B4_DIR=/tmp/opencode/task28b4/fixture .venv/bin/python
+  /tmp/opencode/task28b4/late_preview_cost.py > /tmp/opencode/task28b4/late-run.log 2>&1` → **exit 0**,
+  `RESULT: PASS (failures 0)`, 5 m 02.5 s wall overall — 2.7 s to write the wav, 272.6 s to encode the
+  AAC, and the four preview cases are the 25.3 s below. A 300 s smoke run of the same script (a script
+  check, exit 0) preceded it; its numbers are not the fixture's. No tracked Python changed, so no lint
+  run. Machine: Fedora Linux 7.3.6, 16 CPUs, Python 3.15.2, ffmpeg 9.0.2, scratch on tmpfs `/tmp` with
+  29 GB free, so these reads never contend with a real disk.
+
+  | case | range (output s) | wall s | preparations | stored bytes | what the render child opened | fidelity |
+  |---|---|---:|---:|---:|---|---|
+  | early | 0–10 | 0.996 | 0 | — | source + full chain, 0.203 s | — |
+  | cold (first late miss) | 4194–4204 | 13.088 | 1 | 995 328 000 | whole-clip pass 12.129 s, then the same job reads at `-skip_initial_bytes 805 248 000` in 0.182 s | — |
+  | warm (reuse) | 4401–4411 | 0.976 | 0 | entry reused | `-skip_initial_bytes 844 992 000` in 0.162 s, no source input | 0.0 over 480 000 samples |
+  | reference (store off, fresh cache) | 4401–4411 | 10.226 | 0 | — | source + full chain, 9.392 s | — |
+
+  Cold cost as measured, not as warm latency: the first late miss pays one whole-clip pass — 12.129 s
+  to decode 90 min of mono AAC, resample 44.1→48 kHz, run the 25/24 tempo and fades and write
+  995 328 000 bytes — so that request took **13.09 s**, slightly *more* than the same range on the
+  ordinary exact path (10.23 s), while the next late range answered in **0.98 s**. Bounds, not
+  measurements: `prepared_audio.py:379-383` prices 120 min of this format at 2.58 GiB stereo and
+  7.72 GiB in 5.1, so the 0.93 GiB measured here is the small end, and no picture work is included.
+  Whether a ~13 s first late preview (and a real film's larger equivalent) is acceptable for the
+  intended workflow is a reviewer decision, not something this warm result settles.
+- Deferred: `PreviewCache.path_for` names every entry `.mp4` whatever the request's preset
+  (`render/cache.py:226`), so these `FLOAT_PCM` previews were staged as `.partial.mkv` and published as
+  `preview-….mp4`; observed while measuring, not investigated, and unreachable today because the product
+  preview preset is `PREVIEW_H264_FAST`. Scratch media deleted after the run (the fixture directory was
+  `/tmp/opencode/task28b4/fixture`; script and logs kept). DONE — cold-latency acceptability is left for
+  review before TASK_28c.
