@@ -7558,3 +7558,89 @@ test file was changed in this task.
   `audio_clips_at` (track lookup fails) but returned by `clips_in_interval`
   (no track resolution at all); `RemoveTrackCommand` cascades, so the command
   path cannot create that state today. TASK_24-core must keep both. DONE.
+
+## TASK_24-core — Core and render-plan scaling baseline measured — DONE
+
+- Outcome: `scripts/diagnostics/project_scaling.py` keeps TASK_24's builder unchanged
+  (`git diff -U0` touches only the docstring's first line and the old `main` print) and adds
+  the `--section {ids,queries,plan,audio-warnings}` selector (default `all`) plus two
+  always-reported measurements of their own: fingerprinting and whole-process memory.
+  Nothing in `src/` was instrumented and no second implementation was written: the sections
+  call `Project.clip/track/source/clips_on_track/linked_clips`, `video_clip_at`,
+  `audio_clips_at`, `clips_in_interval`, `output_end`, `render.plan.build_plan`,
+  `render.plan._peak_level` (the evaluator `build_plan` calls for the >1 mix warning — not
+  public API, deliberately called rather than approximated) and
+  `render.cache.render_fingerprint`. Fingerprint inputs are two 49-byte temporary files with
+  a fixed `mtime_ns` (1700000000000000000), so the size + stat identity inside the key is
+  fixed and no media is opened or decoded. The four `--section` ids are exactly the ones the
+  task names; fingerprinting and memory are separate measurements that always run, which is
+  why they are not ids. Fixed workload, identical at every size and echoed by the report:
+  8 point-probe times (0 … 9000 s, including the exact end and past it), 6 half-open windows
+  (one zero-width, kept as the recorded point-probe contract) plus 2 track-filtered,
+  `output_end` ×1, 5 positional clip ids (first, ¼, ½, ¾, last) plus 2 absent ids, 3 track ids
+  plus 1 absent, the 4 catalogue streams plus 1 absent, 2 `clips_on_track` plus 1 absent,
+  2 `linked_clips`; plan/warning ranges `[0..60) [3600..3660) [6900..7200)` with the whole
+  composition at 1k only. Fixture construction is timed only to be reported beside the
+  sections, and plan construction for the warning rows sits outside the timed call.
+- Baseline (seed 24, median of 5 per workload, best/worst beside it in the log; full stdout
+  `/tmp/opencode/task24-core/scaling.log`, 16.0 s). Each row is one whole fixed workload, not
+  one operation:
+  - ids (`Project.clip` 5 hits / 2 misses, `track` 4, `source` 5, `clips_on_track` 4,
+    `linked_clips` 2): 1k 53.4 / 43.4 / 2.9 / 3.9 µs, 351.9 µs, 22.8 µs · 5k 296.7 / 224.8 /
+    2.9 / 3.4 µs, 1.17 ms, 123.3 µs · 10k 605.0 / 519.1 / 2.9 / 3.4 µs, 1.82 ms, 263.0 µs
+  - queries (8 `video_clip_at`, 8 `audio_clips_at`, 6 `clips_in_interval`, 2 track-filtered,
+    `output_end`): 1k 3.52 / 9.16 / 15.04 / 0.98 / 2.28 ms · 5k 14.38 / 55.59 / 80.76 / 2.99 /
+    12.37 ms · 10k 25.26 / 121.41 / 161.50 / 4.08 / 24.55 ms
+  - plan (`build_plan` over the three fixed ranges, then the whole 2 h at 1k only): 1k 5.91 /
+    8.52 / 28.93 / 495.51 ms · 5k 36.89 / 59.92 / 327.32 ms · 10k 80.53 / 141.64 / 779.24 ms
+  - audio warnings (`_peak_level` over 6/6/27, 30/34/138 and 60/60/300 items; peak level
+    3/6/10, so the mix warning is genuinely emitted): 1k 0.17 / 0.18 / 0.96 ms and 174.60 ms
+    for the whole range (600 items, n=1) · 5k 1.28 / 1.86 / 14.34 ms · 10k 2.00 / 2.10 /
+    20.07 ms
+  - fingerprint (`render_fingerprint` over the whole composition, preview scale ½,
+    `PREVIEW_H264_FAST`): 1k 9.20 ms key `0be3e1de9b51807763ef7af9` · 5k 47.17 ms
+    `e367203a01f13f110f2ba0fe` · 10k 94.73 ms `7fd4e7819baf960425790f36`
+  - memory, whole process only (`VmRSS`/`VmHWM` from `/proc/self/status`, never a section row):
+    RSS after the fixture 24.2 / 26.7 / 29.3 MiB; after that size's sections and a gc 25.4 /
+    27.6 / 30.1 MiB; run peak `VmHWM` 34.2 MiB, final RSS 30.1 MiB
+  - growth 1k→10k, printed by the report: `Project.clip` 11.3× (miss 12.0×), `output_end` 10.8×
+    and the fingerprint 10.3× — one scan per call each, i.e. linear; `audio_clips_at` 13.3×
+    (clips × a `Project.track` scan); `video_clip_at` 7.2×, sub-linear because it returns the
+    first winner; `build_plan [3600..3660)` 16.6× and `[6900..7200)` 26.9× (boundary windows ×
+    clips); `_peak_level [6900..7200)` 20.9× (items × change-points).
+- Acceptance:
+  - One reproducible report with per-size measured values: the single run's stdout is the
+    baseline; every row carries its median, best and worst and the operation counts that same
+    run produced (`n=`, `ops=`, per-window and per-probe hit counts, plan frames/items, peak
+    level).
+  - Fixed query workload: `PROBE_TIMES`, `RANGE_WINDOWS`, `PLAN_WINDOWS`, `CLIP_ID_POSITIONS`
+    and `MISSING_CLIP_IDS` are size- and seed-independent constants, echoed in the header, so a
+    later run can prove it asked the same questions. Key reproducibility rests on the seeded
+    fixture (TASK_24's determinism test) plus the fixed file bytes and fixed `mtime_ns`; a
+    second full run of the script was not taken.
+  - Environment/settings and command: the header prints the exact command with `PYTHONPATH`,
+    the interpreter path, `-O`/asserts/gc state, package path and version, platform, CPU model
+    and logical CPU count, repeats, seed, section and per-size track plan.
+  - Identified measured hot paths: the `measured growth` block plus the `HOT_PATHS` lines name
+    the loops measured — `core/model.py` (`clip`/`clips_in_interval`/`output_end` one scan,
+    `audio_clips_at` clips × track scan, `video_clip_at` clips × enabled video tracks),
+    `render/plan.py` (`_plan_video` one `video_clip_at` per picture-boundary window,
+    `_peak_level` items × change-points) and `render/cache.py` (one formatted part per record,
+    then one sha256 over the whole string).
+  - Process peak versus per-section: every memory line is labelled "whole process, not a
+    section"; `VmHWM` appears only there and in the final run-peak line, never in a timed row.
+  - No thresholds: no `assert` and no performance verdict anywhere; the only numeric
+    comparisons in the script are the interpreter-flag display and the
+    `first.median <= 0` division guard in the growth block.
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/project_scaling.py` → exit 0,
+    15.99 s real, full stdout in `/tmp/opencode/task24-core/scaling.log` (the one baseline run).
+  - `.venv/bin/ruff check scripts/diagnostics/project_scaling.py` → `All checks passed!`, exit 0.
+- Deferred: (1) whole-composition `build_plan`/`_peak_level` are measured at 1k only
+  (495.51 ms / 174.60 ms); the fixed-window rows grow super-linearly (16.6×–26.9× for 10×
+  clips), so a 5k/10k two-hour plan is a minutes-long wait rather than a baseline — TASK_26 and
+  TASK_26b own that work. (2) `render_fingerprint` costs 94.73 ms at 10k and the preview path
+  recomputes it twice per accepted render (`ui/main_window.py:2664` and `:2682`); TASK_31 owns
+  fingerprint scope. (3) the fixtures contain no link groups, fades or muted/disabled tracks, so
+  `linked_clips`, fade change-points and track-filter rejections are measured only on their cheap
+  paths; stated in the module docstring rather than worked around. DONE.
