@@ -8320,3 +8320,131 @@ test file was changed in this task.
   816.0 MiB against 815.6 MiB even though the per-contribution `apad`+`atrim` copies are
   gone (530 → 278 branches), so that peak is not the per-clip padding
   (`/tmp/opencode/task27b/dense-audio.log:62`). DONE.
+
+## TASK_28 — PCM and lossy-source join fidelity measured — DONE
+
+- Outcome: new `scripts/diagnostics/audio_ranges.py` (diagnostic only — no renderer,
+  planner, graph or test contract was touched) measures an audio **range join** on decoded
+  samples in two shapes. `chunk` is today's product path: two range renders of one whole
+  clip joined, which is what the chunk planner cuts (`_processed_clip_audio` opens the
+  input at the clip's own `source_in`, so each chunk re-reads from the clip start).
+  `source-cut` is the join TASK_28b would create: each range gets its own clip cut at the
+  source time the boundary maps to, so each range seeks to its own samples; those are
+  ordinary projects built with the ordinary commands. Fixture is written by the script in
+  pure Python — 48 kHz mono 6 s, 330/660/990 Hz over [0,96000)/[96000,192000)/
+  [192000,288000) plus single-sample impulses at samples 4800, 96000, 144000, 192000,
+  283200 — then transcoded to `pcm_s16le`, `aac` 192k and `ac3` 192k, all three in
+  Matroska so only the codec varies. Join at 12/5 s = output sample 115200, which maps to
+  whole source samples at every rate under test (115200, 120000, 110592), so no row is
+  quantisation-bound. Rates 1, 25/24, 24/25; cases plain and fade (3 s in / 1 s out, so
+  the join falls inside the ramp). Ranges render through `build_plan`/`build_job` with
+  `pcm_f32le`, so the 16-bit chunk grid cannot hide a deviation.
+- Acceptance — "reproducible table for codec/rate cases; positions independently known,
+  sample counts and deviations reported; deviations against existing tolerances, codec and
+  tempo effects separately":
+  - positions independently known: the script checks its own fixture. The master
+    round-trips (288000 samples, all five impulse values 0.5); each codec file decodes
+    with all five impulses at offsets [0, 0, 0, 0, 0] (spread 0 samples). Priming/tail per
+    codec: aac decodes to 288768 (+768 over the written 288000), ac3 to 288000, pcm to
+    288000; the codec's own round trip against the master (context only, it cancels in a
+    join) is rms 3.002e-04 / worst 8.484e-03 for aac and rms 6.411e-04 / worst 7.695e-02
+    for ac3, exact for pcm (`joins-run1.log:10-19`).
+  - the measured table (27 rows: 3 codecs x 3 rates x {chunk plain, chunk fade} plus
+    source-cut plain; columns explained in `joins-run1.log:64`):
+```
+strategy   codec rate   case      plan/samp     worst       rms      dB join+-480 shift   zeros len@start      step at join     tone         vs 0.0
+chunk      pcm  1      plain 288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0      1@0/1@0      2.2e-02/2.2e-02 660/660 exact
+source-cut pcm  1      plain 288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0      1@0/1@0      2.2e-02/2.2e-02 660/660 exact
+chunk      pcm  1      fade  288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0      1@0/1@0      1.7e-02/1.7e-02 660/660 exact
+chunk      pcm  25/24  plain 276480/276480  0.00e+00  0.00e+00    -inf  0.00e+00    +0 33@276447/33@276447 1.8e-02/1.8e-02 660/660 exact
+source-cut pcm  25/24  plain 276480/276480  7.30e-01  1.28e-01    -2.8  2.50e-01    -4 33@276447/66@115135 1.8e-02/2.2e-02 660/660 BELOW TOLERANCE
+chunk      pcm  25/24  fade  276480/276480  0.00e+00  0.00e+00    -inf  0.00e+00    +0 33@276447/33@276447 1.4e-02/1.4e-02 660/660 exact
+chunk      pcm  24/25  plain 300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 98@299902/98@299902 2.0e-02/2.0e-02 660/660 exact
+source-cut pcm  24/25  plain 300000/300000  7.40e-01  2.02e-01     1.2  4.87e-01   +17 98@299902/104@115096 2.0e-02/1.9e-01 660/660 BELOW TOLERANCE
+chunk      pcm  24/25  fade  300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 98@299902/98@299902 1.6e-02/1.6e-02 660/660 exact
+chunk      aac  1      plain 288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 832@287168/832@287168 1.9e-02/1.9e-02 660/660 exact
+source-cut aac  1      plain 288000/288000  5.71e-01  3.80e-02   -13.3  4.72e-02    -1 832@287168/0@0      1.9e-02/5.8e-02 660/660 BELOW TOLERANCE
+chunk      aac  1      fade  288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 832@287168/832@287168 1.5e-02/1.5e-02 660/660 exact
+chunk      aac  25/24  plain 276480/276480  0.00e+00  0.00e+00    -inf  0.00e+00    +0 793@275687/793@275687 2.1e-02/2.1e-02 660/660 exact
+source-cut aac  25/24  plain 276480/276480  7.32e-01  1.77e-01     0.0  2.49e-01    -5 793@275687/65@115135 2.1e-02/1.6e-01 660/660 BELOW TOLERANCE
+chunk      aac  25/24  fade  276480/276480  0.00e+00  0.00e+00    -inf  0.00e+00    +0 793@275687/793@275687 1.7e-02/1.7e-02 660/660 exact
+chunk      aac  24/25  plain 300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1000@299000/1000@299000 1.6e-02/1.6e-02 660/660 exact
+source-cut aac  24/25  plain 300000/300000  6.86e-01  2.62e-01     3.4  4.59e-01   +14 1000@299000/102@115098 1.6e-02/2.5e-01 660/660 BELOW TOLERANCE
+chunk      aac  24/25  fade  300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1000@299000/1000@299000 1.3e-02/1.3e-02 660/660 exact
+chunk      ac3  1      plain 288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1536@286464/1536@286464 1.6e-02/1.6e-02 660/660 exact
+source-cut ac3  1      plain 288000/288000  6.51e-01  1.85e-01     0.4  1.84e-01    +4 1536@286464/0@0      1.6e-02/1.5e-01 660/660 BELOW TOLERANCE
+chunk      ac3  1      fade  288000/288000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1536@286464/1536@286464 1.3e-02/1.3e-02 660/660 exact
+chunk      ac3  25/24  plain 276480/276480  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1544@274936/1544@274936 2.2e-02/2.2e-02 660/660 exact
+source-cut ac3  25/24  plain 276480/276480  4.81e-01  2.43e-02   -17.2  2.50e-01    +1 1544@274936/65@115135 2.2e-02/2.2e-02 660/660 BELOW TOLERANCE
+chunk      ac3  25/24  fade  276480/276480  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1544@274936/1544@274936 1.7e-02/1.7e-02 660/660 exact
+chunk      ac3  24/25  plain 300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1704@298296/1704@298296 1.2e-02/1.2e-02 660/660 exact
+source-cut ac3  24/25  plain 300000/300000  6.49e-01  2.51e-01     3.1  4.99e-01   +49 1704@298296/102@115098 1.2e-02/1.9e-01 660/660 BELOW TOLERANCE
+chunk      ac3  24/25  fade  300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00    +0 1704@298296/1704@298296 9.8e-03/9.8e-03 660/660 exact
+```
+
+  - sample counts: in all 27 rows the joined ranges decode to exactly the plan's sample
+    count (difference 0), well inside the exporter's existing `+2048 samples / -1` rule
+    (`exporter.AUDIO_PADDING_SECONDS`, `validate_output`). No row lost or invented samples.
+  - **PCM joins stay sample-exact, and so does every join the product makes today**: all
+    18 `chunk` rows — 3 codecs x 3 rates x plain and fade — report worst deviation
+    `0.00e+00`, RMS 0, shift +0 and count difference 0. The existing
+    `CHUNK_JOIN_EXACT = 0.0` promise therefore holds for AAC and AC3 sources too, because
+    each chunk re-reads its clip from that clip's own start. The fade/boundary case is
+    exact there as well (9 fade rows, `join+-480` 0.00e+00).
+  - codec effect, isolated at rate 1 where the graph contains no `atempo` stage
+    (source-cut join): pcm `0.000e+00`; aac worst `5.715e-01`, rms `3.801e-02`, alignment
+    shift -1 sample; ac3 worst `6.509e-01`, rms `1.848e-01`, shift +4 samples. So a
+    range-local seek into a lossy stream is not sample-neutral even with no tempo.
+  - tempo-state effect, isolated on a pcm source where there is no codec at all
+    (source-cut join): rate 25/24 worst `7.296e-01`, rms `1.276e-01`, shift -4, 66 samples
+    of exact silence at the join (starts 115135); rate 24/25 worst `7.404e-01`, rms
+    `2.024e-01`, shift +17, 104 silent samples at 115096; against `0.000e+00` for the same
+    pcm source-cut join at rate 1. The step across the join grows from 2.0e-02 (one pass)
+    to 1.9e-01 (joined) at 24/25, i.e. the join clicks.
+  - combined rows and the multipliers against the existing tolerances are printed per row
+    (`joins-run1.log:54-61`): rms is 24320x-261939x the `1e-6` per-sample tolerance and
+    797x-8583x one step of the `pcm_s16le` chunk intermediate; the tone after the join is
+    the expected one in 9/9 source-cut rows, so the content is right and the phase is not.
+  - the fade case cannot be measured for the source-cut shape at all: 9 of 9 cells are
+    refused by `SetFadesCommand` — "Fade durations exceed the clip" — because a fade that
+    straddles a range-local cut does not fit either half (`joins-run1.log:62`).
+  - the table reproduced byte-identically on a second run (`diff` of the table region
+    between `joins-run1.log` and `joins-run2.log` printed nothing).
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/audio_ranges.py --joins` →
+    **exit 0**, 93 lines (`/tmp/opencode/task28/joins-run1.log`): 27 join rows in 27.2 s,
+    11 printed findings (8 red source-cut rows, the 9-cell fade refusal, and the aac/ac3
+    rate-1 offsets). Exit status is the script's measurement-completeness signal only —
+    the red rows are printed as findings, per the task's diagnostic scope; a fixture that
+    does not decode to its written positions, a failed render or a missing FFmpeg would
+    make it exit 1.
+  - second run, same scratch area (fixtures reused) → exit 0, table identical
+    (`/tmp/opencode/task28/joins-run2.log`).
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_render_audio_timing.py::test_a_retimed_clip_across_a_chunk_boundary_stays_within_tolerance`
+    → exit 0, **1 passed in 9.46 s**, no skips (`/tmp/opencode/task28/pytest.log`); that
+    test and `CHUNK_JOIN_EXACT` were not modified.
+  - `.venv/bin/ruff check scripts/diagnostics/audio_ranges.py` → `All checks passed!`,
+    exit 0.
+- Proposed tolerances — **for reviewer decision, applied nowhere in this task**:
+  - No new tolerance is needed for the product's current join: 0.0 held for PCM, AAC and
+    AC3 at rates 1, 25/24 and 24/25, with and without a fade across the boundary. Recommend
+    `CHUNK_JOIN_EXACT = 0.0` stays exactly as it is.
+  - If TASK_28b makes joins range-local, **no sample-level tolerance can be honestly
+    chosen**: the measurements would require a worst-case tolerance of at least 0.740 of
+    full scale and an RMS tolerance of at least 0.262 (8583x one step of the chunk
+    intermediate), which would license almost any output. What did hold is only positional:
+    counts exact (0 difference, inside +2048/-1), alignment shift within 49 samples
+    overall and within 4 samples for a lossy seek at rate 1, expected tone preserved — but
+    with 65-104 samples of digital silence appearing right at the join of a range-local
+    retime. Read as a design signal rather than a threshold: keep the sample-level promise
+    at 0.0 by carrying tempo state (prepared audio) instead of tolerating a deviation.
+- Deferred (observed, not investigated): (1) the single-pass renders end with a run of
+  exactly-zero samples *inside* the plan's own sample count — 832 at sample 287168 for the
+  AAC source at rate 1, 1536 at 286464 for AC3 at rate 1, 33 at 276447 for PCM at 25/24 and
+  98 at 299902 for PCM at 24/25 — identical in the single pass and in the chunk join, so it
+  is not a join effect; the tail sits after `atempo`/`apad` in
+  `render/graph.py::_processed_clip_audio` (`joins-run1.log`, `zeros len@start` column).
+  (2) `ffprobe` reports the AC3 fixture's stream end as 1201/200 s for a file that decodes
+  to 288000 samples (`conservative end True`); the 6 s clip slice was accepted
+  (`joins-run1.log:18`). DONE.
