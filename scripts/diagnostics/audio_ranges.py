@@ -47,6 +47,32 @@ up here), the longest run of exact zeros in each rendering, the largest
 sample-to-sample step across the join (the click a listener would hear), and
 which tone is loudest just after the join (wrong content, not just wrong phase).
 
+What ``--late`` measures (TASK_28a)
+-----------------------------------
+Cost, not fidelity: what one short range at the *start* of a long clip and one at
+its *end* actually make FFmpeg do. The fixture is 120 s of the same synthetic
+signal, transcoded to the same three codecs; both output ranges are 2 s, so the
+question is whether a late preview costs a preview or costs a pass over the whole
+clip. Today's graph opens each clip at its own ``source_in``
+(``render/graph.py::_processed_clip_audio``) and cuts the render range out at the
+*end* of the chain, so the question the counters answer is how much material
+before a 2 s range the child still has to read and process, and what a sequence of
+such ranges pays for it.
+
+A command's ``-ss``/``-t`` and its ``atrim`` bounds are *bounds*: they say what
+was asked for, not what was decoded. Two counts of what actually happened come
+from inserting ``ashowinfo`` — a pass-through filter that logs one line per audio
+frame — into the chain ``build_job`` produced: samples that entered the graph, and
+samples that reached the chain's final range cut. Everything else in the command
+is untouched, so the counts belong to the product's own work.
+
+Repeated work is measured as the product does it: the identical late command run
+again (separate children, nothing carried between them), and a sequence of
+adjacent short ranges over the late area, which is what a chunked export or a
+sequence of preview ranges becomes. A bare decode of the same material at the
+product's bounds and at range-local bounds prices the codec layer alone; it
+implements nothing.
+
 Existing tolerances, quoted rather than invented
 ------------------------------------------------
 * ``CHUNK_JOIN_EXACT = 0.0`` — the chunk-boundary tolerance asserted by
@@ -74,10 +100,12 @@ that does not decode to the positions it was written at, a render that failed).
 Usage
 -----
     PYTHONPATH=src python scripts/diagnostics/audio_ranges.py --joins
+    PYTHONPATH=src python scripts/diagnostics/audio_ranges.py --late
 
-``--joins`` runs the join table; without it only the fixture self-check runs.
-The scratch area (fixture files and rendered ranges) is outside the repository
-and is reused between runs; ``VIDEO_EDITOR_AUDIO_RANGES_DIR`` moves it.
+``--joins`` runs the join table and ``--late`` the cost table; without either only
+the fixture self-check runs. The scratch area (fixture files and rendered ranges)
+is outside the repository and is reused between runs;
+``VIDEO_EDITOR_AUDIO_RANGES_DIR`` moves it.
 """
 
 from __future__ import annotations
@@ -87,6 +115,7 @@ import array
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -102,7 +131,12 @@ from video_editor.core.model import OutputSettings, Project, StreamSource, Track
 from video_editor.diagnostics import check_media_tools
 from video_editor.media.ffprobe import probe_file
 from video_editor.render.exporter import AUDIO_PADDING_SECONDS
-from video_editor.render.graph import LOSSLESS_INTERMEDIATE, build_job
+from video_editor.render.graph import (
+    AUDIO_READ_OVERREAD,
+    LOSSLESS_INTERMEDIATE,
+    build_job,
+    decimal,
+)
 from video_editor.render.plan import build_plan
 
 # --------------------------------------------------------------------- settings
@@ -711,21 +745,611 @@ def limits_lines() -> list[str]:
     ]
 
 
+# ------------------------------------------------------------------- late work
+
+#: The long fixture for the cost question: long enough for "where in the clip is
+#: this range?" to be a real difference, short enough to stay a synthetic fixture
+#: (the task asks for short *outputs*, not a full-film encode).
+LATE_SECONDS = 120
+#: both measured ranges are preview-sized, which is the case that has to stay cheap
+LATE_RANGE = F(2)
+#: the seek axis: a clip that starts this far into the source, measured at rate 1
+#: so the graph has no atempo stage and any codec difference is the read alone
+LATE_CLIP_IN = F(90)
+#: how often the identical late command is run again, back to back
+LATE_REPEATS = 3
+#: how many adjacent short ranges make up the late chunk sequence
+LATE_CHUNKS = 4
+
+#: the observation points inserted into the real audio chain, in graph order
+PROBE_POINTS = ("graph in", "at cut")
+#: one logged frame of ``ashowinfo``, a filter that passes audio through untouched
+ASHOWINFO = re.compile(
+    r"\[Parsed_ashowinfo_(\d+) @[^]]*\] n:\d+ \S+ pts_time:(\S+).*nb_samples:(\d+)"
+)
+#: an audio chain in a built graph begins with its own input label
+AUDIO_INPUT = re.compile(r"^\[\d+:a:\d+\]")
+
+
+@dataclass(frozen=True)
+class Extent:
+    """What passed one point of a real filter graph, counted by FFmpeg itself.
+
+    ``samples`` sums the ``nb_samples`` of every logged frame and ``span_seconds``
+    is where those frames sit on the graph's own time axis, so where a read
+    stopped is observed, not inferred from the command's ``-t``.
+    """
+
+    frames: int
+    samples: int
+    first_pts: float
+    last_pts: float
+    last_frame: int
+
+    @property
+    def span_seconds(self) -> float:
+        return self.last_pts + self.last_frame / SAMPLE_RATE - self.first_pts
+
+
+@dataclass
+class LateRow:
+    """One short range: the bounds the plan asked for, and the work that happened."""
+
+    kind: str
+    codec: str
+    rate: F
+    seek: F
+    read: F | None
+    #: text of the first and last ``atrim=start_sample=…`` in the chain: the
+    #: input-side bound and the range cut, as sample counts, not filter text
+    cap: str
+    cut: str
+    plan_samples: int
+    produced: int
+    graph_in: int
+    at_cut: int
+    read_seconds: float
+    seconds: float
+
+
+def slug(rate: F) -> str:
+    """A rate as a file-name-safe string: ``25/24`` would open a directory."""
+    return f"{rate.numerator}_{rate.denominator}"
+
+
+def write_long_master(path: Path, seconds: int = LATE_SECONDS) -> int:
+    """The long fixture, written in 2 s blocks so no giant list is held.
+
+    Same signal idea as the 6 s fixture — alternating tones so the content at any
+    position is identifiable, plus single-sample impulses — and every position is
+    arithmetic, so "this file decodes to N samples" is checkable against what was
+    written rather than taken on trust.
+    """
+    total = SAMPLE_RATE * seconds
+    marks = frozenset(range(3 * SAMPLE_RATE, total, 6 * SAMPLE_RATE))
+    cycle = tuple(frequency for _start, _end, frequency in SECTIONS)
+    block_samples = 2 * SAMPLE_RATE
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        written = 0
+        while written < total:
+            stop = min(written + block_samples, total)
+            frequency = cycle[(written // block_samples) % len(cycle)]
+            step = 2 * math.pi * frequency / SAMPLE_RATE
+            block = array.array("h")
+            for index in range(written, stop):
+                value = TONE_AMPLITUDE * math.sin(step * (index % block_samples))
+                if index in marks:
+                    value += IMPULSE_AMPLITUDE
+                block.append(round(value * 32767))
+            handle.writeframes(block.tobytes())
+            written = stop
+    return total
+
+
+def long_master_complete(path: Path) -> bool:
+    """Is the cached long fixture the whole signal, or an interrupted write?"""
+    if not path.is_file():
+        return False
+    try:
+        with wave.open(str(path)) as handle:
+            return (handle.getnframes() == SAMPLE_RATE * LATE_SECONDS
+                    and handle.getframerate() == SAMPLE_RATE
+                    and handle.getnchannels() == 1)
+    except (wave.Error, EOFError):
+        return False
+
+
+def build_long_inputs(directory: Path, report: Report) -> list[tuple[str, Path]]:
+    """The long master plus one Matroska file per input codec."""
+    master = directory / "long_master.wav"
+    if not long_master_complete(master):
+        write_long_master(master)
+    built: list[tuple[str, Path]] = []
+    for name, codec, extra in CODECS:
+        path = directory / f"long_{name}.mkv"
+        if not path.is_file() and not run_ffmpeg(
+                ["-i", str(master), "-vn", "-c:a", codec, *extra, str(path)],
+                report, f"generate the long {name} fixture"):
+            continue
+        built.append((name, path))
+    return built
+
+
+def audio_chain(args: list[str]) -> tuple[str, list[str], str] | None:
+    """A built command's audio input label, its chain, and its output label."""
+    graph = args[args.index("-filter_complex") + 1]
+    for part in graph.split(";"):
+        found = AUDIO_INPUT.match(part)
+        if found is None:
+            continue
+        head, marker, tail = part.rpartition("[")
+        if not marker or not tail.endswith("]"):
+            return None
+        label = part[:found.end()]
+        body = head[len(label):]
+        return label, body.split(",") if body else [], f"[{tail}"
+    return None
+
+
+def probe_command(args: list[str]) -> tuple[list[str] | None, str]:
+    """The same command, with a pass-through counter at each observation point.
+
+    Exactly two things change: ``-loglevel`` is raised so the counters are
+    audible, and ``ashowinfo`` — which logs one line per audio frame and forwards
+    the frames unchanged — is inserted into the chain the product graph built.
+    The seek, the ``-t`` read bound, every ``atrim`` and every tempo stage are
+    left exactly as ``build_job`` wrote them, so what the counters report is the
+    work the product command actually did.
+    """
+    chain = audio_chain(args)
+    if chain is None:
+        return None, "no audio input chain was found in the graph"
+    label, pieces, tail = chain
+    if not pieces:
+        return None, "the audio chain has no filters to observe"
+    cut = max((index for index, piece in enumerate(pieces)
+               if piece.startswith("atrim=start_sample=")), default=None)
+    if cut is None:
+        return None, "the audio chain has no range cut to observe before"
+    probe = list(args)
+    probe[probe.index("-loglevel") + 1] = "info"
+    at = probe.index("-filter_complex")
+    parts = probe[at + 1].split(";")
+    inner = list(pieces)
+    inner.insert(cut, "ashowinfo")
+    inner.insert(0, "ashowinfo")
+    for index, part in enumerate(parts):
+        if AUDIO_INPUT.match(part):
+            parts[index] = f"{label}{','.join(inner)}{tail}"
+            break
+    probe[at + 1] = ";".join(parts)
+    return probe, ""
+
+
+def observe(command: list[str], report: Report, why: str,
+            points: list[str] | None = None) -> list[Extent]:
+    """Run one probe command and return the extent at each observation point.
+
+    ``ashowinfo`` logs under the instance it belongs to (``Parsed_ashowinfo_0``,
+    ``_1``, …), created in chain order, so bucket *k* is the *k*-th point named in
+    ``points``; the counts themselves are checked below against what came out of
+    the render, and a missing bucket is reported as an extent that could not be
+    observed.
+    """
+    where = points or list(PROBE_POINTS)
+    proc = subprocess.run(command, capture_output=True, timeout=1800, check=False)
+    if proc.returncode != 0:
+        report.check(False, f"probe {why}",
+                     f"ffmpeg exited {proc.returncode}: "
+                     f"{proc.stderr.decode(errors='replace').strip()[-300:]}")
+        return []
+    seen: dict[int, list[tuple[float, int]]] = {}
+    for line in proc.stderr.decode(errors="replace").splitlines():
+        found = ASHOWINFO.search(line)
+        if found is None:
+            continue
+        instance, pts, samples = found.groups()
+        try:
+            seen.setdefault(int(instance), []).append((float(pts), int(samples)))
+        except ValueError:
+            continue
+    extents: list[Extent] = []
+    for instance in sorted(seen):
+        rows = seen[instance]
+        extents.append(Extent(frames=len(rows), samples=sum(row[1] for row in rows),
+                              first_pts=rows[0][0], last_pts=rows[-1][0],
+                              last_frame=rows[-1][1]))
+    if len(extents) < len(where):
+        missing = where[len(extents):]
+        report.check(False, f"observe {why}",
+                     f"only {len(extents)} of {len(where)} points logged audio; "
+                     f"no extent can be reported for {', '.join(missing)}")
+    return extents
+
+
+def late_project(source: StreamSource, clip_in: F, clip_out: F, rate: F) -> Project:
+    """One audio track with one clip over ``[clip_in, clip_out)`` of the source."""
+    project = Project(output=OutputSettings(64, 64, F(25), SAMPLE_RATE, "mono"))
+    project = RegisterSourceCommand(source).apply(project)
+    project = project.with_tracks((Track("a", TrackKind.AUDIO, "A1"),))
+    return AddClipCommand(
+        source.asset_id, source.stream_index, "a", ZERO, source_in=clip_in,
+        source_out=clip_out, rate=rate, clip_id="a",
+    ).apply(project)
+
+
+def measure_range(project: Project, media: Path, destination: Path, kind: str, codec: str,
+                  rate: F, start: F, stop: F, report: Report,
+                  commands: list[tuple[str, list[str]]]) -> LateRow | None:
+    """One short range: the product command, its wall clock, and its two extents."""
+    plan = build_plan(project, start, stop)
+    sources = {(item.asset_id, item.stream_index): item for item in project.sources}
+    job = build_job(plan, {"src": media}, sources, destination, "ffmpeg",
+                    preset=MEASURE_PRESET)
+    commands.append((f"{kind} {codec} {rate}", job.args))
+    began = time.perf_counter()
+    proc = subprocess.run(job.args, capture_output=True, timeout=1800, check=False)
+    seconds = time.perf_counter() - began
+    if proc.returncode != 0:
+        report.check(False, f"render the {kind} {codec} {rate} range",
+                     f"ffmpeg exited {proc.returncode}: "
+                     f"{proc.stderr.decode(errors='replace').strip()[-300:]}")
+        return None
+    try:
+        produced = len(decode_samples(destination))
+    except RuntimeError as exc:
+        report.check(False, f"decode the {kind} {codec} {rate} range output", str(exc))
+        return None
+    row = LateRow(kind=kind, codec=codec, rate=rate, seek=F(job.args[job.args.index("-ss") + 1]),
+                  read=F(job.args[job.args.index("-t") + 1]) if "-t" in job.args else None,
+                  cap="-", cut="-", plan_samples=plan.total_samples, produced=produced,
+                  graph_in=-1, at_cut=-1, read_seconds=float("nan"), seconds=seconds)
+    chain = audio_chain(job.args)
+    if chain is not None:
+        trims = [piece for piece in chain[1] if piece.startswith("atrim=start_sample=")]
+        if trims:
+            row.cap = trims[0].partition("end_sample=")[2]
+            head, _, tail = trims[-1].removeprefix("atrim=start_sample=").partition(
+                ":end_sample=")
+            row.cut = f"{head}:{tail}"
+    probe, why = probe_command(job.args)
+    if probe is None:
+        report.check(False, f"probe the {kind} {codec} {rate} range", why)
+        return row
+    extents = observe(probe, report, f"{kind} {codec} {rate}")
+    if len(extents) >= 1:
+        row.graph_in = extents[0].samples
+        row.read_seconds = extents[0].span_seconds
+    if len(extents) >= 2:
+        row.at_cut = extents[1].samples
+    if row.at_cut >= 0 and row.at_cut < produced:
+        report.finding(f"{kind} {codec} {rate}: only {row.at_cut} samples were observed "
+                       f"upstream of the range cut but {produced} came out of the render, "
+                       "so an observation point is not where it was put")
+    return row
+
+
+def read_reference(codec: str, media: Path, position: int, shapes: list[tuple[str, F, F]],
+                   report: Report, commands: list[tuple[str, list[str]]]) -> None:
+    """What reading *this much* of this file costs, with no composition in the way.
+
+    Only the input bounds and one pass-through counter are involved: this prices
+    the codec layer alone, so the same material can be read at the bounds the
+    product asks for and at range-local bounds. It is not a product path — see
+    ``limit_lines`` for what that would cost in fidelity.
+    """
+    for label, seek, read in shapes:
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "info", "-nostdin",
+                   "-ss", decimal(seek), "-t", decimal(read), "-i", str(media),
+                   "-filter_complex", f"[0:a:{position}]ashowinfo[a]", "-map", "[a]",
+                   "-vn", "-f", "null", "-"]
+        commands.append((f"read {label} {codec}", command))
+        began = time.perf_counter()
+        extents = observe(command, report, f"read {label} {codec}", ["decoded"])
+        seconds = time.perf_counter() - began
+        if not extents:
+            continue
+        report.line(f"  {codec:<4} {label:<16} -ss {decimal(seek)} -t {decimal(read)}: "
+                    f"decoded {extents[0].samples} samples over "
+                    f"{extents[0].span_seconds:.3f} s of the stream in {seconds:.3f} s")
+
+
+def late_tables(rows: list[LateRow], report: Report) -> None:
+    report.line(f"{'kind':<14} {'codec':<4} {'rate':<6} {'-ss':>9} {'-t':>9} "
+                f"{'cap end':>9} {'cut start:end':>19} {'plan samp':>9} {'out samp':>8} "
+                f"{'graph in':>9} {'at cut':>9} {'read s':>7} {'wall s':>7}")
+    for row in rows:
+        report.line(f"{row.kind:<14} {row.codec:<4} {row.rate!s:<6} "
+                    f"{float(row.seek):>9.3f} "
+                    f"{float(row.read) if row.read is not None else float('nan'):>9.3f} "
+                    f"{row.cap:>9} {row.cut:>19} "
+                    f"{row.plan_samples:>9} {row.produced:>8} {row.graph_in:>9} "
+                    f"{row.at_cut:>9} {row.read_seconds:>7.3f} {row.seconds:>7.3f}")
+
+
+LATE_HEADER_NOTES = (
+    "columns: -ss/-t = the input bounds the product command asks for, and cap end / cut "
+    "start:end = the sample bounds inside the chain: all four are bounds, not "
+    "measurements; they say what was asked for, not what was decoded. plan samp = the "
+    "plan's samples for the range; out samp = samples decoded out of the rendered range; "
+    "graph in = samples the decoder delivered into the graph, counted by a pass-through "
+    "counter at the chain input; at cut = samples that reached the chain's final range "
+    "cut, i.e. what the resample/tempo stages processed, including any silence ``apad`` "
+    "invented; read s = span of those decoded frames on the graph's own time axis; wall "
+    "s = the unprefixed render's wall clock."
+)
+
+
+def late_attribution(rows: list[LateRow], report: Report) -> None:
+    """Where the work comes from, stated one factor at a time."""
+    by_key = {(row.kind, row.codec, row.rate): row for row in rows}
+
+    report.line("attribution - the same clip and the same input bounds with the range "
+                "moved: what the chain reads and processes is set by where the range cut "
+                "sits, not by how long the range is:")
+    for codec in [name for name, _codec, _extra in CODECS]:
+        for rate in RATES:
+            early = by_key.get(("whole early", codec, rate))
+            late = by_key.get(("whole late", codec, rate))
+            if early is None or late is None:
+                report.check(False, f"early/late pair {codec} {rate}", "row not measured")
+                continue
+            report.line(f"  {codec:<4} rate {rate!s:<6} early range: {early.graph_in} "
+                        f"samples in, {early.at_cut} processed, {early.seconds:.3f} s; "
+                        f"late range: {late.graph_in} in, {late.at_cut} processed, "
+                        f"{late.seconds:.3f} s; identical input bounds "
+                        f"(-ss {decimal(early.seek)} -t {decimal(early.read or ZERO)}) in "
+                        f"both commands: "
+                        f"{early.seek == late.seek and early.read == late.read}")
+
+    report.line()
+    report.line("attribution - wasted work per short range (processed upstream of the "
+                "range cut, then thrown away by it):")
+    for row in rows:
+        if row.at_cut < 0 or row.graph_in < 0:
+            continue
+        wasted = row.at_cut - row.produced
+        report.line(f"  {row.kind:<14} {row.codec:<4} rate {row.rate!s:<6}: "
+                    f"{row.at_cut} samples processed to produce {row.produced}, "
+                    f"{wasted} discarded after processing "
+                    f"({(wasted / row.at_cut * 100) if row.at_cut else 0:.1f}% of the "
+                    f"processed audio; decoded extent {row.graph_in} samples = "
+                    f"{row.read_seconds:.3f} s of the stream)")
+
+    report.line()
+    report.line("attribution - codec read, isolated at rate 1 with no atempo stage in "
+                "the graph (same bounds, same range, only the codec differs):")
+    baseline = by_key.get(("whole late", "pcm", F(1)))
+    for codec, _codec_name, _extra in CODECS:
+        row = by_key.get(("whole late", codec, F(1)))
+        if row is None:
+            report.check(False, f"read effect {codec}", "row not measured")
+            continue
+        report.line(f"  {codec:<4}: {row.graph_in} samples in {row.read_seconds:.3f} s of "
+                    f"stream, {row.seconds:.3f} s wall; against pcm at the same bounds "
+                    f"{(row.seconds - baseline.seconds) if baseline else float('nan'):+.3f} s")
+
+    report.line()
+    report.line("attribution - tempo state, isolated on the pcm source where there is no "
+                "codec read to confuse it with (same clip, same late range):")
+    identity = by_key.get(("whole late", "pcm", F(1)))
+    for rate in RATES[1:]:
+        row = by_key.get(("whole late", "pcm", rate))
+        if row is None or identity is None:
+            report.check(False, f"tempo effect {rate}", "row not measured")
+            continue
+        report.line(f"  rate {rate!s:<6}: decoded {row.graph_in} samples (rate 1 decoded "
+                    f"{identity.graph_in}), {row.at_cut} processed through the tempo stages, "
+                    f"{row.seconds:.3f} s wall against {identity.seconds:.3f} s at rate 1")
+
+    report.line()
+    report.line("attribution - a clip that starts late in the source (input seek is late, "
+                "rate 1, no tempo stage):")
+    for codec, _codec_name, _extra in CODECS:
+        start = by_key.get(("clip@90 early", codec, F(1)))
+        late = by_key.get(("clip@90 late", codec, F(1)))
+        if start is None or late is None:
+            report.check(False, f"seek pair {codec}", "rows not measured")
+            continue
+        slice_samples = int((LATE_SECONDS - LATE_CLIP_IN) * SAMPLE_RATE)
+        report.line(f"  {codec:<4}: clip [{decimal(LATE_CLIP_IN)}, "
+                    f"{LATE_SECONDS}) s, -ss {start.seek}: early range decoded "
+                    f"{start.graph_in} samples in {start.read_seconds:.3f} s "
+                    f"({start.seconds:.3f} s wall), late range decoded {late.graph_in} "
+                    f"samples in {late.read_seconds:.3f} s ({late.seconds:.3f} s wall); "
+                    f"the clip's own slice is {slice_samples} samples, so the read over "
+                    f"it is {max(0, late.graph_in - slice_samples)} samples and the part "
+                    f"the input seek discarded is not observable from the graph at all")
+
+
+def late_limits(report: Report) -> None:
+    for line in [
+        "what this is not:",
+        "  not a measurement of what an input seek decoded and threw away: the counter "
+        "sits downstream of the seek, so frames FFmpeg discarded to land on ``-ss`` are "
+        "invisible here and only the ``-ss`` value itself is known; that is why the read "
+        "reference below prices whole-file and range-local reads separately",
+        "  not a measurement of the tempo stage's internal work: what is counted is the "
+        "audio that reaches the range cut, so an atempo stage's own windowing cost shows "
+        "up as wall time, not as a sample count",
+        "  not a measurement of bytes read or of decoder CPU per frame: no per-process IO "
+        "sampling is done here, so a codec's seek granularity is only visible through the "
+        "samples that came out and the wall clock",
+        "  not the product's own repeated work, only its shape: the exporter chunks a "
+        "plan only past MAX_ITEMS_PER_GRAPH and the preview cache keys on the range, so "
+        "each chunk and each new preview range is a separate FFmpeg child; the chunk "
+        "sequence below reproduces that by running separate children, it does not run the "
+        "exporter or the preview cache",
+        "  the read reference is a bare decode with the same input bounds and no "
+        "composition, no resample, no tempo and no encode: it prices the codec layer "
+        "alone and implements nothing",
+        "  one audio track, one clip, 64x64/25 black picture, mono, 48 kHz in and out, "
+        f"{LATE_SECONDS} s of synthetic source: no film, no picture stream, no "
+        "multi-track mix",
+    ]:
+        report.line(line)
+
+
+def measure_late(root: Path, report: Report) -> int:
+    """The early/late/repeated cost of today's whole-clip audio build."""
+    directory = root / "late"
+    directory.mkdir(exist_ok=True)
+    renders = directory / "renders"
+    renders.mkdir(exist_ok=True)
+    built = build_long_inputs(directory, report)
+    if not built:
+        report.check(False, "build the long input fixtures", "no codec file was produced")
+        return 0
+    report.line(f"long fixture  {SAMPLE_RATE} Hz mono, {LATE_SECONDS} s: 2 s tones cycling "
+                f"{', '.join(str(frequency) for _s, _e, frequency in SECTIONS)} Hz, one "
+                "impulse every 6 s from 3 s; ranges are "
+                f"{decimal(LATE_RANGE)} s at the start and at the end of the clip")
+    commands: list[tuple[str, list[str]]] = []
+    rows: list[LateRow] = []
+    positions: dict[str, int] = {}
+    for codec, media in built:
+        source = audio_source(media, report)
+        if source is None:
+            continue
+        positions[codec] = source.stream_position
+        clip_end = source.origin + LATE_SECONDS
+        for rate in RATES:
+            project = late_project(source, source.origin, clip_end, rate)
+            full = build_plan(project).output_end
+            for kind, (start, stop) in (("whole early", (ZERO, LATE_RANGE)),
+                                        ("whole late", (full - LATE_RANGE, full))):
+                row = measure_range(project, media,
+                                    renders / f"{kind}_{codec}_{slug(rate)}.mkv",
+                                    kind, codec, rate, start, stop, report, commands)
+                if row is not None:
+                    rows.append(row)
+        # the seek axis, deliberately at rate 1: no atempo stage, so a difference
+        # between codecs here can only be the codec's own read
+        clip = late_project(source, source.origin + LATE_CLIP_IN, clip_end, F(1))
+        full = build_plan(clip).output_end
+        for kind, (start, stop) in (("clip@90 early", (ZERO, LATE_RANGE)),
+                                    ("clip@90 late", (full - LATE_RANGE, full))):
+            row = measure_range(clip, media, renders / f"{kind}_{codec}.mkv", kind, codec,
+                                F(1), start, stop, report, commands)
+            if row is not None:
+                rows.append(row)
+
+    report.line("\n== repeated work: the same late command again, and a late chunk sequence")
+    pcm = next(((codec, media) for codec, media in built if codec == "pcm"), None)
+    if pcm is None:
+        report.check(False, "the pcm long fixture", "needed to separate read from tempo")
+        return len(rows)
+    codec, media = pcm
+    source = audio_source(media, report)
+    if source is None:
+        return len(rows)
+    project = late_project(source, source.origin, source.origin + LATE_SECONDS, F(1))
+    full = build_plan(project).output_end
+    start, stop = full - LATE_RANGE, full
+    plan = build_plan(project, start, stop)
+    sources = {(item.asset_id, item.stream_index): item for item in project.sources}
+    job = build_job(plan, {"src": media}, sources, renders / "repeat.mkv", "ffmpeg",
+                    preset=MEASURE_PRESET)
+    times: list[float] = []
+    for _ in range(LATE_REPEATS):
+        began = time.perf_counter()
+        proc = subprocess.run(job.args, capture_output=True, timeout=1800, check=False)
+        seconds = time.perf_counter() - began
+        if proc.returncode != 0:
+            report.check(False, "re-render the late range",
+                         f"ffmpeg exited {proc.returncode}: "
+                         f"{proc.stderr.decode(errors='replace').strip()[-300:]}")
+            break
+        times.append(seconds)
+    report.line(f"  the identical late command (same argv, {decimal(LATE_RANGE)} s out of a "
+                f"{LATE_SECONDS} s clip) run {len(times)} times in a row: "
+                f"{', '.join(f'{value:.3f} s' for value in times)}; nothing in this path "
+                "carries decoded or processed audio from one child to the next")
+
+    edge = full - LATE_RANGE * LATE_CHUNKS
+    span = measure_range(project, media, renders / "span.mkv", "span pass", codec, F(1),
+                         edge, full, report, commands)
+    if span is not None:
+        rows.append(span)
+    chunks: list[LateRow] = []
+    for index in range(LATE_CHUNKS):
+        piece_start = edge + LATE_RANGE * index
+        row = measure_range(project, media, renders / f"chunk{index}.mkv",
+                            f"chunk {index}", codec, F(1), piece_start,
+                            piece_start + LATE_RANGE, report, commands)
+        if row is not None:
+            chunks.append(row)
+    rows.extend(chunks)
+    if chunks and span is not None:
+        processed = sum(row.at_cut for row in chunks)
+        decoded = sum(row.graph_in for row in chunks)
+        report.line(f"  {len(chunks)} adjacent {decimal(LATE_RANGE)} s ranges covering "
+                    f"[{decimal(edge)}, {decimal(full)}) rendered as separate children: "
+                    f"{processed} samples processed and {decoded} decoded in total for "
+                    f"{sum(row.produced for row in chunks)} samples of output, against "
+                    f"{span.at_cut} processed and {span.graph_in} decoded for one pass over "
+                    f"the same [{decimal(edge)}, {decimal(full)}) range")
+        for row in chunks:
+            report.line(f"    {row.kind}: -ss {decimal(row.seek)} "
+                        f"-t {decimal(row.read) if row.read is not None else '-'}, "
+                        f"{row.graph_in} decoded, {row.at_cut} processed, "
+                        f"{row.produced} produced, {row.seconds:.3f} s")
+
+    report.line("\n== read reference: the same material at the bounds the product asks "
+                "for, and at range-local bounds (codec layer only, nothing implemented)")
+    for codec_name, media in built:
+        if codec_name not in positions:
+            continue
+        read_reference(codec_name, media, positions[codec_name], [
+            (f"whole clip ({LATE_SECONDS} s)", ZERO, LATE_SECONDS + AUDIO_READ_OVERREAD),
+            (f"clip head, {decimal(LATE_RANGE)} s", ZERO, LATE_RANGE + AUDIO_READ_OVERREAD),
+            (f"range-local, {decimal(LATE_RANGE)} s", LATE_SECONDS - LATE_RANGE,
+             LATE_RANGE + AUDIO_READ_OVERREAD),
+        ], report, commands)
+
+    report.line()
+    late_tables(rows, report)
+    report.line()
+    report.line(LATE_HEADER_NOTES)
+    report.line()
+    late_attribution(rows, report)
+    report.line()
+    late_limits(report)
+    report.line()
+    report.line("commands actually run (the probe variants differ only in -loglevel and "
+                "the inserted pass-through counters):")
+    seen: set[str] = set()
+    for kind, command in commands:
+        text = " ".join(command)
+        if text in seen:
+            continue
+        seen.add(text)
+        report.line(f"  {kind}\n    {text}")
+    return len(rows)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "TASK_28 audio join fidelity: single pass against joined ranges, at rates "
-            "1, 25/24 and 24/25, for PCM, AAC and AC3 sources (measurement only)"
+            "TASK_28 audio join fidelity (one pass against joined ranges) and TASK_28a "
+            "late-range cost (what a short range actually decodes and processes), at "
+            "rates 1, 25/24 and 24/25, for PCM, AAC and AC3 sources (measurement only)"
         )
     )
     parser.add_argument("--joins", action="store_true",
                         help="run the join-fidelity table (the fixture self-check always runs)")
+    parser.add_argument("--late", action="store_true",
+                        help="run the early/late/repeated cost table on the long fixture")
     parser.add_argument("--keep", action="store_true",
                         help="leave the rendered range files in the scratch area")
     args = parser.parse_args(argv)
 
     report = Report()
-    report.line("TASK_28 audio range join fidelity - measured values, no new tolerance")
+    report.line("TASK_28 audio join fidelity / TASK_28a late-range cost - measured "
+                "values, no new tolerance")
     report.line(f"command       PYTHONPATH={os.environ.get('PYTHONPATH', '<unset>')} "
                 f"{sys.executable} {' '.join(sys.argv)}")
     report.line(f"settings      {SAMPLE_RATE} Hz mono, 6 s fixture, join at {SPLIT} s "
@@ -768,65 +1392,80 @@ def main(argv: list[str] | None = None) -> int:
     for codec, path in built:
         fixture_lines(codec, path, audio_source(path, report), reference, report)
 
-    if not args.joins:
-        report.line("\n(--joins not given: the join table was not run)")
+    if not (args.joins or args.late):
+        report.line("\n(neither --joins nor --late: the join and cost tables were not run)")
         return 1 if report.failures else 0
 
-    rows: list[Row] = []
-    renders = root / "ranges"
-    renders.mkdir(exist_ok=True)
-    report.line("\n== joins: one range render of the whole range against two range "
-                "renders joined, decoded sample for sample")
-    began = time.perf_counter()
-    for codec, path in built:
-        source = audio_source(path, report)
-        if source is None:
-            continue
-        for rate in RATES:
-            for fades in (False, True):
-                rows.extend(measure_case(codec, path, source, rate, fades, renders, report))
-    report.line(f"\n{len(rows)} join measurements in {time.perf_counter() - began:.1f} s")
-    if not rows:
-        report.check(False, "measure any join", "no row was produced")
-        return 1
+    joins = 0
+    if args.joins:
+        rows: list[Row] = []
+        renders = root / "ranges"
+        renders.mkdir(exist_ok=True)
+        report.line("\n== joins: one range render of the whole range against two range "
+                    "renders joined, decoded sample for sample")
+        began = time.perf_counter()
+        for codec, path in built:
+            source = audio_source(path, report)
+            if source is None:
+                continue
+            for rate in RATES:
+                for fades in (False, True):
+                    rows.extend(measure_case(codec, path, source, rate, fades, renders,
+                                             report))
+        report.line(f"\n{len(rows)} join measurements in {time.perf_counter() - began:.1f} s")
+        if not rows:
+            report.check(False, "measure any join", "no row was produced")
+            return 1
+        joins = len(rows)
 
-    report.line()
-    print_table(rows, report)
-    for text, count in sorted(report.refusals.items()):
-        report.finding(f"{text} - observed in {count} cell(s) of the table, so that cell "
-                       "has no joined-range measurement to report")
-    report.line()
-    report.line("columns: plan/samp = the plan's samples for the whole range and the "
-                "samples decoded out of the joined ranges; worst/rms = sample deviation "
-                "from the single pass over the whole overlap, dB against the signal's own "
-                f"rms; join+-480 = worst deviation within 480 samples of the join; shift = "
-                f"the integer sample shift (up to +-{MAX_ALIGN_SHIFT}) at which the joined "
-                "output best lines up with the single pass, so a seek offset shows up "
-                "here - with the sample counts equal, a nonzero shift means the samples "
-                "are not in the same place, not that samples were lost, and a lost or "
-                "invented run would show in plan/samp first; zeros len@start = longest "
-                "run of exactly-zero samples and where it starts, single pass / joined "
-                "(a codec's priming silence sits at 0, an invented silence in the middle "
-                "would lengthen the second number); step at join = largest sample-to-"
-                "sample step across the join sample, single/joined, which is what a "
-                "discontinuity clicks as; tone = the loudest tone in the 0.1 s after the "
-                "join, single/joined.")
-    report.line(f"reference tolerances, all pre-existing: chunk-boundary "
-                f"{CHUNK_JOIN_EXACT} (tests/test_render_audio_timing.py), per-sample fade "
-                f"{FADE_SAMPLE_TOLERANCE}, exporter sample count +{PADDING_SAMPLES}/-1 "
-                f"(render/exporter.py), pcm_s16le intermediate step "
-                f"{INTERMEDIATE_STEP:.2e}")
-    report.line()
-    attribute(rows, report)
-    report.line()
-    for line in limits_lines():
-        report.line(line)
+        report.line()
+        print_table(rows, report)
+        for text, count in sorted(report.refusals.items()):
+            report.finding(f"{text} - observed in {count} cell(s) of the table, so that "
+                           "cell has no joined-range measurement to report")
+        report.line()
+        report.line("columns: plan/samp = the plan's samples for the whole range and the "
+                    "samples decoded out of the joined ranges; worst/rms = sample deviation "
+                    "from the single pass over the whole overlap, dB against the signal's own "
+                    f"rms; join+-480 = worst deviation within 480 samples of the join; shift = "
+                    f"the integer sample shift (up to +-{MAX_ALIGN_SHIFT}) at which the joined "
+                    "output best lines up with the single pass, so a seek offset shows up "
+                    "here - with the sample counts equal, a nonzero shift means the samples "
+                    "are not in the same place, not that samples were lost, and a lost or "
+                    "invented run would show in plan/samp first; zeros len@start = longest "
+                    "run of exactly-zero samples and where it starts, single pass / joined "
+                    "(a codec's priming silence sits at 0, an invented silence in the middle "
+                    "would lengthen the second number); step at join = largest sample-to-"
+                    "sample step across the join sample, single/joined, which is what a "
+                    "discontinuity clicks as; tone = the loudest tone in the 0.1 s after the "
+                    "join, single/joined.")
+        report.line(f"reference tolerances, all pre-existing: chunk-boundary "
+                    f"{CHUNK_JOIN_EXACT} (tests/test_render_audio_timing.py), per-sample fade "
+                    f"{FADE_SAMPLE_TOLERANCE}, exporter sample count +{PADDING_SAMPLES}/-1 "
+                    f"(render/exporter.py), pcm_s16le intermediate step "
+                    f"{INTERMEDIATE_STEP:.2e}")
+        report.line()
+        attribute(rows, report)
+        report.line()
+        for line in limits_lines():
+            report.line(line)
+
+    late = 0
+    if args.late:
+        report.line("\n== late work: what one short range at the start and at the end of a "
+                    "long clip actually decodes and processes")
+        began = time.perf_counter()
+        late = measure_late(root, report)
+        report.line(f"\n{late} late measurements in {time.perf_counter() - began:.1f} s")
+
     if not args.keep:
-        for path in renders.glob("*.mkv"):
-            path.unlink(missing_ok=True)
-    report.line(f"\nMEASURED: {len(rows)} join rows, {report.findings} finding(s) printed "
-                "above; exit status measures whether the measurements ran, not what they "
-                "said")
+        for directory in (root / "ranges", root / "late" / "renders"):
+            directory.mkdir(exist_ok=True)
+            for path in directory.glob("*.mkv"):
+                path.unlink(missing_ok=True)
+    report.line(f"\nMEASURED: {joins} join rows, {late} late rows, {report.findings} "
+                "finding(s) printed above; exit status measures whether the measurements "
+                "ran, not what they said")
     return 1 if report.failures else 0
 
 

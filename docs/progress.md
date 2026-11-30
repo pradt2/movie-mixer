@@ -8448,3 +8448,118 @@ chunk      ac3  24/25  fade  300000/300000  0.00e+00  0.00e+00    -inf  0.00e+00
   (2) `ffprobe` reports the AC3 fixture's stream end as 1201/200 s for a file that decodes
   to 288000 samples (`conservative end True`); the 6 s clip slice was accepted
   (`joins-run1.log:18`). DONE.
+
+## TASK_28a — Late-range audio work measured, per range not per clip — DONE
+
+- Outcome: `scripts/diagnostics/audio_ranges.py` gains `--late` (diagnostic only — no
+  renderer, planner, graph, exporter, cache or test contract was touched). The fixture is
+  120 s of the TASK_28 signal, written by the script in 2 s blocks and transcoded to the
+  same three codecs in Matroska; the **output** ranges stay 2 s (no full-film encode): one
+  at the start of a clip, one at its end, plus a clip starting at 90 s as the seek axis
+  (rate 1 only, so no `atempo` stage) and a sequence of four adjacent late ranges.
+  Extent is measured, not inferred: the command's `-ss`, `-t` and `atrim start:end`
+  numbers are printed as **bounds**, and what actually moved is counted by inserting
+  `ashowinfo` — a filter that logs one line per audio frame and forwards frames
+  unchanged — twice into the chain `build_job` produced: at the chain input ("graph in")
+  and immediately before the chain's final range cut ("at cut"). A probe run differs from
+  the measured render only in `-loglevel info` and those two counters.
+- Acceptance — "record actual early/late/repeated work and cost, with fixture, commands,
+  format/rate and measured fidelity from 28; identify where repeated work occurs; no
+  speculative implementation":
+  - early vs late on one clip `[0,120)`, all 9 pairs with identical bounds
+    `-ss 0.000000000 -t 120.250000000` (`late-run.log:76-86`); decoded/processed extent
+    is **clip start → range end**, not the range's length (29 rows, `late-run.log:43-72`):
+```
+codec rate   decoded into graph (early → late)  processed at cut (early → late)   read s            wall s
+pcm   1            102 400 → 5 760 000                102 400 → 5 760 000         2.133 → 120.000   0.150 → 0.167
+pcm   25/24        110 592 → 5 760 000                102 232 → 5 529 600         2.304 → 120.000   0.137 → 0.281
+pcm   24/25        102 400 → 5 760 000                102 408 → 6 000 000         2.133 → 120.000   0.136 → 0.319
+aac   1             97 280 → 5 758 976                 97 280 → 5 760 000         2.027 → 119.979   0.148 → 0.213
+aac   25/24        104 448 → 5 758 976                 97 317 → 5 529 600         2.176 → 119.979   0.149 → 0.342
+aac   24/25         95 232 → 5 758 976                 97 097 → 6 000 000         1.984 → 119.979   0.140 → 0.324
+ac3   1             98 048 → 5 758 208                 98 048 → 5 760 000         2.043 → 119.963   0.140 → 0.207
+ac3   25/24        105 728 → 5 758 208                 98 579 → 5 529 600         2.203 → 119.963   0.144 → 0.332
+ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000         2.043 → 119.963   0.145 → 0.331
+```
+    The bounds inside the chain are what moves: `cut 0:96000` early against
+    `5664000:5760000` late, and the late range discards 5 664 000 of the 5 760 000
+    samples it processed — 98.3 % of the processed audio is thrown away by that cut
+    (`late-run.log:87-117`).
+  - seek axis, clip `[90,120)` at rate 1, early → late decoded: pcm 103 680 → 1 440 000
+    (0.139 → 0.139 s), aac 97 528 → 1 439 992 (0.141 → 0.149 s), ac3 98 816 → 1 439 744
+    (0.140 → 0.156 s); the read never exceeds the clip's own slice (over-read 0 samples)
+    and the late range still reads the whole clip it belongs to
+    (`late-run.log:127-131`).
+  - repeated work, located in the product path: `_processed_clip_audio`
+    (`render/graph.py:1006-1011`) opens every contribution at `clip.source_in` with
+    `read = clip.source_duration + AUDIO_READ_OVERREAD` and caps it at `clip_samples`,
+    with the range cut last in the chain, so every range render re-decodes and
+    re-processes `[clip start, range end)`; `_render_chunked`/`_chunk_ranges`
+    (`render/exporter.py:1023-1120`) runs one FFmpeg child per chunk and
+    `render_fingerprint` keys the preview cache on `range=` (`render/cache.py:122`), so a
+    new chunk or a new preview range repeats the whole prefix. Measured: the identical
+    late argv run 3× = 0.166 / 0.151 / 0.146 s with nothing carried between children, and
+    four adjacent 2 s late ranges as separate children decode and process 22 479 872
+    samples for 384 000 samples of output (per chunk 5 476 352 / 5 574 656 / 5 668 864 /
+    5 760 000 — the prefix is re-read every time) against 5 760 000 for one pass over the
+    same `[112,120)`: **3.90×** the work for the same audio, growing with the number of
+    ranges (`late-run.log:25-30`, `68-72`).
+  - codec seek cost against tempo-state cost, stated separately. Codec read alone (rate
+    1, so the chain has no `atempo`): pcm 0.167 s / 5 760 000 samples, aac 0.213 s
+    (+0.046) / 5 758 976, ac3 0.207 s (+0.040) / 5 758 208 — same bounds, extent differing
+    only by priming. Tempo state alone (pcm source, same clip, same late range): decoded
+    extent is unchanged at 5 760 000 at all three rates, while what reaches the range cut
+    is 5 760 000 / 5 529 600 / 6 000 000 and the wall clock 0.167 / 0.281 (+0.114) /
+    0.319 s (+0.152) at 1, 25/24, 24/25 (`late-run.log:118-126`).
+  - read reference (bare decode, no composition, nothing implemented): the same 2 s read
+    at range-local bounds costs 96 008 (pcm), 95 992 (aac) and 95 744 (ac3) samples in
+    0.134 / 0.134 / 0.162 s, against 5 760 000 / 5 758 976 / 5 758 208 samples in
+    0.170 / 0.215 / 0.191 s at the bounds the product asks for; reading the clip head
+    (108 000 / 106 984 / 106 464 in 0.140 / 0.132 / 0.132 s) separates "read less" from
+    "seek later", and only AC3 shows a visible seek penalty (+0.030 s) (`late-run.log:32-41`).
+  - commands and bounds were captured verbatim for every measured render and read
+    reference (`late-run.log:140-216`), with the bounds/measurement distinction printed
+    with the table (`late-run.log:74`). Where an extent **cannot** be observed it is said
+    rather than guessed: frames an input seek decoded and discarded sit upstream of every
+    counter, so only the `-ss` value is known for them; an `atempo` stage's internal
+    windowing work appears only as wall time, not as a sample count; no per-process byte
+    or IO sampling is done (`late-run.log:132-139`).
+  - fidelity context from TASK_28, quoted not re-measured: all 18 `chunk` joins
+    (product path) were sample-exact at 0.00e+00 worst, which is precisely because each
+    chunk re-derives the same clip-wide processed stream, while the range-local
+    `source-cut` shape was 4.81e-01–7.40e-01 worst with 65–104 samples of silence at a
+    retimed join (`docs/progress.md` TASK_28). This task implements nothing: the diff is
+    one diagnostic script.
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/audio_ranges.py --late` →
+    **exit 0**, 221 lines, 29 late rows in 24.3 s, 0 findings, 0 failed measurements
+    (`/tmp/opencode/task28a/late-run.log:218-221`). The fixture self-check of the 6 s
+    fixture ran as always and passed (pcm/aac/ac3 impulses all at offset 0). Wall times
+    are small at 120 s of mono audio (0.13–0.34 s per render, start-up included); the
+    sample extents are the load-bearing numbers.
+  - `.venv/bin/ruff check scripts/diagnostics/audio_ranges.py` → `All checks passed!`
+- Deferred (observed, not investigated): (1) an early range's read is bounded by demand,
+  not by the command: with `-ss 0 -t 120.25` the 2 s early range decoded only 102 400
+  samples (2.133 s) because the final `atrim` ends the graph and stops the pull — so any
+  change to the chain shape for late ranges must not turn an early preview into a
+  whole-clip read (`late-run.log:44-48`, `render/graph.py::_processed_clip_audio`).
+  (2) the probe of the 6 s PCM Matroska fixture reports `channel_layout None`
+  (`late-run.log:12`); pre-existing probe behaviour, unrelated here.
+- Recommended bounded strategy (one, evidence-based, implemented nowhere in this task):
+  **slice a prepared clip instead of rebuilding it per range.** When a range starts inside
+  a clip (`pre_samples > 0`) or a job renders more than one range of the same clip, build
+  that clip's processed audio (the same `asetpts`/`atrim`-cap/`aresample`/`aformat`/`atempo`
+  /`apad`/`atrim`-to-`clip_samples` prefix it already builds today) **once per job, only up
+  to the furthest range end that job needs**, into a lossless intermediate, and take each
+  range from it with the plan's existing `pre_samples`/`samples` counts. Evidence: the
+  prefix work is the cost (98.3 % of a late range's processed audio is discarded; four
+  adjacent ranges cost 3.90× one pass, 22 479 872 vs 5 760 000 samples); the decoded
+  extent of a late range is the whole prefix in every codec (5.76 M samples for 2 s out);
+  the sampled audio sliced from a prepared stream is bit-identical to what each chunk
+  recomputes today, which is exactly why TASK_28 measured every product chunk join at
+  0.00e+00, so `CHUNK_JOIN_EXACT = 0.0` stays intact; and a *codec-level* range-local
+  read must not be used to get the same saving — it is cheap (96 008 vs 5 760 000 samples)
+  but TASK_28 measured it sample-incorrect (0.481–0.740 worst, silence at retime joins).
+  The bound that keeps early previews unregressed is the "only up to the furthest needed
+  range end" clause plus leaving a range that starts at its clip's own `source_in` on
+  today's demand-bounded read (deferred finding 1). DONE.
