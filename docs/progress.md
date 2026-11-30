@@ -7264,3 +7264,19 @@ BLOCKED
     -> `OK: 0 failed check(s)`, exit 0.
   - `ruff check scripts/desktop_checks/long_project.py` -> All checks passed!, exit 0.
 - Deferred: none.
+
+## TASK_22c-fix7 — Remove the known still-mailbox test timing trap — DONE
+
+- Outcome: `_TakePausable` is armed before `StillController.request()` publishes the
+  obsolete request. The worker can therefore never take and clear the slot before the
+  rendezvous is observing it. No product scheduling or fake barrier was changed.
+- Acceptance:
+  - The barrier necessarily observes the intended take before the test offers the
+    replacement; the existing assertions still require the old decode's token to cancel
+    and the newest request to run afterwards.
+  - `tests/test_still_mailbox.py` -> 2 passed, 0 failed, 0 skipped, exit 0, 2.39 s.
+- Command/result:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_still_mailbox.py`
+    -> exit 0.
+  - `ruff check tests/test_still_mailbox.py` -> All checks passed!, exit 0.
+- Deferred: none.

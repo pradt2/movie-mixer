@@ -200,8 +200,8 @@ def test_a_replacement_offered_during_a_take_survives_it_and_stops_the_supersede
         published.set()
 
     try:
-        obsolete = controller.request(PROJECT, {}, F(1, 4))
         slot.arm()
+        obsolete = controller.request(PROJECT, {}, F(1, 4))
         assert slot.taking.wait(MEET_TIMEOUT), "the take never reached the clearing of the slot"
 
         offer = threading.Thread(target=replace, name="test-still-replacement", daemon=True)
