@@ -87,7 +87,15 @@ _ENTRY_NAME = re.compile(rf"^{re.escape(ENTRY_PREFIX)}[0-9a-f]{{16,64}}\.[A-Za-z
 #: picture's own stamp - in favour of the neighbouring picture, so a preview cached
 #: under "7" for such a stream can be showing the picture either side of the one this
 #: composition names.
-SEMANTICS_VERSION = "8"
+#:
+#: 9 (TASK_28a-fix1): the mix's track branches are ordered by track id instead of by
+#: the order the render range first meets them. A plain float sum is not associative,
+#: so staggered tracks summed in range-local order came out differently in a whole
+#: render and in an independent render of one of its intervals (measured on FFmpeg
+#: 9.0.2: three mono tracks of +0.5, -0.5 and about 2^-26 gave 0.0 against
+#: 1.49e-8 over all 96000 overlapping samples). Previews cached under "8" hold those
+#: samples, so they must not be served for the corrected sum.
+SEMANTICS_VERSION = "9"
 
 
 # ------------------------------------------------------------------ identity

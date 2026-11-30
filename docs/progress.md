@@ -8563,3 +8563,52 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   The bound that keeps early previews unregressed is the "only up to the furthest needed
   range end" clause plus leaving a range that starts at its clip's own `source_in` on
   today's demand-bounded read (deferred finding 1). DONE.
+
+## TASK_28a-fix1 — Audio tracks summed in one range-invariant order — DONE
+
+- Outcome: `render/graph.py::_track_streams` fans the `amix` branches in by ascending
+  `clip.track_id` (`sorted(by_track)`) instead of in first-clip order. The plan lists items
+  by `(start_sample, clip.id)` **within the render range**, so with staggered clips the
+  order a range first meets its tracks in is not a property of the composition; a plain
+  float sum is not associative, so a whole render and an independent render of one of its
+  intervals were summing the same samples in different orders. Per-track concatenation,
+  gains, fades, pads and the mix itself are untouched, and `CHUNK_JOIN_EXACT` stays `0.0`.
+  `render/cache.SEMANTICS_VERSION` "8" → "9" so a preview written with the range-local order
+  cannot be served as the corrected sum; the `docs/architecture.md` version-history sentence
+  is corrected to match. Rule recorded in the module docstring and in `_track_streams`.
+- Acceptance - one real three-track regression,
+  `tests/test_render_audio_timing.py::test_staggered_tracks_sum_in_the_same_order_whatever_the_range`,
+  on `FLOAT_PCM` through the existing `render_exact`/`audio_samples`/`decoded_sample_count`:
+  - fixture honesty before any comparison: the three mono 16-bit constant sources decode to
+    exactly +0.5, -0.5 and 1/32768, and the pure-Python `f32` assert states that those three
+    terms really do separate the two summation orders
+    (`f32(f32(0.5+small)-0.5) == 0.0 < f32(f32(0.5-0.5)+small)`);
+  - counts: plans 144000 (whole) and 96000 (`[1,3)`) samples, both files decode to exactly
+    those, and both compared windows are 96000 samples;
+  - samples: every float of the whole render's `[1,3)` equals the independent `[1,3)`
+    render's (`worst <= CHUNK_JOIN_EXACT`, i.e. 0.0), plus a non-vacuity assert that the
+    small term is present in the window rather than summed away everywhere;
+  - order: `mixed_assets` walks each `amix` branch label down through the pad and any
+    leading-silence `concat` to the `[n:a:0]` input label and maps it through the `-i`
+    groups, so both jobs must fan in `["a", "b", "c"]` - the same active tracks in the same
+    order, independent of any FFmpeg build's rounding.
+- Red baseline before the graph change (same node): failed on the order assertion - the
+  whole render fans in `['a', 'c', 'b']`, the `[1,3)` range `['a', 'b', 'c']`. The sample
+  difference reproduces on this FFmpeg 9.0.2 too: for this composition the whole render's
+  window is 0.0 at every one of the 96000 samples while the independent range's is
+  1.4901153200241879e-08 (scratch run `/tmp/opencode/where_did_it_go.py`), the reviewer's
+  7.1.5 magnitude. Non-obvious cause recorded because it is what makes order matter at all:
+  `_aformat()` pins every track stream to `fltp`, so `amix` sums in float32; mixed as `dbl`
+  inputs (lavfi straight into `amix`, no `aformat`) the same constants come out 2^-26 in
+  every order.
+- Commands/results:
+  - red baseline: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    "tests/test_render_audio_timing.py::test_staggered_tracks_sum_in_the_same_order_whatever_the_range"`
+    → exit 1, "1 failed in 2.38s", failing at the order assertion after the fixture and
+    count asserts had passed;
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_render_audio_timing.py tests/test_render_graph.py tests/test_render_cache.py`
+    → **exit 0**, 95 passed, 0 skipped, 31.30 s (`/tmp/opencode/fix1_named_suite.log`);
+  - `.venv/bin/ruff check src/video_editor/render/graph.py src/video_editor/render/cache.py
+    tests/test_render_audio_timing.py` → `All checks passed!`, exit 0.
+- Deferred: none observed within this task's checks. DONE.

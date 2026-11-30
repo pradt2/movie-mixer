@@ -94,7 +94,10 @@ How the plan maps onto FFmpeg
   ``amix=normalize=0`` — a plain sum, never per-clip normalisation. The mix's fan-in
   therefore counts tracks, while more clips only lengthen that track's own chain:
   mixing every contribution separately, which this graph used to do, needs one
-  range-length anchored copy of every clip.
+  range-length anchored copy of every clip. The branches are fanned in by ascending
+  track id: a float sum is not associative, so the order must be a property of the
+  project rather than of the range being rendered, or a chunk and the whole export
+  would sum the same samples differently.
 * Picture and audio are assembled as **two independent timelines** (picture by
   ``concat``, audio by globally anchored summation). Doing both inside one
   ``concat`` would let per-segment rounding of one stream drag the other.
@@ -916,18 +919,25 @@ class GraphBuilder:
         return out
 
     def _track_streams(self, total: int) -> list[str]:
-        """One stream per track that has something to play, in first-clip order.
+        """One stream per track that has something to play, in ascending track id.
 
         The mix therefore fans in one branch per contributing track, whatever the
         number of clips on it: with 132 short clips over 6 tracks the final ``amix``
-        has 6 inputs, not 132. The order is the order the plan lists the tracks, which
-        fixes the sum's input order (a plain float sum is not associative, so a mix
-        that re-ordered its tracks could differ in its last bits between runs).
+        has 6 inputs, not 132. The branches are ordered by the tracks' recorded ids
+        rather than by the order this range happens to meet them in, because that
+        order is not a property of the composition: the plan lists items by their
+        position in the range being rendered, so the track a staggered clip is first
+        seen in moves as soon as a range starts after that clip began. A plain float
+        sum is not associative, so a range-local order would make a whole render and
+        an independent render of one of its intervals differ in their last bits
+        (measured: 0.0 against 1.49e-8 on every overlapping sample). Ordering by id is
+        fixed by the project alone, so the whole export, every chunk and every preview
+        window sum the same tracks in the same order and their samples join exactly.
         """
         by_track: dict[str, list[AudioItem]] = {}
         for item in self.plan.audio_items:
             by_track.setdefault(item.clip.track_id, []).append(item)
-        return [self._track_audio(items, total) for items in by_track.values()]
+        return [self._track_audio(by_track[track], total) for track in sorted(by_track)]
 
     def _track_audio(self, items: list[AudioItem], total: int) -> str:
         """This track's contributions as one stream exactly as long as the range.

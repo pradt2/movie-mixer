@@ -1000,7 +1000,7 @@ with the explicit black items documented since TASK_05. A gap inside the
 composition is a legitimate black frame. A still plan is built over the single
 frame's **own lattice interval** `[i/R, (i+1)/R)` where `i = frame_at_playhead(t)`,
 not over a one-frame window starting at the requested time.
-`render/cache.SEMANTICS_VERSION` is `"8"`: `"4"` for the lattice, picture chain and
+`render/cache.SEMANTICS_VERSION` is `"9"`: `"4"` for the lattice, picture chain and
 seek rule, `"5"` for the display-ratio geometry fit, `"6"` for separating playhead
 inspection from range quantisation, `"7"` for the picture chain's timing mechanism
 (TASK_12j: fine filter tick, source-axis `select`, phase in `setpts`,
@@ -1008,7 +1008,11 @@ inspection from range quantisation, `"7"` for the picture chain's timing mechani
 tempo may now be proved from the picture stamps its reading window really holds, so a
 stream on a fine container tick samples on its own exact grid instead of the
 container-quantised fallback, and the fallback's seek can be moved to a point FFmpeg
-puts the timestamps back on). `"7"`→`"8"` is not conservative either: the fallback
+puts the timestamps back on), `"9"` for *which order the audio mix sums its tracks
+in* (TASK_28a-fix1: ascending track id rather than the order the render range first
+meets them, because a plain float sum is not associative and a chunk had been summing
+the same samples in a different order from the whole export). `"7"`→`"8"` is not
+conservative either: the fallback
 shifts every stamp by up to a whole container tick, which decides a tie in favour of the
 neighbouring picture, so a preview cached under `"7"` for such a stream shows the
 picture either side of the one this composition names.

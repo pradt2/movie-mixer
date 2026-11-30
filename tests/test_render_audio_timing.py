@@ -14,6 +14,7 @@ Sources are lossless PCM (no encoder delay, no codec padding); the delivery path
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 from array import array
 from dataclasses import replace
@@ -633,4 +634,153 @@ def test_a_tracks_own_gaps_are_exact_silence_at_sample_resolution(tmp_path):
     )
     assert level(a2.end_sample - 480, a2.end_sample) < mid990 * 0.25, (
         "the fade-out has not reached the bottom by the clip's last sample"
+    )
+
+
+# ---------------------------------------- one summation order, any render range
+
+
+def f32(value: float) -> float:
+    """The value as the ``fltp`` chains the graph writes would store it."""
+    return array("f", [value])[0]
+
+
+def constant_source(tmp_path: Path, expression: str, name: str, rate: int = 48000) -> Path:
+    """Three seconds of lossless 16-bit PCM at one constant sample value.
+
+    Written as an expression rather than as a rounded decimal, and checked below to
+    hold exactly that value: the difference being looked for is one term's own
+    magnitude, so it disappears entirely if a source is not the one named.
+    """
+    out = tmp_path / name
+    run(["-f", "lavfi", "-i",
+         f"aevalsrc=exprs={expression}:duration=3:sample_rate={rate}",
+         "-c:a", "pcm_s16le", str(out)])
+    return out
+
+
+_HEAD_LABELS = re.compile(r"(?:\[[^\]]+\])+")
+
+
+def _consumes(part: str) -> list[str]:
+    """The labels a filter part reads, in the order it reads them."""
+    head = _HEAD_LABELS.match(part)
+    if head is None:  # a source filter (``anullsrc``, ``color``) reads no label
+        return []
+    return [label[1:-1] for label in re.findall(r"\[[^\]]+\]", head.group(0))]
+
+
+def mixed_assets(job, paths: dict[str, Path]) -> list[str]:
+    """The asset behind every ``amix`` input, in the order the mix fans them in."""
+    args = job.args
+    parts: dict[str, str] = {}
+    for part in args[args.index("-filter_complex") + 1].split(";"):
+        parts[part[part.rindex("[") + 1:-1]] = part
+    mixes = [part for part in parts.values() if "amix=" in part]
+    assert len(mixes) == 1, "the graph has exactly one mix"
+    files = [args[i + 1] for i, arg in enumerate(args) if arg == "-i"]
+    order: list[str] = []
+    for branch in _consumes(mixes[0]):
+        label = branch
+        # one clip per track here, so a branch is its pad and, in front of that,
+        # either the clip's own contribution or the track's concat of its leading
+        # silence and that contribution: the last label of each stage leads down to
+        # the ``[n:a:0]`` input label, and ``-i`` groups appear in ``n`` order
+        while label in parts:
+            upstream = _consumes(parts[label])
+            assert upstream, f"mix branch {branch} reaches no input"
+            label = upstream[-1]
+        index = int(label.split(":")[0])
+        order.append(next(a for a, p in paths.items() if str(p) == files[index]))
+    return order
+
+
+def audio_job(project: Project, start: Fraction, end: Fraction | None, paths: dict[str, Path]):
+    """The job :func:`render_exact` would run, so its graph can be read as well."""
+    plan = build_plan(project, start, end)
+    sources = {(s.asset_id, s.stream_index): s for s in project.sources}
+    return build_job(plan, paths, sources, Path("out.mkv"), "ffmpeg", preset=FLOAT_PCM)
+
+
+def test_staggered_tracks_sum_in_the_same_order_whatever_the_range(tmp_path):
+    """The same output interval must be one sequence of samples, not two.
+
+    Three mono tracks start at 0, 1/2 and 1/4 s and all end at 3 s, so the plan of
+    the whole composition meets them as a, c, b while the plan of [1, 3) meets them
+    as a, b, c — meeting tracks by their first clip in this range is a property of
+    the range, not of the composition. The contributions are chosen so that order
+    shows up in the samples: tracks a and b hold the 16-bit constants +16384 and
+    -16384 (so +0.5 and -0.5), and track c holds the smallest positive sample value,
+    1, at a gain of 1/2048, contributing about 2^-26 — a quarter of one float32 step
+    at 0.5. Mixing c while the ±0.5 pair is still apart rounds that pair back onto
+    0.5 and the interval comes out exactly silent; mixing the pair first keeps its
+    exact zero and the small term survives. Neither answer is "the" sum: the point is
+    that one interval cannot be two different sequences of samples, which is what the
+    chunked exporter and the preview cache both depend on.
+    """
+    paths: dict[str, Path] = {}
+    streams: dict[str, StreamSource] = {}
+    project = Project(output=OutputSettings(64, 64, FPS, 48000, "mono"))
+    for asset_id, expression in (("a", "0.5"), ("b", "0-0.5"), ("c", "1/32768")):
+        media = constant_source(tmp_path, expression, f"const_{asset_id}.wav")
+        paths[asset_id] = media
+        streams[asset_id] = audio_source(media, asset_id)
+        project = RegisterSourceCommand(streams[asset_id]).apply(project)
+    project = project.with_tracks((
+        Track("a", TrackKind.AUDIO, "A1"),
+        Track("b", TrackKind.AUDIO, "B1"),
+        Track("c", TrackKind.AUDIO, "C1"),
+    ))
+    # every clip ends with the composition, at output 3 s
+    for clip_id, track, start, seconds in (
+        ("ca", "a", F(0), F(3)),
+        ("cb", "b", F(1, 2), F(5, 2)),
+        ("cc", "c", F(1, 4), F(11, 4)),
+    ):
+        source = streams[track]
+        project = AddClipCommand(
+            track, source.stream_index, track, start, source_in=source.origin,
+            source_out=source.origin + seconds, clip_id=clip_id,
+        ).apply(project)
+    project = SetGainCommand("cc", F(1, 2048)).apply(project)
+
+    for asset_id, expected in (("a", 0.5), ("b", -0.5), ("c", 1 / 32768)):
+        held = audio_samples(paths[asset_id], 0, 2400, 48000)
+        assert all(sample == expected for sample in held), (
+            f"{asset_id} does not hold the constant {expected} the sum needs"
+        )
+    small = f32(f32(1 / 32768) * f32(1 / 2048))
+    assert f32(f32(0.5 + small) - 0.5) == 0.0 < f32(f32(0.5 - 0.5) + small), (
+        "these contributions no longer separate the two summation orders"
+    )
+
+    whole, part = tmp_path / "whole.mkv", tmp_path / "range.mkv"
+    render_exact(project, paths, whole, F(0), None, preset=FLOAT_PCM)
+    render_exact(project, paths, part, F(1), F(3), preset=FLOAT_PCM)
+    assert build_plan(project).total_samples == 144000
+    assert build_plan(project, F(1), F(3)).total_samples == 96000
+    assert decoded_sample_count(whole) == 144000
+    assert decoded_sample_count(part) == 96000
+
+    # the order the mix actually fans in, read off the graph, is the same in both
+    # renders of these same three active tracks: ascending track id, which a range
+    # cannot move. Asserted apart from the samples so a FFmpeg build that happens to
+    # sum without this rounding difference still cannot hide the reordering.
+    whole_order = mixed_assets(audio_job(project, F(0), None, paths), paths)
+    part_order = mixed_assets(audio_job(project, F(1), F(3), paths), paths)
+    assert whole_order == part_order == ["a", "b", "c"], (
+        f"a whole render mixes {whole_order}, the range renders {part_order}"
+    )
+
+    continuous = audio_samples(whole, 48000, 96000, 48000)
+    independent = audio_samples(part, 0, 96000, 48000)
+    assert len(continuous) == len(independent) == 96000
+    worst = max(abs(x - y) for x, y in zip(continuous, independent, strict=True))
+    assert worst <= CHUNK_JOIN_EXACT, (
+        f"the same [1, 3) interval differs by {worst:.3e} between a whole render "
+        "and an independent render of it"
+    )
+    assert all(sample != 0.0 for sample in independent), (
+        "the third track's contribution is missing from both renders, so nothing "
+        "above was actually measured"
     )
