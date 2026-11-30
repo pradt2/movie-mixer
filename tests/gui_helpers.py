@@ -193,3 +193,23 @@ def parked_decoration_decoding(monkeypatch, honours_token: bool = True) -> Parke
     monkeypatch.setattr(decoration_module, "audio_envelope", gate)
     monkeypatch.setattr(decoration_module, "video_strip", gate)
     return gate
+
+
+def pump_until(predicate, timeout: float = 10.0) -> bool:
+    """Run the GUI event loop until *predicate* holds, then report whether it did.
+
+    A render or preview thread delivers every progress value and its terminal answer as a
+    **queued** signal, so a widget only moves while this thread runs its loop: waiting on a
+    progress bar means pumping it, exactly as the product's own ``wait_finished`` helpers
+    do. The predicate is checked before each pump, so a value that already arrived is not
+    missed, and a timeout is answered by the caller's own assertion rather than a sleep.
+    """
+    from PySide6.QtCore import QCoreApplication
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+    return predicate()

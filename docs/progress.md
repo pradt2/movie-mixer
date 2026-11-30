@@ -7444,3 +7444,70 @@ test file was changed in this task.
   `/usr/bin/python3.14`, so the named command ran under uv's CPython 3.12 with
   `.venv/lib/python3.14/site-packages` on `PYTHONPATH`; these three files need no Qt, and
   no repo or venv file was changed. DONE.
+
+## TASK_23b — Report truthful render progress in the window — DONE
+
+- Outcome: the window's export and preview status surfaces already consume the TASK_23
+  contract through their controllers — `_on_export_progress`/`_on_preview_progress` show only
+  what the render reports (no UI-side arithmetic), the viewer line is driven by the same
+  fraction, and the completion/cancellation/failure wording comes only from the controller's
+  `finished`/`cancelled`/`failed`, which the exporter emits after publication. What was
+  missing was evidence that status and progress agree with the terminal outcome, so the six
+  drives below start the window's **own** `RenderController`/`PreviewController` (only the
+  FFmpeg call underneath is replaced) and park that call at the exporter's own stage
+  boundaries, inspecting the window while everything is encoded and nothing is published.
+  `tests/gui_helpers.py` gains `pump_until` (queued worker signals only arrive while this
+  thread runs its loop, as the product's own `wait_finished` does). No product code changed;
+  in the preview cancel test the "nothing left behind" glob now names the cache directory
+  `previews/video-editor-previews` instead of its parent, where it could not fail.
+- Acceptance (the exporter's stages are the bar's 450/900/1000 because the bar is 0..1000;
+  every history below is the `QProgressBar`'s own `valueChanged` record):
+  - Deterministic progress + successful completion, export:
+    `tests/test_export_gui.py::test_window_export_reaches_completion_only_when_the_file_is_published`
+    — parked at `ENCODE_STAGE_END` the bar reads 900 with `1000 not in seen`, the status line
+    is still "Exporting to …", Export is disabled and Cancel enabled, and no destination
+    exists; after the drive publishes, `seen == [450, 900, 1000]`, the status starts
+    "Exported", the bar is hidden, the actions are restored and `dialogs == []`.
+  - Cancellation, export:
+    `…::test_window_export_cancellation_is_a_distinct_outcome_below_completion` —
+    `cancel_export_action.trigger()` sets the render's own token (the fake raises
+    `RenderCancelled` only on that token), giving `seen == [450, 900]`, a status line naming
+    "cancelled" with no "failed", `dialogs == []`, and no destination file.
+  - Validation error, export:
+    `…::test_window_export_validation_error_is_a_distinct_outcome_below_completion` — the same
+    progress drive ended by `RenderConfigError` says "Export failed" with the reason in the
+    status line and in the prompt (`shown == [reason]`), never "cancelled", and `seen` stops
+    at `[450, 900]`.
+  - Successful completion, preview:
+    `tests/test_preview_gui.py::test_window_preview_progress_agrees_with_the_published_preview`
+    — while parked the viewer line is "Rendering preview …: 90%" (busy, no "current"), the
+    bar is visible at 900, `win._preview[4] is None` and the cache destination does not exist;
+    after publication `seen == [450, 900, 1000]`, the line is "Preview is current for this
+    composition.", the status starts "Preview ready", the file is the attached preview and the
+    Play/Cancel buttons follow the render.
+  - Validation refusal, preview:
+    `…::test_a_preview_refusal_is_reported_as_a_failure_not_a_cancellation` — the line starts
+    "FAILED — this composition cannot be expressed", says no "cancelled", the status starts
+    "Preview failed", `seen == [450, 900]` and the bar is hidden.
+  - Cancellation, preview (existing check extended):
+    `…::test_cancelling_a_preview_leaves_no_file_and_clears_the_state` — the viewer's own
+    Cancel button reaches the render's token; "Preview cancelled" with no "FAILED",
+    `_preview is None`, `seen == [450, 900]` and no `preview-*` file in the cache directory.
+  - The three export drives and the three preview drives report the **same** `[450, 900]`
+    progress and differ only in the terminal outcome, so a surface that filled the bar on a
+    stop, or hid completion on a success, or merged cancel into failure fails its pair; no
+    mutation/red-baseline run is claimed, because this task verifies existing behaviour.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_export_gui.py tests/test_preview_gui.py` -> exit 0, 62 passed (29 export +
+    33 preview), no skips, 70.90 s.
+  - `.venv/bin/ruff check tests/test_export_gui.py tests/test_preview_gui.py
+    tests/gui_helpers.py` -> `All checks passed!`, exit 0.
+  - Interim runs of the new nodes before the venv repair (uv cpython-3.12 with
+    `.venv/lib/python3.14/site-packages`) passed 3 + 3 and are superseded by the run above
+    rather than relied on; one interim mutation run under that interpreter was interrupted
+    and yielded no evidence, and it was not replaced because the acceptance items are the
+    drives themselves.
+- Deferred: environment only — `.venv/bin/python` dangled at the removed `/usr/bin/python3.14`
+  when this task started and was repaired during it (now 3.15.2 / pytest 9.2.0); no repo file
+  changed for that. DONE.

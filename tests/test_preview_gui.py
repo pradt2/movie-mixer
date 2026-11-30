@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gui_helpers import install_document, media_record, offline_asset
+from gui_helpers import install_document, media_record, offline_asset, pump_until
 from media_fixtures import HAS_FFMPEG, make_colour_steps, make_tone, picture_facts
 from video_editor.core.commands import (
     AddClipCommand,
@@ -30,7 +30,15 @@ from video_editor.core.model import OutputSettings, Project, StreamSource, Track
 from video_editor.media.framegrab import StillFrame
 from video_editor.media.frameindex import AnswerStatus, FrameAnswer
 from video_editor.project.document import ReplaceAssetCommand
-from video_editor.render.exporter import RenderCancelled, RenderError, RenderRequest
+from video_editor.render.exporter import (
+    ENCODE_CHUNKS_STAGE_END,
+    ENCODE_STAGE_END,
+    RenderCancelled,
+    RenderError,
+    RenderRequest,
+    RenderResult,
+)
+from video_editor.render.graph import RenderConfigError
 from video_editor.render.preview import PreviewError
 from video_editor.ui import render_worker as worker_module
 from video_editor.ui.main_window import MainWindow
@@ -254,17 +262,138 @@ def _raise(exc):
     return fake_render
 
 
-def test_cancelling_a_preview_leaves_no_file_and_clears_the_state(window, monkeypatch):
-    win, tmp, _steps, _tone = window
-    monkeypatch.setattr(worker_module, "render", _raise(RenderCancelled("cancelled")))
-    win.output_viewer.range_start.setText("0:00:00.000")
-    win.output_viewer.range_end.setText("0:00:02.000")
+#: how long a parked fake render waits for its test before giving up: long enough that no
+#: test's own steps take this long, short enough that a failed test cannot leave a render
+#: thread parked inside a window that is being closed
+PARK_TIMEOUT = 10.0
+
+
+def _render_request(win: MainWindow, start: str, end: str) -> list[int]:
+    """Ask this window for a preview range through the render button.
+
+    Returns the progress bar's own value history: every value the window was told to show
+    for this render, in the order Qt delivered it to the widget (the reset the new request
+    makes is not part of it).
+    """
+    seen: list[int] = []
+    win.preview_progress.valueChanged.connect(seen.append)
+    win.output_viewer.range_start.setText(start)
+    win.output_viewer.range_end.setText(end)
     win.output_viewer.mark_range_edited()
     win.output_viewer._on_render_clicked()
+    assert win.preview_progress.value() == 0  # a new render starts with nothing done
+    seen.clear()
+    return seen
+
+
+def test_cancelling_a_preview_leaves_no_file_and_clears_the_state(window, monkeypatch):
+    """The viewer's own stop reaches the render, and nothing claims it finished."""
+    win, tmp, _steps, _tone = window
+    encoded = threading.Event()
+
+    def fake_render(request, on_progress, cancel_event):
+        # the exporter's own stage boundaries: encodes done, delivery encode done, and
+        # nothing published, which is exactly where a cancelled render must stop
+        on_progress(ENCODE_CHUNKS_STAGE_END)
+        on_progress(ENCODE_STAGE_END)
+        encoded.set()
+        if not cancel_event.wait(PARK_TIMEOUT):
+            raise AssertionError("the window never asked this preview to stop")
+        raise RenderCancelled("cancelled before publication")
+
+    monkeypatch.setattr(worker_module, "render", fake_render)
+    seen = _render_request(win, "0:00:00.000", "0:00:02.000")
+    assert encoded.wait(PARK_TIMEOUT)
+    assert pump_until(lambda: win.preview_progress.value() == 900)
+    win.output_viewer.cancel_button.click()  # the user's own stop
     assert win.preview_controller.wait_finished(20_000)
     assert win.output_viewer.state.text().startswith("Preview cancelled")
+    assert "FAILED" not in win.output_viewer.state.text()
     assert win._preview is None
-    assert list((tmp / "previews").glob("preview-*")) == []
+    assert seen == [450, 900]
+    assert win.preview_progress.isVisibleTo(win) is False
+    assert list((tmp / "previews" / "video-editor-previews").glob("preview-*")) == []
+
+
+def test_window_preview_progress_agrees_with_the_published_preview(window, monkeypatch):
+    """Completion appears only with a published file; before it the window says "busy"."""
+    win, _tmp, _steps, _tone = window
+    encoded = threading.Event()
+    continue_render = threading.Event()
+    destinations: list[Path] = []
+
+    def fake_render(request, on_progress, cancel_event):
+        destinations.append(request.destination)
+        on_progress(ENCODE_CHUNKS_STAGE_END)
+        on_progress(ENCODE_STAGE_END)
+        encoded.set()
+        if not continue_render.wait(PARK_TIMEOUT):
+            raise AssertionError("the test never let this preview render continue")
+        request.destination.write_bytes(b"published preview")  # the exporter's publication
+        on_progress(1.0)
+        return RenderResult(
+            path=request.destination, duration=F(2), produced_duration=F(2)
+        )
+
+    monkeypatch.setattr(worker_module, "render", fake_render)
+    seen = _render_request(win, "0:00:00.000", "0:00:02.000")
+    assert encoded.wait(PARK_TIMEOUT)
+    assert pump_until(lambda: win.preview_progress.value() == 900)
+
+    # encoded, not published: the window is still waiting and says so
+    assert seen == [450, 900]
+    assert win.preview_progress.isVisibleTo(win)
+    state = win.output_viewer.state.text()
+    assert state.startswith("Rendering preview")
+    assert "90%" in state
+    assert "current" not in state.lower()
+    assert win._preview is not None and win._preview[4] is None
+    assert destinations and not destinations[0].exists()
+    assert win.output_viewer.cancel_button.isEnabled()
+    assert win.output_viewer.play_button.isEnabled() is False
+
+    continue_render.set()
+    assert win.preview_controller.wait_finished(20_000)
+
+    assert seen == [450, 900, 1000]
+    assert destinations[0].is_file()
+    assert win._preview is not None and win._preview[4] == destinations[0]
+    assert win.output_viewer.state.text() == "Preview is current for this composition."
+    assert win.statusBar().currentMessage().startswith("Preview ready")
+    assert win.preview_progress.isVisibleTo(win) is False
+    assert win.output_viewer.play_button.isEnabled()
+    assert win.output_viewer.cancel_button.isEnabled() is False
+
+
+def test_a_preview_refusal_is_reported_as_a_failure_not_a_cancellation(window, monkeypatch):
+    """A composition this renderer cannot express says FAILED, with its reason."""
+    win, _tmp, _steps, _tone = window
+    encoded = threading.Event()
+    continue_render = threading.Event()
+
+    def fake_render(request, on_progress, cancel_event):
+        on_progress(ENCODE_CHUNKS_STAGE_END)
+        on_progress(ENCODE_STAGE_END)
+        encoded.set()
+        if not continue_render.wait(PARK_TIMEOUT):
+            raise AssertionError("the test never let this preview render continue")
+        raise RenderConfigError("this composition cannot be expressed as one FFmpeg job")
+
+    monkeypatch.setattr(worker_module, "render", fake_render)
+    seen = _render_request(win, "0:00:00.000", "0:00:02.000")
+    assert encoded.wait(PARK_TIMEOUT)
+    assert pump_until(lambda: win.preview_progress.value() == 900)
+    continue_render.set()
+    assert win.preview_controller.wait_finished(20_000)
+
+    state = win.output_viewer.state.text()
+    assert state.startswith("FAILED — this composition cannot be expressed")
+    assert "cancelled" not in state.lower()
+    assert win.statusBar().currentMessage().startswith("Preview failed")
+    assert seen == [450, 900]  # a refusal never reaches completion either
+    assert win.preview_progress.isVisibleTo(win) is False
+    assert win._preview_request is None
+    assert win.output_viewer.cancel_button.isEnabled() is False
 
 
 # ------------------------------------------------------------------- stills

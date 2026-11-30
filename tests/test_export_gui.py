@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QMessageBox
 
+from gui_helpers import pump_until
 from media_fixtures import HAS_FFMPEG, make_colour_steps, make_tone
 from video_editor.core.commands import RegisterSourceCommand
 from video_editor.core.model import OutputSettings, Project, StreamSource, Track, TrackKind
@@ -20,11 +21,14 @@ from video_editor.diagnostics import MediaToolStatus, ToolStatus
 from video_editor.media.assets import Asset
 from video_editor.project.document import EditorDocument
 from video_editor.render.exporter import (
+    ENCODE_CHUNKS_STAGE_END,
+    ENCODE_STAGE_END,
+    RenderCancelled,
     RenderError,
     RenderRequest,
     RenderResult,
 )
-from video_editor.render.graph import MP4_H264_AAC
+from video_editor.render.graph import MP4_H264_AAC, RenderConfigError
 from video_editor.ui import main_window as window_module
 from video_editor.ui import render_worker as worker_module
 from video_editor.ui.export_dialog import (
@@ -432,6 +436,161 @@ def test_window_export_warning_is_shown_after_success(window_with_media, monkeyp
         )
     )
     assert "audio may clip" in window.statusBar().currentMessage()
+
+
+# ------------------------------------------- progress and terminal outcome, for real
+#
+# The three tests below start an export through the window's **own** controller (only the
+# FFmpeg call underneath it is replaced) and park that call at the exporter's own encode
+# boundary, so the window is inspected while the job has encoded everything and published
+# nothing. The reported fractions are the exporter's stage constants, not invented numbers:
+# the bar range is 0..1000, so the stages show as 450, 900 and 1000.
+
+
+#: how long a parked fake render waits for its test before giving up: long enough that no
+#: test's own steps take this long, short enough that a failed test cannot leave a render
+#: thread parked inside a window that is being closed
+PARK_TIMEOUT = 10.0
+
+
+def _window_export(window: MainWindow, monkeypatch, fake_render) -> list[int]:
+    """Start one export through this window, with *fake_render* under its controller.
+
+    Returns the progress bar's own value history: every value the window was told to show,
+    in the order Qt delivered it to the widget.
+    """
+    monkeypatch.setattr(worker_module, "render", fake_render)
+    monkeypatch.setattr(window_module.ExportDialog, "exec", _accepted)
+    seen: list[int] = []
+    window.export_progress.valueChanged.connect(seen.append)
+    window._export_composition()
+    assert window.render_controller.running
+    assert window.export_progress.value() == 0  # a new job starts with nothing done
+    seen.clear()  # from here on: only the values this export makes the bar show
+    return seen
+
+
+def test_window_export_reaches_completion_only_when_the_file_is_published(
+    window_with_media, monkeypatch
+):
+    """The bar may only claim completion at the moment a file exists to show for it."""
+    window, _tmp_path, _steps = window_with_media
+    encoded = threading.Event()
+    continue_render = threading.Event()
+    dialogs: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda *a, **k: dialogs.append(a[2]))
+    )
+
+    def fake_render(request, on_progress, cancel_event):
+        on_progress(ENCODE_CHUNKS_STAGE_END)  # every encode of the job is done
+        on_progress(ENCODE_STAGE_END)  # the delivery encode is done
+        encoded.set()
+        if not continue_render.wait(PARK_TIMEOUT):
+            raise AssertionError("the test never let this export continue")
+        request.destination.write_bytes(b"published output")  # the exporter's publication
+        on_progress(1.0)
+        return RenderResult(
+            path=request.destination, duration=F(4), produced_duration=F(4)
+        )
+
+    seen = _window_export(window, monkeypatch, fake_render)
+    assert encoded.wait(PARK_TIMEOUT)
+    assert pump_until(lambda: window.export_progress.value() == 900)
+
+    # encoded, not published: nothing here may read as a finished export
+    assert window.export_progress.isVisibleTo(window)
+    assert 1000 not in seen
+    assert "Exporting to" in window.statusBar().currentMessage()
+    assert "Exported" not in window.statusBar().currentMessage()
+    assert window.export_action.isEnabled() is False
+    assert window.cancel_export_action.isEnabled()
+
+    continue_render.set()
+    assert window.render_controller.wait_finished(20_000)
+
+    assert seen == [450, 900, 1000]
+    assert window.export_progress.value() == 1000
+    assert window.statusBar().currentMessage().startswith("Exported")
+    assert window.export_progress.isVisibleTo(window) is False
+    assert window.export_action.isEnabled()
+    assert window.cancel_export_action.isEnabled() is False
+    assert dialogs == []  # a published export raises no failure prompt
+
+
+def test_window_export_cancellation_is_a_distinct_outcome_below_completion(
+    window_with_media, monkeypatch
+):
+    """The window's Cancel reaches the render's token; the answer is not a failure."""
+    window, _tmp_path, _steps = window_with_media
+    encoded = threading.Event()
+    destinations: list[Path] = []
+    dialogs: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda *a, **k: dialogs.append(a[2]))
+    )
+
+    def fake_render(request, on_progress, cancel_event):
+        destinations.append(request.destination)
+        on_progress(ENCODE_CHUNKS_STAGE_END)
+        on_progress(ENCODE_STAGE_END)
+        encoded.set()
+        if not cancel_event.wait(PARK_TIMEOUT):
+            raise AssertionError("the window never asked this export to stop")
+        raise RenderCancelled("cancelled before publication")
+
+    seen = _window_export(window, monkeypatch, fake_render)
+    assert encoded.wait(PARK_TIMEOUT)
+    assert pump_until(lambda: window.export_progress.value() == 900)
+    window.cancel_export_action.trigger()  # the user's own stop
+    assert window.render_controller.wait_finished(20_000)
+
+    assert seen == [450, 900]  # it stopped where it stopped: no claim of completion
+    assert window.export_progress.isVisibleTo(window) is False
+    message = window.statusBar().currentMessage()
+    assert "cancelled" in message.lower()
+    assert "failed" not in message.lower()
+    assert destinations and not destinations[0].exists()
+    assert window.export_action.isEnabled()
+    assert window.cancel_export_action.isEnabled() is False
+    assert dialogs == []  # the user's own stop prompts like a failure never
+
+
+def test_window_export_validation_error_is_a_distinct_outcome_below_completion(
+    window_with_media, monkeypatch
+):
+    """A refused composition says failed, says why, and is not the cancel answer."""
+    window, _tmp_path, _steps = window_with_media
+    encoded = threading.Event()
+    continue_render = threading.Event()
+    shown: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda *a, **k: shown.append(a[2]))
+    )
+
+    def fake_render(request, on_progress, cancel_event):
+        on_progress(ENCODE_CHUNKS_STAGE_END)
+        on_progress(ENCODE_STAGE_END)
+        encoded.set()
+        if not continue_render.wait(PARK_TIMEOUT):
+            raise AssertionError("the test never let this export continue")
+        raise RenderConfigError("this composition cannot be expressed as one FFmpeg job")
+
+    seen = _window_export(window, monkeypatch, fake_render)
+    assert encoded.wait(PARK_TIMEOUT)
+    assert pump_until(lambda: window.export_progress.value() == 900)
+    continue_render.set()
+    assert window.render_controller.wait_finished(20_000)
+
+    assert seen == [450, 900]  # a refusal never reaches completion either
+    assert window.export_progress.isVisibleTo(window) is False
+    message = window.statusBar().currentMessage()
+    assert message.startswith("Export failed")
+    assert "cannot be expressed" in message
+    assert "cancelled" not in message.lower()
+    assert shown == ["this composition cannot be expressed as one FFmpeg job"]
+    assert window.export_action.isEnabled()
+    assert window.cancel_export_action.isEnabled() is False
 
 
 def test_window_refuses_export_without_media(qapp_instance, tmp_path):
