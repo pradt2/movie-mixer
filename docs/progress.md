@@ -8666,3 +8666,56 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   review owns it. (2) The sampler missed every live `-filter_complex` child for the third
   consecutive log; unchanged by design ("do not enhance the sampler"), so those rows stay
   unavailable. DONE.
+
+## TASK_28b — Prepare a seekable, lossless processed audio prefix — DONE
+
+- Outcome: `render/graph.py` opens the clip-processing seam — `GraphBuilder.processed_clip_audio`
+  (the existing `_processed_clip_audio`, now with a named second consumer),
+  `clip_audio_prefix_item` (re-anchors a contribution at sample 0 with `pre_samples` 0 and
+  `samples=N`, leaving `clip_samples`, both fade counts, gain and the source slice exactly as
+  the plan wrote them; refuses anything outside `0 < N <= clip_samples`) and
+  `build_audio_prefix_job`, one **audio-only** FFmpeg job over that same chain: same input
+  `-ss`/`-t`, source-sample cap, `aresample`, `aformat`, `atempo` stages, whole-clip
+  `apad`/`atrim`, fades and gain, final `atrim` at N, `-map` of that one label and
+  `-f f32le`. `RenderJob.duration` is the whole processed clip (`clip_samples / rate`), so
+  `exporter._encode_deadline` is stated for the material the child actually decodes and
+  processes, never for the short range that asked for the prefix. No picture is drawn or encoded.
+  New `render/prepared_audio.py`: `PreparedAudio` (owned path, samples per channel, output rate,
+  canonical layout, channel count, plus derived `byte_size`/`duration`) and
+  `prepare_clip_audio(plan, clip_id, N, asset_paths, sources, partial, ffmpeg, *,
+  recorded_identities, cancel)`. Contract: the caller hands an explicit **partial** path that must
+  not exist; the job runs through `exporter._run` with the caller's token; a descriptor exists only
+  after exit 0 **and** the token still clear **and** the source identity re-checked **and** the file
+  being exactly `N * channels * 4` bytes; every failure path unlinks the partial, so nothing
+  unusable outlives the call. Channel count comes from `normalise_layout` + `LAYOUT_CHANNELS`, so
+  an unsupported layout is refused rather than silently down-mixed. No chunk loop, cache or UI.
+- Acceptance:
+  - sample-exact prefix (`test_a_prepared_prefix_is_the_clips_own_processed_samples`): real 44.1 kHz
+    **AAC** source (three-tone fixture re-encoded at 192 k), clip starting at `origin + 2 s`, tempo
+    25/24, output 48 kHz mono, fades 0.5 s in / 1 s out → `clip_samples` 92 160,
+    `fade_out_start_sample` 44 160, prefix `N = 60 000` inside that ramp; every one of the 60 000
+    prepared floats equals the `FLOAT_PCM` contiguous render of the same plan
+    (`worst == 0.0`), counts equal (prepared 60 000 samples, reference decodes to 92 160), file size
+    exactly 240 000 bytes with no header. Non-vacuity: level over the last 480 prepared samples sits
+    between 0.5× and 0.85× the steady level, and the reference's own last 480 samples are below 10 %
+    of that, so the compared window really is mid-ramp anchored to the clip's end.
+    Red baseline for that claim (one mutation, `clip_samples=N` in the prefix item): same node
+    failed with worst deviation **8.382e-02** over the 60 000 samples, exit 1; reverted.
+  - cancellation (`test_cancelling_preparation_leaves_no_descriptor_and_no_partial`): the existing
+    `Canceller` and `assert_reaped` from `tests/test_render_cancellation.py` with a fake ffmpeg that
+    opens the output it was asked for and then never finishes. The gate is the partial existing
+    (8 192 bytes observed), so the token is set mid-write: `RenderCancelled`, `clip_a.f32` is gone
+    afterwards, the source's `Identity` (size + mtime_ns) is unchanged, the child's pid is
+    reaped, and no `process-runner-*` thread outlives the call (the same autouse check
+    `tests/test_render_cancellation.py` holds over every render child).
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_audio_slice_reuse.py`
+    → **exit 0**, 2 passed in 3.70 s, 0 skipped (ffmpeg/ffprobe 9.0.2 present); the mutation run
+    above was the only other execution of this file: exit 1, "1 failed, 1 passed in 3.70s";
+  - `.venv/bin/ruff check src/video_editor/render/graph.py src/video_editor/render/prepared_audio.py
+    tests/test_audio_slice_reuse.py` → `All checks passed!`, exit 0.
+- Deferred: (1) `exporter.estimate_intermediate_bytes` (render/exporter.py:223) sizes sound with
+  `{"mono": 1, "stereo": 2}.get(layout, 6)` instead of `LAYOUT_CHANNELS`, so a 5.0/7.0/7.1 estimate
+  is under the truth — capacity work, existing follow-up TASK_30a. (2) The supported-layout set and
+  the channel-count table are kept twice (`graph.SUPPORTED_LAYOUTS`, `exporter.LAYOUT_CHANNELS`) and
+  prepared audio now depends on them agreeing; not investigated. DONE.

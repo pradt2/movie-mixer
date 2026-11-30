@@ -119,7 +119,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -1095,6 +1095,90 @@ class GraphBuilder:
             f"[{label}]apad,atrim=start_sample=0:end_sample={self.plan.total_samples}[{out}]"
         )
         return out
+
+    # ------------------------------------------------------------ prepared audio
+    def processed_clip_audio(self, item: AudioItem) -> str:
+        """The seam :mod:`.prepared_audio` uses: one clip's own processed stream.
+
+        Public only because it is the seam a second consumer reads — the same
+        chain the composition writes, without the track placement, the pad to the
+        range or the mix. What makes it reusable is that every count in it is a
+        whole-clip count: see :func:`clip_audio_prefix_item`.
+        """
+        return self._processed_clip_audio(item)
+
+
+def clip_audio_prefix_item(item: AudioItem, samples: int) -> AudioItem:
+    """This contribution, re-anchored at sample 0 and cut to a prefix of it.
+
+    ``samples`` is how much of the clip's **processed output** is wanted, and it
+    must fit inside the clip (``0 < samples <= item.clip_samples``). Everything
+    that decides the processing is left exactly as the plan wrote it — the
+    whole-clip length, both fade counts, the gain and the source slice — and only
+    the range position is moved to the clip's own first sample, so ``pre_samples``
+    is 0. The chain then still reads from ``clip.source_in`` with its source cap,
+    still resamples and re-lays-out at the same counts, still runs the tempo, and
+    still applies both fades across the **whole** clip; the final ``atrim`` is what
+    stops at ``samples``.
+
+    That order is the whole point. A prefix cut from the clip's own processed
+    stream is the same sequence of samples the composition makes for those output
+    positions — including a prefix that stops part-way down a fade, whose ramp is
+    anchored to the clip's end, not to the prefix's. Rebuilding from a *range-local*
+    source read instead re-phases the codec and the tempo and comes out different
+    (measured in TASK_28), which is why nothing here is shortened.
+    """
+    if not 0 < samples <= item.clip_samples:
+        raise RenderConfigError(
+            f"A prepared audio prefix needs 0 < samples <= clip_samples; clip "
+            f"{item.clip.id} produces {item.clip_samples} sample(s) and was asked "
+            f"for {samples}"
+        )
+    return replace(item, start_sample=0, clip_start_sample=0, samples=samples)
+
+
+def build_audio_prefix_job(
+    plan: RenderPlan,
+    asset_paths: dict[str, Path],
+    sources: dict[tuple[str, int], StreamSource],
+    destination: Path,
+    ffmpeg: str,
+    item: AudioItem,
+    prefix_samples: int,
+) -> RenderJob:
+    """One audio-only FFmpeg job: this clip's processed prefix, as raw float PCM.
+
+    Same chain as :func:`build_job` writes for this clip contribution — same input
+    ``-ss``/``-t``, same source sample cap, ``aresample``, ``aformat``, ``atempo``
+    stages, whole-clip length, fades and gain — and the same final cut, here at
+    ``prefix_samples``. No picture is mapped and no second DSP chain is written:
+    there is no other way for a prepared prefix to disagree with the composition.
+
+    The output is ``-f f32le``: headerless interleaved little-endian 32-bit float
+    PCM, one float per channel per sample, so the size is exactly
+    ``samples * channels * 4`` bytes and a reader can address sample *n* of channel
+    *c* by byte offset alone. Nothing is encoded lossily — an intermediate that
+    rounds or pads would put its own error between the clip and the reader.
+
+    :attr:`RenderJob.duration` is the **whole clip's** processed length, not the
+    prefix's: the child decodes the clip from its own source start and processes
+    all of it before the cut, so the runner's deadline has to be stated for that
+    work rather than for the short range that asked for the prefix.
+    """
+    builder = GraphBuilder(plan, asset_paths, sources, ffmpeg)
+    label = builder.processed_clip_audio(clip_audio_prefix_item(item, prefix_samples))
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    for group in builder.inputs:
+        args.extend(group)
+    args.extend(["-filter_complex", ";".join(builder.filter_parts)])
+    args.extend(["-map", f"[{label}]"])
+    args.extend(["-f", "f32le", str(destination)])
+    return RenderJob(
+        args=args,
+        duration=F(item.clip_samples, plan.quantisation.sample_rate),
+        video_items=0,
+        audio_items=1,
+    )
 
 
 def build_job(
