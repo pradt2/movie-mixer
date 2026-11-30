@@ -7189,3 +7189,23 @@ BLOCKED
     -> 20 passed, 0 failed, 0 skipped, exit 0, 9.53 s.
   - `ruff check tests/conftest.py tests/test_gui_smoke.py` -> All checks passed!, exit 0.
 - Deferred: none.
+
+## TASK_22c-fix4 — Destroy the actual application window before Qt exits — DONE
+
+- Outcome: after `run_app` establishes that every owner is released, it schedules
+  `MainWindow.deleteLater()` and explicitly delivers `DeferredDelete` before returning.
+  The deferred-close and watchdog paths still leave an unreleased window live.
+- Acceptance:
+  - `test_run_app_destroys_its_window_before_qapp_exits` captures the real `MainWindow`
+    created by `run_app`, schedules a normal close with `QTimer`, confines recovery/cache
+    directories to `tmp_path`, and asserts `shiboken6.isValid` is false after `run_app`
+    returns. Red baseline before the product fix: the test failed with "run_app returned
+    while its MainWindow was still alive".
+  - Existing deferred-close/owner shutdown regressions remain green and no owner window is
+    force-deleted before release.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_gui_smoke.py tests/test_window_shutdown.py`
+    -> 25 passed, 0 failed, 0 skipped, exit 0, 13.24 s.
+  - `ruff check src/video_editor/ui/main_window.py tests/test_gui_smoke.py`
+    -> All checks passed!, exit 0.
+- Deferred: none.

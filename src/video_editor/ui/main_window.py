@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, Qt, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -3500,6 +3500,12 @@ def run_app(argv: list[str] | None = None) -> int:
         app.exec()
     if window._media_released:
         window.deleteLater()
-    for _ in range(5):
-        app.processEvents()
+        for _ in range(5):
+            app.processEvents()
+        # Leaving the event loop may have already happened, so ``processEvents`` is
+        # not sufficient to deliver a deferred delete. Force it here, while the
+        # application object still owns the GUI-thread teardown order.
+        QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+        for _ in range(5):
+            app.processEvents()
     return code

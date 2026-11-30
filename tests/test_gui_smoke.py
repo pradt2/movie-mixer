@@ -58,6 +58,35 @@ def test_one_failed_release_is_reported_without_destroying_another_window(
         assert not shiboken6.isValid(failed), "the test did not clean up its own window"
 
 
+def test_run_app_destroys_its_window_before_qapp_exits(
+    qapp_instance: QApplication, monkeypatch, tmp_path
+):
+    """A normal application quit must release the real window, not leave it alive."""
+    import shiboken6
+    from PySide6.QtCore import QTimer
+
+    from video_editor.ui.main_window import run_app
+
+    monkeypatch.setenv("VIDEO_EDITOR_PREVIEW_DIR", str(tmp_path / "previews"))
+    monkeypatch.setenv("VIDEO_EDITOR_RECOVERY_DIR", str(tmp_path / "recovery"))
+    monkeypatch.setenv("VIDEO_EDITOR_AUTOSAVE_SECONDS", "0")
+    created: list[MainWindow] = []
+    show = MainWindow.show
+
+    def show_and_close(self):
+        created.append(self)
+        QTimer.singleShot(10, self.close)
+        return show(self)
+
+    monkeypatch.setattr(MainWindow, "show", show_and_close, raising=False)
+
+    assert run_app([]) == 0
+    assert len(created) == 1, "run_app did not construct its application window"
+    assert not shiboken6.isValid(created[0]), (
+        "run_app returned while its MainWindow was still alive"
+    )
+
+
 def test_main_window_launches(qapp_instance: QApplication):
     window = MainWindow()
     window.show()
