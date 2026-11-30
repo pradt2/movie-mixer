@@ -7903,3 +7903,92 @@ test file was changed in this task.
     script writes its stand-in files into a fresh temp dir, so the script's "the fingerprint keys
     below repeat run to run" note and TASK_24-core's key-reproducibility claim are not accurate
     (`scaling-ids.log:19-20`). DONE.
+
+## TASK_25b — Half-open timeline queries answered from the snapshot's interval view — DONE
+
+- Outcome: `core/model.py` gained `_TrackIntervals`, one per track: that track's clips
+  sorted by `(output_start, position in project.clips)` with parallel `starts`, `ends`
+  and `max_ends` (running maximum) plus each entry's position in `project.clips`.
+  `_IdIndex` builds it in the same pass that already grouped clips by track, and it
+  replaces `clips_by_track`, whose order it reproduces exactly, so a snapshot still owns
+  one lazily built snapshot-local view (`_id_index`) and `replace()`/`with_clips` still
+  give every new snapshot a fresh one. `video_clip_at` bisects each enabled video track
+  in `tracks` order and takes the project-first covering entry; `audio_clips_at` walks
+  the track groups, resolving each through `tracks_by_id` — so the *first* record with an
+  id decides mute/enable and an orphan `track_id` still makes no sound — and sorts hits by
+  project position; `clips_in_interval` bisects one group or all of them and sorts the
+  same way, keeping project order, muted/disabled/orphan inclusion and the zero-width
+  point probe. `covering` bisects right while `overlapping` bisects left on purpose: a clip
+  starting exactly at the probe covers the point but is not matched by the zero-width
+  window, which is the pinned asymmetry. The walk steps back only while `max_ends` reaches,
+  so it is exact for an overlapping (invalid) track too. `output_end` stays a max scan;
+  `render/plan.py`'s own sweep is untouched.
+- Acceptance:
+  - Seeded batch against the independent linear references, compared **by identity**:
+    new `tests/test_query_index.py` builds 24 valid compositions from seed 25 (233 clips,
+    97 tracks, `validate_project` `== []` on every one) and reuses the
+    `tests/test_query_reference.py` references rather than rewriting them.
+    `test_seeded_batch_point_queries_match_the_references` — 1 429 point probes, each
+    checked for `video_clip_at` and `audio_clips_at`;
+    `test_seeded_batch_range_queries_match_the_references` — 27 045 `clips_in_interval`
+    comparisons (4 165 windows, each asked unfiltered, with every track of that project
+    and with an unknown id);
+    `test_seeded_batch_track_order_and_output_end_match_the_references` — `clips_on_track`
+    order from the new arrays plus `output_end`.
+    `test_seeded_batch_is_valid_and_exercises_the_states_under_test` pins the batch's own
+    counts (18 muted and 19 disabled tracks, 213 stacked-video probes, 133 multi-track
+    audio probes, 117 black probes, all four catalogue streams used, one edition at
+    origin 1/2), so the comparison cannot pass on an empty fixture.
+  - Targeted boundaries with hand-pinned ids:
+    `test_overlapping_and_tied_clips_on_one_track_answer_in_project_order` (one track, a
+    later start listed second, and equal starts: the project-first clip wins, where a bare
+    bisect answers the other; the overlap is still reported by `validate_project`),
+    `test_hits_come_back_in_project_order_not_output_order` (a track's hits would come back
+    in start order without the position sort),
+    `test_exact_fractional_edges_are_both_point_and_range_boundaries` (a 24/25 clip ends at
+    125/12: inside at −1/1000, outside at the exact edge, for both probes and windows),
+    `test_zero_width_and_reversed_windows_stay_point_probes`,
+    `test_track_state_asymmetry_survives_indexing` (orphan clip silent but returned by the
+    range; two `Track` records sharing an id, the first one's mute decides),
+    `test_empty_compositions_and_unknown_filters_answer_empty`.
+  - Edit/relink/undo answer for the current immutable snapshot:
+    `test_queries_answer_for_the_current_snapshot_after_edit_relink_and_undo` moves a clip,
+    mutes a track, relinks an asset and removes a clip through `ProjectSession`; each of
+    the five snapshots is checked against the reference of *its own* tuples (4 times ×
+    2 windows × 4 track filters, plus both point queries), with
+    `moved.video_clip_at(F(5)) is None` while `base.video_clip_at(F(5)) is base.clips[0]`,
+    `relinked.clips is moved.clips` with the fresh index borrowing those records, and
+    undos returning `relinked`, `muted` and `moved` still answering their own questions.
+  - Query portion of the TASK_24 benchmark re-run once (seed 24, median of 5, each row is
+    the whole fixed workload; `/tmp/opencode/task25b/scaling-queries.log`). Before → after
+    at 10k: `video_clip_at` 25.26 ms → 75.0 µs, `audio_clips_at` 121.41 ms → 416.7 µs,
+    `clips_in_interval` 161.50 ms → 1.72 ms, `clips_in_interval(track)` 4.08 ms → 12.1 µs,
+    `output_end` 24.55 → 24.45 ms (still a scan). At 1k 3.52/9.16/15.04/0.98 ms and 2.28 ms
+    → 44.1/113.6/254.7/10.7 µs and 2.26 ms; at 5k 14.38/55.59/80.76/2.99 ms and 12.37 ms →
+    60.3/246.9/915.3/12.3 µs and 12.01 ms. The growth block for 1k→10k now reads
+    1.7×/3.7×/6.8×/1.1× (it read 7.2×/13.3× for the two point rows): `audio_clips_at`
+    follows the track count (3→10 audio tracks) instead of the clip count, and
+    `clips_in_interval` follows hits (840 clips in `[1200..1800)`) instead of total clips.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_core_model.py tests/test_timeline.py tests/test_query_reference.py
+    tests/test_query_index.py` → exit 0, 48 passed in 1.63 s
+    (`/tmp/opencode/task25b/pytest.log`): 14 + 9 + 14 existing plus 11 new, no skips.
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/project_scaling.py --section queries`
+    → exit 0, one run, full stdout `/tmp/opencode/task25b/scaling-queries.log`. The one
+    index build per snapshot is absorbed by the first timed repeat of the first row
+    (`worst` 3.54 ms at 1k, 19.54 ms at 5k, 38.09 ms at 10k against TASK_25's 6.36 ms for
+    the id maps alone): the interval arrays compute each clip's `output_end` once per
+    snapshot, which is 10 000 rational divisions, instead of per query. Whole-process memory
+    (never a section row): RSS after each fixture 27.3/29.5/32.3 MiB — read before any
+    index exists — after that size's sections and a gc 27.7/31.3/33.6 MiB, run peak `VmHWM`
+    39.0 MiB; that run covers a different section set than TASK_24-core (34.2 MiB) and
+    TASK_25 (36.4 MiB), so none of it is attributed to the interval view.
+  - `.venv/bin/ruff check src/video_editor/core/model.py tests/test_query_index.py` →
+    `All checks passed!`, exit 0.
+- Deferred: (1) the scaling script's wording still describes the scans for these rows —
+    the `video_clip_at` and `audio_clips_at` row details (`:513-514`, `:521`) and
+    `HOT_PATHS` (`:656-661`) — extending TASK_25's Deferred (1); the workload is unchanged,
+    so the numbers above stay comparable. (2) `Project.output_end()` remains a max scan and
+    is now the dominant query row at 10k (24.45 ms, 10.8× for 10× clips); the task allows
+    leaving it and no task owns indexing it. DONE.

@@ -15,13 +15,16 @@ Semantics (binding, from AGENTS.md):
 - Output end = maximum end of *all* clips (including muted/disabled tracks)
   so toggles do not shift duration; empty composition has duration zero.
 - Stable-id lookups (``clip``, ``track``, ``source``, ``clips_on_track``,
-  ``linked_clips``) use maps built once per immutable snapshot (TASK_25), so
-  they answer with the records that snapshot carries. Interval/point queries are
-  still scans of ``clips`` (TASK_25b).
+  ``linked_clips``) use maps built once per immutable snapshot (TASK_25) and the
+  point/range queries (``video_clip_at``, ``audio_clips_at``,
+  ``clips_in_interval``) bisect that same snapshot's per-track sorted intervals
+  (TASK_25b), so every answer is one of the records that snapshot carries.
+  ``output_end`` stays a max scan over ``clips``.
 """
 
 from __future__ import annotations
 
+import bisect
 import functools
 import uuid
 from collections import defaultdict
@@ -29,7 +32,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
 
-from .timeutils import ZERO, overlaps
+from .timeutils import ZERO
 
 
 class TrackKind(Enum):
@@ -185,8 +188,89 @@ def envelope_gain(clip: Clip, output_time: Fraction) -> Fraction:
 
 
 @dataclass(frozen=True)
+class _TrackIntervals:
+    """One track's output intervals, sorted, plus the bisect aids (TASK_25b).
+
+    One entry per position of ``project.clips`` that names this track, ordered by
+    ``(output_start, position)`` — the same order ``clips_on_track`` answers,
+    because that is a stable sort of project order by start, so equal starts keep
+    project order. ``positions`` records where each entry came from in
+    ``project.clips``, which is the order the multi-clip queries must return.
+
+    ``max_ends[j]`` is the largest end at or before ``j`` (a running maximum). A
+    walk starts at the last entry that can still match and steps back only while
+    that maximum reaches: an entry beyond it cannot cover the point or cross the
+    window, so the walk reads the matching entries instead of the whole track.
+
+    Nothing here assumes the entries do not overlap. Clips on one track never
+    overlap in a valid composition, but a lookup must still answer what a linear
+    scan answers for a composition that does overlap, so both walks collect *all*
+    matching entries and the caller picks the one that comes first in
+    ``project.clips``.
+    """
+
+    clips: tuple[Clip, ...]
+    starts: tuple[Fraction, ...]
+    ends: tuple[Fraction, ...]
+    max_ends: tuple[Fraction, ...]
+    positions: tuple[int, ...]
+
+    @classmethod
+    def build(cls, entries: list[tuple[int, Clip]]) -> _TrackIntervals:
+        entries.sort(key=lambda entry: (entry[1].output_start, entry[0]))
+        clips = tuple(clip for _position, clip in entries)
+        starts = tuple(clip.output_start for clip in clips)
+        ends = tuple(clip.output_end for clip in clips)  # each clip's end, once
+        highest: list[Fraction] = []
+        top = ZERO  # every clip end is positive, so this starts the running max
+        for end in ends:
+            if end > top:
+                top = end
+            highest.append(top)
+        return cls(
+            clips=clips,
+            starts=starts,
+            ends=ends,
+            max_ends=tuple(highest),
+            positions=tuple(position for position, _clip in entries),
+        )
+
+    def covering(self, output_time: Fraction) -> list[tuple[int, Clip]]:
+        """Entries whose half-open interval contains ``output_time``.
+
+        An entry starting exactly at ``output_time`` counts (``start <= t``),
+        which is what ``Clip.covers`` does and is *not* the same set as
+        ``overlapping(t, t)``: a zero-width window matches only clips strictly
+        containing the instant. The two probes stay separate for that reason.
+        """
+        found: list[tuple[int, Clip]] = []
+        index = bisect.bisect_right(self.starts, output_time) - 1
+        while index >= 0 and self.max_ends[index] > output_time:
+            if self.ends[index] > output_time:
+                found.append((self.positions[index], self.clips[index]))
+            index -= 1
+        return found
+
+    def overlapping(self, start: Fraction, end: Fraction) -> list[tuple[int, Clip]]:
+        """Entries half-open-crossing ``[start, end)``: ``clip_start < end`` and
+        ``start < clip_end``.
+
+        The window may be empty or reversed, and the same two comparisons decide
+        it, because that is the test the linear scan made: a zero-width window is
+        a point probe of the clips strictly containing it, not an empty match.
+        """
+        found: list[tuple[int, Clip]] = []
+        index = bisect.bisect_left(self.starts, end) - 1
+        while index >= 0 and self.max_ends[index] > start:
+            if self.ends[index] > start:
+                found.append((self.positions[index], self.clips[index]))
+            index -= 1
+        return found
+
+
+@dataclass(frozen=True)
 class _IdIndex:
-    """Stable-id maps for one immutable snapshot (TASK_25).
+    """The lookups one immutable snapshot answers from (TASK_25, TASK_25b).
 
     Built once per :class:`Project` from its own record tuples, and holding only
     references to those same records: an entry ``is`` the record that snapshot
@@ -195,16 +279,17 @@ class _IdIndex:
     fresh index of its own.
 
     Every map keeps the first record of a repeated id/key, which is what a linear
-    scan returns. ``clips_by_track`` holds each track's clips in output order
-    (a stable sort of project order, so a tie keeps project order) and
-    ``clips_by_link_group`` holds each group in project order; a clip with a
-    ``link_group`` is always a member of its own group's entry.
+    scan returns. ``intervals_by_track`` holds each track's clips in output order
+    (a stable sort of project order, so a tie keeps project order) as the sorted
+    intervals the queries bisect, and ``clips_by_link_group`` holds each group in
+    project order; a clip with a ``link_group`` is always a member of its own
+    group's entry.
     """
 
     tracks_by_id: dict[str, Track]
     clips_by_id: dict[str, Clip]
     sources_by_key: dict[tuple[str, int], StreamSource]
-    clips_by_track: dict[str, tuple[Clip, ...]]
+    intervals_by_track: dict[str, _TrackIntervals]
     clips_by_link_group: dict[str, tuple[Clip, ...]]
 
     @classmethod
@@ -213,11 +298,11 @@ class _IdIndex:
         for track in project.tracks:
             tracks.setdefault(track.id, track)
         clips: dict[str, Clip] = {}
-        by_track: dict[str, list[Clip]] = defaultdict(list)
+        by_track: dict[str, list[tuple[int, Clip]]] = defaultdict(list)
         by_group: dict[str, list[Clip]] = defaultdict(list)
-        for clip in project.clips:
+        for position, clip in enumerate(project.clips):
             clips.setdefault(clip.id, clip)
-            by_track[clip.track_id].append(clip)
+            by_track[clip.track_id].append((position, clip))
             if clip.link_group is not None:
                 by_group[clip.link_group].append(clip)
         sources: dict[tuple[str, int], StreamSource] = {}
@@ -227,8 +312,8 @@ class _IdIndex:
             tracks_by_id=tracks,
             clips_by_id=clips,
             sources_by_key=sources,
-            clips_by_track={
-                track_id: tuple(sorted(on_track, key=lambda c: c.output_start))
+            intervals_by_track={
+                track_id: _TrackIntervals.build(on_track)
                 for track_id, on_track in by_track.items()
             },
             clips_by_link_group={
@@ -249,7 +334,7 @@ class Project:
     # ------------------------------------------------------------- lookups
     @functools.cached_property
     def _id_index(self) -> _IdIndex:
-        """The snapshot's id maps, built on first use (TASK_25).
+        """The snapshot's id maps and interval view, built on first use.
 
         Not a dataclass field: ``Project`` equality, hashing and serialization
         stay exactly the field tuples they were. The build reads only the
@@ -268,7 +353,8 @@ class Project:
         return self._id_index.sources_by_key.get((asset_id, stream_index))
 
     def clips_on_track(self, track_id: str) -> tuple[Clip, ...]:
-        return self._id_index.clips_by_track.get(track_id, ())
+        intervals = self._id_index.intervals_by_track.get(track_id)
+        return () if intervals is None else intervals.clips
 
     def linked_clips(self, clip_id: str) -> tuple[Clip, ...]:
         clip = self.clip(clip_id)
@@ -286,38 +372,63 @@ class Project:
 
     def video_clip_at(self, output_time: Fraction) -> Clip | None:
         """Winning picture at ``output_time``: topmost enabled track wins."""
+        index = self._id_index
         for track in self.tracks:  # tracks[0] is the top of the stack
             if track.kind is not TrackKind.VIDEO or not track.enabled:
                 continue
-            for clip in self.clips:
-                if clip.track_id == track.id and clip.covers(output_time):
-                    return clip
+            intervals = index.intervals_by_track.get(track.id)
+            if intervals is None:
+                continue
+            covering = intervals.covering(output_time)
+            if covering:
+                # the first covering clip in project order, as the scan returned
+                return min(covering, key=lambda hit: hit[0])[1]
         return None
 
     def audio_clips_at(self, output_time: Fraction) -> tuple[Clip, ...]:
-        """All sounding audio contributions at ``output_time``."""
-        result = []
-        for clip in self.clips:
-            track = self.track(clip.track_id)
+        """All sounding audio contributions at ``output_time``.
+
+        Contributions come in project clip order, and a clip whose ``track_id``
+        resolves to no track makes no sound (its track state is unknown), so the
+        track is resolved through the same first-record map ``track()`` uses.
+        """
+        index = self._id_index
+        found: list[tuple[int, Clip]] = []
+        for track_id, intervals in index.intervals_by_track.items():
+            track = index.tracks_by_id.get(track_id)
             if (
                 track is not None
                 and track.kind is TrackKind.AUDIO
                 and track.enabled
                 and not track.muted
-                and clip.covers(output_time)
             ):
-                result.append(clip)
-        return tuple(result)
+                found.extend(intervals.covering(output_time))
+        found.sort(key=lambda hit: hit[0])
+        return tuple(clip for _position, clip in found)
 
     def clips_in_interval(
         self, start: Fraction, end: Fraction, track_id: str | None = None
     ) -> tuple[Clip, ...]:
-        return tuple(
-            c
-            for c in self.clips
-            if (track_id is None or c.track_id == track_id)
-            and overlaps(c.output_start, c.output_end, start, end)
-        )
+        """Clips half-open-crossing ``[start, end)``, in project clip order.
+
+        A track filter here compares ``clip.track_id`` only: it never resolves the
+        track, so clips on a muted, disabled or missing track are still returned —
+        unlike ``audio_clips_at``.
+        """
+        index = self._id_index
+        if track_id is None:
+            groups = index.intervals_by_track.values()
+        else:
+            single = index.intervals_by_track.get(track_id)
+            if single is None:
+                return ()
+            groups = (single,)
+        hits: list[tuple[int, Clip]] = []
+        for intervals in groups:
+            hits.extend(intervals.overlapping(start, end))
+        # one track's hits come out in output order; the query owes project order
+        hits.sort(key=lambda hit: hit[0])
+        return tuple(clip for _position, clip in hits)
 
     def with_clips(self, clips: tuple[Clip, ...]) -> Project:
         return replace(self, clips=clips)
