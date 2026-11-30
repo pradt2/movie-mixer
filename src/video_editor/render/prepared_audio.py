@@ -30,6 +30,12 @@ The contract this module owns:
 * **Layout is stated, never guessed.** The channel count comes from the plan's
   normalised layout, the same layout the graph pins with ``aformat``; an unsupported
   layout is refused by that normalisation rather than quietly down-mixed.
+* **A store publishes only complete entries it owns** (TASK_28b-cache).
+  :class:`PreparedAudioCache` keeps the entries a window prepared in a directory it
+  created, charges the exact bytes and entry count *before* a writer decodes anything,
+  pins a file with a read lease, and removes only files it handed out itself — never a
+  file from an earlier run and never anything it did not create.
+
 * **Identity is what reuse keys on** (TASK_28b-key). :func:`prepared_clip_key` names
   "this clip's complete processed sound" from records alone — the clip and stream it
   came from, the asset's resolved path and the identity
@@ -46,16 +52,21 @@ start, so the key deliberately holds the whole-clip context and nothing range-lo
 
 from __future__ import annotations
 
+import contextlib
+import re
+import shutil
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from uuid import uuid4
 
 from ..core.model import Clip, StreamSource
 from ..fs.identity import Identity, check
 from .cache import SEMANTICS_VERSION
-from .exporter import RenderCancelled, RenderError, _run
+from .exporter import TEMP_MARGIN_BYTES, RenderCancelled, RenderError, _run
 from .graph import (
     BYTES_PER_SAMPLE,
     LAYOUT_CHANNELS,
@@ -353,3 +364,443 @@ def prepare_clip_audio(
         channel_layout=layout,
         channels=channels,
     )
+
+
+# ------------------------------------------------------------------ the store
+
+
+#: Provisional budgets for one window's store (TASK_28b-cache). One 120-minute clip is
+#: about 2.58 GiB of 48 kHz float32 stereo and about 7.72 GiB in 5.1, so the byte cap is
+#: what usually bites and the count cap is there for many shorter clips. Both are
+#: constructor arguments; the user-facing disk budget policy stays TASK_30a/37d.
+DEFAULT_PREPARED_BYTES = 16 * 1024 * 1024 * 1024
+DEFAULT_PREPARED_ENTRIES = 64
+
+#: The writer's staging path stays the entry's path: ``prepare_clip_audio`` already owns
+#: a partial path it was told to create and never rename.
+_PARTIAL_SUFFIX = ".partial.f32"
+#: Only files this store created carry this name shape, and only inside its own ``root``.
+_OWNED_NAME = re.compile(rf"^prepared-[0-9a-f]{{32}}{re.escape(_PARTIAL_SUFFIX)}$")
+
+
+class PreparedAudioRefused(RenderError):
+    """This store cannot take the work, so the caller must use another path.
+
+    A refusal is never an approximation and never a half-result: it leaves no new file,
+    no charge and no entry behind, so the caller can fall back to the ordinary exact
+    render path (TASK_28b2 turns it into a render warning).
+    """
+
+
+@dataclass(frozen=True)
+class PreparedEntry:
+    """One complete prepared clip that this store owns."""
+
+    key: PreparedClipKey
+    prepared: PreparedAudio
+
+    @property
+    def path(self) -> Path:
+        return self.prepared.path
+
+
+@dataclass(eq=False)
+class PreparedLease:
+    """A read pin on one entry instance (TASK_28b-cache).
+
+    It is not a key, and two leases for one key are not interchangeable:
+    :meth:`PreparedAudioCache.release` takes this exact object, so handing a lease back
+    never unpins a file another reader is still using, and releasing the same lease
+    twice does nothing the second time. While any lease is held the entry is not
+    evictable and its file is never removed.
+    """
+
+    entry: PreparedEntry
+    released: bool = False
+
+    @property
+    def key(self) -> PreparedClipKey:
+        return self.entry.key
+
+    @property
+    def prepared(self) -> PreparedAudio:
+        return self.entry.prepared
+
+    @property
+    def path(self) -> Path:
+        return self.entry.path
+
+
+@dataclass(eq=False)
+class PreparedReservation:
+    """One writer's claim on a new path and an exact budget (TASK_28b-cache).
+
+    :attr:`partial` is the path the store created for this writer alone — the same
+    caller-owned "partial path that must not exist yet" convention
+    :func:`prepare_clip_audio` uses — and it becomes the entry's path when the result is
+    committed. :attr:`budget_bytes` is what the complete clip will cost, computed from
+    the key before anything is decoded, so the bytes are spoken for across the whole
+    preparation.
+    """
+
+    key: PreparedClipKey
+    partial: Path
+    budget_bytes: int
+
+
+@dataclass
+class _EntryState:
+    """One stored entry: its record, its byte charge, and how many readers pin it."""
+
+    record: PreparedEntry
+    charge: int
+    leases: int = 0
+
+
+class PreparedAudioCache:
+    """A window-private store of complete processed clips, bounded in bytes and entries.
+
+    Everything about it is deliberately narrow (TASK_28b-cache):
+
+    * **One directory, one window.** It writes only inside ``root``, which it creates,
+      using names it generated itself from :func:`uuid4`. It never scans the directory,
+      so a file from an earlier run is not adopted as an entry — and not deleted either,
+      because it is not this store's. Nothing outside ``root``, and nothing whose name
+      this store did not issue, is ever removed: a user's file sitting in the same
+      directory survives every eviction, abort and failed publication.
+    * **A lookup answers with a lease, not a path.** :meth:`acquire` pins what it hands
+      out and :meth:`release` takes back the exact lease it gave, so a reader can never
+      have its file removed underneath it.
+    * **A writer pays before it decodes.** :meth:`reserve` registers the reservation,
+      its byte charge and its unique path, evicting least-recently-used *unleased*
+      complete entries first, and refuses — without writing anything — if the entry is
+      already present, already being written, cannot fit because everything else is in
+      use, or if the volume's actual free space (measured with the same
+      :data:`~video_editor.render.exporter.TEMP_MARGIN_BYTES` the exporter insists on)
+      would not hold it. :meth:`commit` then re-checks the result against the key and
+      publishes only that reservation's own file; :meth:`abort` takes back the charge
+      and removes only that partial.
+    * **One writer per key, and nobody waits.** A second :meth:`reserve` for a key that
+      already has an entry or a live reservation is refused outright. There is no worker,
+      no queue, and no lock held across FFmpeg work: the lock covers the bookkeeping maps
+      and the retirement of files this store owns (which must happen before free space is
+      measured), so a long preparation never blocks another request.
+
+    Entry *counts* include live reservations: a clip being prepared occupies a slot and a
+    byte charge that a competing request must be told about, which is what makes
+    :attr:`total_bytes` and :attr:`entry_count` exact rather than optimistic.
+    Lifecycle — clearing the store while a job still holds leases, and closing it after
+    the window's owners have joined — is TASK_28b-clear's.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        max_bytes: int = DEFAULT_PREPARED_BYTES,
+        max_entries: int = DEFAULT_PREPARED_ENTRIES,
+    ) -> None:
+        if max_bytes <= 0 or max_entries <= 0:
+            raise ValueError("prepared-audio budgets must be positive")
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = int(max_bytes)
+        self.max_entries = int(max_entries)
+        self._lock = threading.RLock()  # reentrant: retiring an entry deletes its file under it
+        #: least-recently-used first; touched by ``acquire`` and by ``commit``
+        self._entries: OrderedDict[PreparedClipKey, _EntryState] = OrderedDict()
+        self._reservations: dict[PreparedClipKey, PreparedReservation] = {}
+        #: the paths this store issued and has not removed: entries plus live partials
+        self._issued: set[Path] = set()
+        self._stored_bytes = 0
+        self._reserved_bytes = 0
+
+    # ------------------------------------------------------------------- reading
+    def acquire(self, key: PreparedClipKey) -> PreparedLease | None:
+        """Pin the complete entry for *key*, or None when there is no usable one.
+
+        An entry whose file has gone, or no longer has the exact size it was published
+        with, is dropped and answers as a miss: the store never hands out a path that
+        cannot give the samples its descriptor claims.
+        """
+        with self._lock:
+            state = self._entries.get(key)
+            if state is None:
+                return None
+            if self._size_on_disk(state.record.path) != state.charge:
+                self._retire(key, state, delete=True)
+                return None
+            self._entries.move_to_end(key)
+            state.leases += 1
+            return PreparedLease(entry=state.record)
+
+    def release(self, lease: PreparedLease) -> None:
+        """Give back one lease, and nothing else. Releasing it again does nothing."""
+        if lease.released:
+            return
+        lease.released = True
+        with self._lock:
+            state = self._entries.get(lease.key)
+            if state is not None and state.record is lease.entry and state.leases:
+                state.leases -= 1
+
+    # ------------------------------------------------------------------ writing
+    def reserve(self, key: PreparedClipKey) -> PreparedReservation:
+        """Claim a fresh path and an exact byte/count budget for one writer of *key*.
+
+        Raises :class:`PreparedAudioRefused` — having created nothing and charged
+        nothing — when the store already holds this entry complete, when another writer
+        already holds it, when the budget cannot hold another entry because what is
+        there is in use, or when the volume lacks the bytes plus the usual margin. On
+        success the charge and the path are registered, so the space is spoken for
+        before the caller starts decoding.
+        """
+        channels = LAYOUT_CHANNELS.get(key.channel_layout)
+        if channels is None:
+            raise PreparedAudioRefused(
+                f"Channel layout {key.channel_layout!r} has no known channel count: "
+                "its prepared audio cannot be sized, so it cannot be stored"
+            )
+        budget = key.clip_samples * channels * BYTES_PER_SAMPLE
+        with self._lock:
+            if key in self._entries:
+                raise PreparedAudioRefused(
+                    "this store already holds the complete clip for this key: acquire "
+                    "it instead of preparing it again"
+                )
+            if key in self._reservations:
+                raise PreparedAudioRefused(
+                    "another writer already holds this entry; the store never prepares "
+                    "the same clip twice at once and never waits for one"
+                )
+            pinned_bytes = sum(s.charge for s in self._entries.values() if s.leases)
+            pinned_count = sum(1 for s in self._entries.values() if s.leases)
+            if (
+                pinned_bytes + self._reserved_bytes + budget > self.max_bytes
+                or pinned_count + len(self._reservations) + 1 > self.max_entries
+            ):
+                raise PreparedAudioRefused(
+                    f"no room in this store for another {budget} byte entry: "
+                    f"{pinned_bytes + self._reserved_bytes} bytes and "
+                    f"{pinned_count + len(self._reservations)} entries are already held "
+                    f"by entries in use, out of {self.max_bytes} bytes and "
+                    f"{self.max_entries} entries, and this store never evicts what a "
+                    "reader is using or a writer is filling"
+                )
+            # evicting our own files happens inside the lock because the free-space
+            # measurement below has to see the room they give back
+            self._make_room(budget)
+            try:
+                free = shutil.disk_usage(self.root).free
+            except OSError as exc:  # pragma: no cover - unreadable mount point
+                raise PreparedAudioRefused(
+                    f"cannot check free space for {self.root}: {exc}"
+                ) from exc
+            if budget + TEMP_MARGIN_BYTES > free:
+                raise PreparedAudioRefused(
+                    f"storing this entry needs {budget} bytes plus the "
+                    f"{TEMP_MARGIN_BYTES} byte margin, and only {free} bytes are free "
+                    f"on {self.root}"
+                )
+            reservation = PreparedReservation(
+                key=key,
+                partial=self._new_partial_locked(),
+                budget_bytes=budget,
+            )
+            self._issued.add(reservation.partial)
+            self._reservations[key] = reservation
+            self._reserved_bytes += budget
+            return reservation
+
+    def commit(
+        self, reservation: PreparedReservation, prepared: PreparedAudio
+    ) -> PreparedLease:
+        """Publish *prepared* as the entry *reservation* paid for, and pin it.
+
+        Every promise the key makes is checked against what is actually on disk before
+        anything is registered: that the bytes are at the reserved path at all, that the
+        descriptor is the **complete** clip this key names
+        (:meth:`PreparedClipKey.holds_the_complete_clip`) in the rate, layout and channel
+        count that layout implies, that the file holds exactly the bytes that adds up to,
+        and that the source is still the file the key was built from. Anything else
+        raises, removes the store's own partial and returns the charge, so a truncated or
+        mismatched result can never become a hit.
+
+        The writer gets a lease on what it published: the file it is about to read is
+        pinned until it releases, so a competing request cannot evict a result that was
+        just paid for.
+        """
+        with self._lock:
+            if self._reservations.get(reservation.key) is not reservation:
+                raise PreparedAudioRefused(
+                    f"{reservation.partial} is not a live reservation of this store for "
+                    "this key: an old or foreign reservation publishes nothing"
+                )
+            problem = self._why_unpublishable(reservation, prepared)
+            if problem is None:
+                state = _EntryState(
+                    record=PreparedEntry(key=reservation.key, prepared=prepared),
+                    charge=reservation.budget_bytes,
+                    leases=1,
+                )
+                self._entries[reservation.key] = state
+                self._entries.move_to_end(reservation.key)
+                del self._reservations[reservation.key]
+                self._reserved_bytes -= reservation.budget_bytes
+                self._stored_bytes += reservation.budget_bytes
+                return PreparedLease(entry=state.record)
+            del self._reservations[reservation.key]
+            self._reserved_bytes -= reservation.budget_bytes
+        # the writer's bytes are only ever this store's own partial: it goes back with
+        # the charge, so nothing that failed these checks can be read as a hit
+        self._remove(reservation.partial)
+        raise PreparedAudioRefused(
+            f"prepared audio cannot be stored for this clip: {problem}"
+        )
+
+    def abort(self, reservation: PreparedReservation) -> None:
+        """Give up one reservation: its charge returns and its own partial is removed.
+
+        Idempotent, and tied to this object — an older reservation of the same key (one
+        already committed or aborted, or one from another store) gives up nothing, so a
+        late abort cannot cut short the entry or partial that replaced it.
+        """
+        with self._lock:
+            if self._reservations.get(reservation.key) is not reservation:
+                return
+            del self._reservations[reservation.key]
+            self._reserved_bytes -= reservation.budget_bytes
+        self._remove(reservation.partial)
+
+    # --------------------------------------------------------------- accounting
+    @property
+    def total_bytes(self) -> int:
+        """Bytes charged, live reservations included."""
+        return self._stored_bytes + self._reserved_bytes
+
+    @property
+    def reserved_bytes(self) -> int:
+        """Bytes held by writers that have not published anything yet."""
+        return self._reserved_bytes
+
+    @property
+    def entry_count(self) -> int:
+        """Stored entries plus live reservations: everything holding a slot."""
+        return len(self._entries) + len(self._reservations)
+
+    def keys(self) -> tuple[PreparedClipKey, ...]:
+        """Stored keys only, least-recently-used first."""
+        with self._lock:
+            return tuple(self._entries)
+
+    def leases_of(self, key: PreparedClipKey) -> int:
+        """How many read leases pin the stored entry for *key*."""
+        with self._lock:
+            state = self._entries.get(key)
+            return 0 if state is None else state.leases
+
+    def owns(self, path: Path) -> bool:
+        """Whether *path* is a file this store issued and has not removed."""
+        with self._lock:
+            return Path(path) in self._issued
+
+    def owned_paths(self) -> frozenset[Path]:
+        """Every path this store can still remove: its entries and its live partials."""
+        with self._lock:
+            return frozenset(self._issued)
+
+    # ------------------------------------------------------------- bookkeeping
+    def _new_partial_locked(self) -> Path:
+        """A path in this directory that nothing here, and nothing on disk, already holds.
+
+        Call under the lock. Uniqueness is what lets one writer's abort, and only that
+        writer's, be identified by its reservation object: two windows preparing the same
+        clip get different paths even when they ask in the same store directory.
+        """
+        while True:
+            candidate = self.root / f"prepared-{uuid4().hex}{_PARTIAL_SUFFIX}"
+            if candidate not in self._issued and not candidate.exists():
+                return candidate
+
+    def _make_room(self, budget: int) -> None:
+        """Retire least-recently-used unleased entries. Call under the lock."""
+        for key, state in list(self._entries.items()):
+            if (
+                self._stored_bytes + self._reserved_bytes + budget <= self.max_bytes
+                and len(self._entries) + len(self._reservations) + 1
+                <= self.max_entries
+            ):
+                return
+            if state.leases:
+                continue  # a reader is using this file: it stays, budget or no budget
+            self._retire(key, state, delete=True)
+
+    def _retire(self, key: PreparedClipKey, state: _EntryState, delete: bool) -> None:
+        """Unregister one entry, and delete its file if nobody is reading it.
+
+        Call under the lock. A leased entry is only unregistered: the reader still holds
+        that path, and its owner removes it (TASK_28b-clear makes that explicit).
+        """
+        self._entries.pop(key, None)
+        self._stored_bytes -= state.charge
+        if state.leases:
+            self._issued.discard(state.record.path)
+        elif delete:
+            self._remove(state.record.path)
+
+    def _why_unpublishable(
+        self, reservation: PreparedReservation, prepared: PreparedAudio
+    ) -> str | None:
+        """Why *prepared* may not be published for *reservation*, or None. Call under lock."""
+        key = reservation.key
+        if prepared.path != reservation.partial:
+            return (
+                f"the bytes are at {prepared.path}, not at the path this store reserved "
+                f"({reservation.partial}); only the reserved file is published"
+            )
+        if not key.holds_the_complete_clip(prepared):
+            return (
+                f"{prepared.samples} sample(s) at {prepared.sample_rate} Hz "
+                f"{prepared.channel_layout!r} is not the complete clip this key names "
+                f"({key.clip_samples} at {key.sample_rate} Hz {key.channel_layout!r})"
+            )
+        channels = LAYOUT_CHANNELS.get(key.channel_layout)
+        if channels is None or prepared.channels != channels:
+            return (
+                f"{prepared.channels} channel(s) do not match layout "
+                f"{key.channel_layout!r}"
+            )
+        # the four checks above fix the byte size exactly (samples x channels x 4), so
+        # the only question left is whether the writer really wrote that many bytes
+        actual = self._size_on_disk(reservation.partial)
+        if actual is None:
+            return f"nothing was written to {reservation.partial}"
+        if actual != reservation.budget_bytes:
+            return (
+                f"{reservation.partial} holds {actual} bytes, not the "
+                f"{reservation.budget_bytes} this entry paid for"
+            )
+        availability = check(key.asset_path, key.actual_identity, key.asset_path.name)
+        if not availability.usable:
+            return (
+                "the source is no longer the file this key was made from: "
+                f"{availability.describe()}"
+            )
+        return None
+
+    @staticmethod
+    def _size_on_disk(path: Path) -> int | None:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
+
+    def _remove(self, path: Path) -> None:
+        """Delete one file this store created in its own directory, and never another."""
+        path = Path(path)
+        if path.parent != self.root or not _OWNED_NAME.fullmatch(path.name):
+            return  # not a path this store issued: never anyone else's file to delete
+        with self._lock:
+            self._issued.discard(path)
+        with contextlib.suppress(FileNotFoundError):  # already gone underneath us
+            path.unlink()
+

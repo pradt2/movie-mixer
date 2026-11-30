@@ -8891,3 +8891,79 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   3.15.2); `.venv/bin/ruff check src/video_editor/render/prepared_audio.py
   tests/test_prepared_audio_cache.py` -> `All checks passed!`, exit 0.
 - Deferred: none new. DONE.
+
+## TASK_28b-cache — Complete prepared clips are stored, leased and bounded per window — DONE
+
+- Outcome: `render/prepared_audio.py` gained `PreparedAudioCache` with its records
+  (`PreparedEntry`, `PreparedLease`, `PreparedReservation`, `PreparedAudioRefused`, a
+  `RenderError` subclass) and provisional budgets `DEFAULT_PREPARED_BYTES` = 16 GiB /
+  `DEFAULT_PREPARED_ENTRIES` = 64, both constructor arguments (the user-facing disk budget
+  stays TASK_30a/37d). **Model**: one directory the store creates for a window's lifetime and
+  never scans, so an earlier run's files are neither adopted nor deleted; entries keyed by
+  `PreparedClipKey`. A lookup answers with a **lease** tied to that entry instance —
+  `release` takes the object, never a key, is idempotent, and while any lease is held the
+  file is neither evicted nor removed. A writer **reserves** before decoding: the cost is exact
+  from the key (`clip_samples x channels x 4`), LRU *unleased* complete entries are retired to
+  make room, the volume's actual free space is measured with the exporter's existing
+  `TEMP_MARGIN_BYTES` **after** that eviction, and only then is a fresh unique
+  `prepared-<uuid4>.partial.f32` path issued and charged; every refusal writes and charges
+  nothing and never evicts what is in use. `commit` publishes only that reservation's own file,
+  after re-checking the complete sample count, rate, layout/channel count, the actual on-disk
+  byte count and the source's `fs.identity`, and hands the writer a lease so a competitor
+  cannot evict what it just paid for; `abort` returns the charge and removes only that partial.
+  Bytes **and** slots are charged for reservations as well as entries, which is what makes a
+  refusal decidable before any work. The lock is reentrant and covers the maps plus the store's
+  own deletions — never a preparation — so a busy key is a refusal, not a wait: no worker and
+  no queue. Clear/close and retiring entries a running job still holds stay TASK_28b-clear's;
+  `PreviewCache` is untouched.
+- Acceptance (`tests/test_prepared_audio_cache.py`, 18 new nodes; the "writer" only writes the
+  exact byte count a preparation promises, no encode):
+  - reserve/commit/acquire/release with in-progress charge
+    (`test_a_reservation_is_paid_for_before_anything_is_decoded`): the charge is exactly
+    1 536 000 bytes (192 000 x 2 x 4) while no file exists yet, a second reserve for one key
+    raises with no second file, publishing moves the charge from reserved to stored, `commit`
+    returns a pin (`leases_of` 1 -> 2 after `acquire`, one release gives 1, re-releasing the
+    same lease gives nothing), a finished reservation can neither publish again nor take the
+    entry's file, and an entry cut short underneath the store stops answering lookups and
+    returns its charge;
+  - LRU eviction (`test_eviction_drops_the_least_recently_used_unleased_entry`,
+    `test_the_byte_cap_evicts_before_it_refuses`): after touching `a`, `reserve(c)` removes
+    only `b`'s file and `keys()` runs (a,b) -> (b,a) -> (a) -> (a,c); the count cap and the
+    byte cap give the same accounting, 2 slots / 2 x entry with 1 still reserved;
+  - pins (`test_pinned_entries_survive_a_competing_request_and_all_pinned_refuses`): with both
+    entries leased `reserve` raises "no room in this store" and neither the directory listing
+    nor (2, 2x, 0) changes; after one release exactly the unleased entry is evicted and the
+    leased file stays;
+  - filesystem capacity
+    (`test_reserving_checks_the_volume_for_the_exact_bytes_plus_the_usual_margin`,
+    `test_the_room_eviction_gives_back_is_measured_before_the_volume_is`): with
+    `shutil.disk_usage` faked, `free = bytes + TEMP_MARGIN_BYTES - 1` raises
+    `PreparedAudioRefused` (asserted to be a `RenderError`) leaving no file and (0, 0, 0),
+    exactly `bytes + TEMP_MARGIN_BYTES` is allowed — the same boundary as `check_temp_space` —
+    and a volume whose free space counts what is on disk proves eviction is measured first,
+    since only then does a byte-full store fit one more entry;
+  - abort (`test_abort_frees_the_reservation_and_removes_only_its_own_partial`): its own
+    partial and charge go, a second abort changes nothing, and another store's reservation
+    gives up neither this store's charge nor its file and cannot publish through it;
+  - invalid results (`test_a_result_that_is_not_the_complete_clip_can_never_become_a_hit`,
+    8 cases): on-disk truncation ("holds 1535996 bytes"), a shorter-than-clip sample count,
+    wrong rate, wrong layout, bytes produced at another path, nothing written, the source
+    re-encoded while preparing, and an already-aborted reservation — each raises with its own
+    reason, the lookup then misses, accounting is back to (0, 0, 0), the store's own partial is
+    gone and a foreign file inside the store's directory is untouched;
+  - ownership and no adoption (`test_only_the_files_this_store_created_are_removed`,
+    `test_a_second_store_over_the_same_directory_adopts_nothing`): a user `keep-me.f32` and a
+    stray file with exactly the store's own name shape survive refusal, eviction and a failed
+    publication, `owned_paths()` is exactly the live entries at each step, and a second store
+    over the same directory starts at (0, 0, 0), misses the earlier key, does not own its path
+    and leaves that file alone;
+  - budgets (`test_the_provisional_budgets_are_defaults_and_are_configurable`): defaults are
+    the provisional 16 GiB / 64, overridable, non-positive budgets rejected.
+- Commands/results: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_prepared_audio_cache.py` -> **exit 0**, 34 passed in 0.61 s, 0 skipped (Python
+  3.15.2: 16 existing key nodes + 18 new store nodes); `.venv/bin/ruff check
+  src/video_editor/render/prepared_audio.py tests/test_prepared_audio_cache.py` ->
+  `All checks passed!`, exit 0.
+- Deferred: `src/video_editor/render/cache.py:256-257` — `PreviewCache.discard` ends with a
+  second unreachable `return True` (dead statement only, no observed behaviour; PreviewCache is
+  TASK_32's to change). DONE.

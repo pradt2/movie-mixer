@@ -1,4 +1,4 @@
-"""What identifies "the complete processed sound of one clip" (TASK_28b-key).
+"""What identifies "the complete processed sound of one clip", and what a store does with it.
 
 The key is built from records plus one ``stat()``, never from decoded media, so this
 file uses small text files as assets and measures only what the key claims. Nothing
@@ -17,14 +17,22 @@ What is being held to:
   is missing, unreadable or not the recorded file cannot name an entry at all;
 * a job-local prefix (TASK_28b1) is shorter than the whole clip, so it is not the
   complete stream a full-clip key names.
+
+The second half measures ``PreparedAudioCache`` (TASK_28b-cache) the same way: the
+writer's output is faked by writing the exact byte count a preparation promises, which
+is all the store can see and all it decides on. What is held to there is the store's
+own bookkeeping — leases, reservations, eviction, refusal and ownership — asserted
+against the bytes and files actually on disk.
 """
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,11 +41,18 @@ from video_editor.core.commands import SetFadesCommand
 from video_editor.core.model import Clip, Project
 from video_editor.fs.identity import Identity
 from video_editor.render import cache
-from video_editor.render.exporter import RenderError
+from video_editor.render.exporter import TEMP_MARGIN_BYTES, RenderError
+from video_editor.render.graph import BYTES_PER_SAMPLE
 from video_editor.render.plan import build_plan
 from video_editor.render.prepared_audio import (
+    DEFAULT_PREPARED_BYTES,
+    DEFAULT_PREPARED_ENTRIES,
     PreparedAudio,
+    PreparedAudioCache,
+    PreparedAudioRefused,
     PreparedClipKey,
+    PreparedLease,
+    PreparedReservation,
     prepared_clip_key,
 )
 
@@ -50,6 +65,9 @@ FADE_OUT = F(1)
 CLIP_SAMPLES = 192_000  # 4 s at 48 kHz
 FADE_IN_SAMPLES = 24_000
 FADE_OUT_SAMPLES = 48_000
+CHANNELS = 2
+#: what one complete entry of this clip costs: samples x channels x bytes
+ENTRY_BYTES = CLIP_SAMPLES * CHANNELS * BYTES_PER_SAMPLE
 
 
 @dataclass(frozen=True)
@@ -283,3 +301,364 @@ def test_a_job_local_prefix_is_not_the_complete_clip_a_key_names(tmp_path: Path)
     )
     assert not key.holds_the_complete_clip(replace(complete, sample_rate=44_100))
     assert not key.holds_the_complete_clip(replace(complete, channel_layout="mono"))
+
+
+# -------------------------------------------------------------------- the store
+# TASK_28b-cache measures the store's bookkeeping against the files actually on disk.
+# Nothing here encodes anything: leaving the exact byte count a preparation promises is
+# all of the writer's side the store can see, and all of it it decides on.
+
+
+def store_at(tmp_path: Path, **budgets: int) -> PreparedAudioCache:
+    """A store with the budgets under test, in a directory it creates for itself."""
+    return PreparedAudioCache(tmp_path / "prepared-store", **budgets)
+
+
+def store_keys(base: Lookup, count: int) -> list[PreparedClipKey]:
+    """*count* different complete clips of one asset: only the gain differs, so every
+    entry is the same length and costs exactly :data:`ENTRY_BYTES`."""
+    return [
+        key_for(_with_clip(base, replace(base.project.clip("a"), gain=F(i + 1, 10))))
+        for i in range(count)
+    ]
+
+
+def write_prepared(
+    reservation: PreparedReservation,
+    samples: int | None = None,
+    channels: int = CHANNELS,
+) -> PreparedAudio:
+    """Leave at the reserved path the bytes a preparation would write, and describe them."""
+    count = reservation.key.clip_samples if samples is None else samples
+    reservation.partial.write_bytes(b"\x00" * (count * channels * BYTES_PER_SAMPLE))
+    return PreparedAudio(
+        path=reservation.partial,
+        samples=count,
+        sample_rate=reservation.key.sample_rate,
+        channel_layout=reservation.key.channel_layout,
+        channels=channels,
+    )
+
+
+def prepare(store: PreparedAudioCache, key: PreparedClipKey) -> PreparedLease:
+    """One complete entry, written and published the way this store requires."""
+    reservation = store.reserve(key)
+    return store.commit(reservation, write_prepared(reservation))
+
+
+def charge(store: PreparedAudioCache) -> tuple[int, int, int]:
+    """(slots held, bytes charged, of which still being written)."""
+    return store.entry_count, store.total_bytes, store.reserved_bytes
+
+
+def test_a_reservation_is_paid_for_before_anything_is_decoded(tmp_path: Path):
+    """The budget and a unique path are taken up front, not after the work."""
+    base = base_lookup(tmp_path)
+    (key,) = store_keys(base, 1)
+    store = store_at(tmp_path, max_bytes=8 * ENTRY_BYTES, max_entries=8)
+    assert charge(store) == (0, 0, 0)
+
+    reservation = store.reserve(key)
+    assert reservation.budget_bytes == ENTRY_BYTES, "the charge is not the exact clip size"
+    assert reservation.partial.parent == store.root
+    assert not reservation.partial.exists(), "reserve wrote something before decoding"
+    assert store.owns(reservation.partial)
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES), "an in-progress entry is not charged"
+
+    # a second writer for the same key is refused outright: no queue, and no second file
+    with pytest.raises(PreparedAudioRefused, match="never prepares"):
+        store.reserve(key)
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+    assert list(store.root.iterdir()) == [], "a refused reservation created a file"
+
+    prepared = write_prepared(reservation)
+    lease = store.commit(reservation, prepared)
+    assert lease.path == reservation.partial
+    assert reservation.partial.stat().st_size == ENTRY_BYTES
+    assert charge(store) == (1, ENTRY_BYTES, 0), "a published entry is still charged as reserved"
+    assert store.leases_of(key) == 1, "the writer got no pin on what it published"
+
+    # a second reader takes its own lease; releasing one keeps the other's file
+    second = store.acquire(key)
+    assert second is not None and second.prepared.samples == CLIP_SAMPLES
+    assert store.leases_of(key) == 2
+    store.release(second)
+    store.release(second)  # idempotent, and never releases by key alone
+    assert store.leases_of(key) == 1
+    store.release(lease)
+    assert store.leases_of(key) == 0
+    assert store.keys() == (key,)
+    # a finished reservation cannot publish again, and cannot take the entry's file
+    with pytest.raises(PreparedAudioRefused, match="not a live reservation"):
+        store.commit(reservation, prepared)
+    assert lease.path.is_file() and charge(store) == (1, ENTRY_BYTES, 0)
+
+    # and an entry cut short underneath the store stops being a hit
+    with lease.path.open("r+b") as handle:
+        handle.truncate(ENTRY_BYTES - 4)
+    assert store.acquire(key) is None, "a truncated entry answered a lookup"
+    assert charge(store) == (0, 0, 0) and not lease.path.exists()
+
+
+def test_eviction_drops_the_least_recently_used_unleased_entry(tmp_path: Path):
+    """A new reservation makes room in touch order, not in the order files were made."""
+    base = base_lookup(tmp_path)
+    a, b, c = store_keys(base, 3)
+    store = store_at(tmp_path, max_bytes=10 * ENTRY_BYTES, max_entries=2)
+    lease_a = prepare(store, a)
+    lease_b = prepare(store, b)
+    store.release(lease_a)
+    store.release(lease_b)
+    assert store.keys() == (a, b)
+    store.release(store.acquire(a))  # a becomes the more recently used of the two
+    assert store.keys() == (b, a)
+
+    reservation = store.reserve(c)
+    assert not lease_b.path.exists(), "the entry that was touched last was the one evicted"
+    assert lease_a.path.is_file()
+    assert store.keys() == (a,), "the in-progress entry was registered as stored"
+    assert charge(store) == (2, 2 * ENTRY_BYTES, ENTRY_BYTES)
+    store.commit(reservation, write_prepared(reservation))
+    assert charge(store) == (2, 2 * ENTRY_BYTES, 0)
+    assert store.keys() == (a, c)
+
+
+def test_the_byte_cap_evicts_before_it_refuses(tmp_path: Path):
+    """Bytes, not only slots, bound the store: a full budget retires an old entry."""
+    base = base_lookup(tmp_path)
+    a, b = store_keys(base, 2)
+    store = store_at(tmp_path, max_bytes=ENTRY_BYTES, max_entries=8)
+    lease_a = prepare(store, a)
+    store.release(lease_a)
+
+    reservation = store.reserve(b)
+    assert not lease_a.path.exists(), "the byte cap was overrun instead of honoured"
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+    lease_b = store.commit(reservation, write_prepared(reservation))
+    assert charge(store) == (1, ENTRY_BYTES, 0)
+    assert lease_b.path.is_file()
+
+
+def test_pinned_entries_survive_a_competing_request_and_all_pinned_refuses(tmp_path: Path):
+    """What a reader holds is never evicted; when that leaves no room, reserve refuses."""
+    base = base_lookup(tmp_path)
+    a, b, c = store_keys(base, 3)
+    store = store_at(tmp_path, max_bytes=2 * ENTRY_BYTES, max_entries=2)
+    lease_a = prepare(store, a)
+    lease_b = prepare(store, b)
+    assert charge(store) == (2, 2 * ENTRY_BYTES, 0)
+    files_before = {path.name for path in store.root.iterdir()}
+
+    with pytest.raises(PreparedAudioRefused, match="no room in this store"):
+        store.reserve(c)
+    assert charge(store) == (2, 2 * ENTRY_BYTES, 0), "a refusal charged a new entry"
+    assert {path.name for path in store.root.iterdir()} == files_before, "a refusal wrote"
+    assert lease_a.path.is_file() and lease_b.path.is_file()
+
+    # releasing one entry gives exactly one victim: the unleased one
+    store.release(lease_b)
+    reservation = store.reserve(c)
+    assert not lease_b.path.exists(), "the unleased entry was not the one evicted"
+    assert lease_a.path.is_file(), "a leased entry was deleted under its reader"
+    assert store.leases_of(a) == 1
+    assert not reservation.partial.exists(), "the new writer's path was pre-written"
+    assert charge(store) == (2, 2 * ENTRY_BYTES, ENTRY_BYTES)
+
+
+def test_reserving_checks_the_volume_for_the_exact_bytes_plus_the_usual_margin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The free-space rule is the exporter's: bytes + TEMP_MARGIN_BYTES, measured now."""
+    base = base_lookup(tmp_path)
+    (key,) = store_keys(base, 1)
+    store = store_at(tmp_path, max_bytes=8 * ENTRY_BYTES, max_entries=8)
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda path: SimpleNamespace(free=ENTRY_BYTES + TEMP_MARGIN_BYTES - 1),
+    )
+    with pytest.raises(PreparedAudioRefused, match="bytes are free") as refused:
+        store.reserve(key)
+    assert isinstance(refused.value, RenderError), "a refusal is a render error for the caller"
+    assert charge(store) == (0, 0, 0)
+    assert list(store.root.iterdir()) == [], "a refusal wrote a partial anyway"
+
+    # exactly at the margin is allowed, the same boundary as check_temp_space
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda path: SimpleNamespace(free=ENTRY_BYTES + TEMP_MARGIN_BYTES)
+    )
+    store.reserve(key)
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+
+
+def test_the_room_eviction_gives_back_is_measured_before_the_volume_is(tmp_path, monkeypatch):
+    """Free space is read after our own files are gone, or a full store never fits again."""
+    base = base_lookup(tmp_path)
+    a, b = store_keys(base, 2)
+    store = store_at(tmp_path, max_bytes=ENTRY_BYTES, max_entries=8)
+    lease_a = prepare(store, a)
+    store.release(lease_a)
+
+    def one_entry_of_room(path: Path) -> SimpleNamespace:
+        """A volume holding one entry plus the margin, counting what is on it now."""
+        used = sum(entry.stat().st_size for entry in Path(path).iterdir())
+        return SimpleNamespace(free=TEMP_MARGIN_BYTES + ENTRY_BYTES - used)
+
+    monkeypatch.setattr(shutil, "disk_usage", one_entry_of_room)
+    reservation = store.reserve(b)  # only fits because evicting a gave its bytes back
+    assert not lease_a.path.exists()
+    assert reservation.partial.is_relative_to(store.root)
+    assert charge(store) == (1, ENTRY_BYTES, ENTRY_BYTES)
+
+
+def test_abort_frees_the_reservation_and_removes_only_its_own_partial(tmp_path: Path):
+    base = base_lookup(tmp_path)
+    mine_key, theirs_key = store_keys(base, 2)
+    store = store_at(tmp_path, max_bytes=4 * ENTRY_BYTES, max_entries=4)
+    other = PreparedAudioCache(store.root, max_bytes=4 * ENTRY_BYTES, max_entries=4)
+
+    mine = store.reserve(mine_key)
+    theirs = other.reserve(theirs_key)
+    mine.partial.write_bytes(b"a preparation that died halfway")
+    theirs.partial.write_bytes(b"another window's partial")
+
+    store.abort(mine)
+    assert not mine.partial.exists(), "the aborted partial survived"
+    assert charge(store) == (0, 0, 0)
+    assert not store.owns(mine.partial)
+    store.abort(mine)  # idempotent: it gives up nothing a second time
+    assert charge(store) == (0, 0, 0)
+
+    # another store's reservation is not this one's to release, and its file stays
+    store.abort(theirs)
+    assert theirs.partial.is_file(), "one window removed another window's partial"
+    assert charge(other) == (1, ENTRY_BYTES, ENTRY_BYTES)
+    with pytest.raises(PreparedAudioRefused, match="not a live reservation"):
+        store.commit(theirs, write_prepared(theirs))
+    assert theirs.partial.is_file() and charge(other) == (1, ENTRY_BYTES, ENTRY_BYTES)
+    other.abort(theirs)
+    assert not theirs.partial.exists() and charge(other) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("defect", "refusal"),
+    [
+        ("truncated", "holds 1535996 bytes"),
+        ("prefix", "is not the complete clip"),
+        ("rate", "is not the complete clip"),
+        ("layout", "is not the complete clip"),
+        ("elsewhere", "not at the path this store reserved"),
+        ("nothing written", "nothing was written"),
+        ("source swap", "no longer the file this key was made from"),
+        ("aborted", "not a live reservation"),
+    ],
+)
+def test_a_result_that_is_not_the_complete_clip_can_never_become_a_hit(
+    tmp_path: Path, defect: str, refusal: str
+):
+    base = base_lookup(tmp_path)
+    (key,) = store_keys(base, 1)
+    store = store_at(tmp_path, max_bytes=4 * ENTRY_BYTES, max_entries=4)
+    reservation = store.reserve(key)
+    elsewhere = store.root / "somewhere-else.f32"
+    elsewhere.write_bytes(b"someone else's bytes")
+    result = write_prepared(reservation)
+    if defect == "truncated":
+        with reservation.partial.open("r+b") as handle:
+            handle.truncate(ENTRY_BYTES - 4)
+    elif defect == "prefix":
+        # a TASK_28b1 job-local slice: fewer samples than the whole clip
+        result = replace(result, samples=CLIP_SAMPLES // 2)
+    elif defect == "rate":
+        result = replace(result, sample_rate=44_100)
+    elif defect == "layout":
+        result = replace(result, channel_layout="mono", channels=1)
+    elif defect == "elsewhere":
+        result = replace(result, path=elsewhere)
+    elif defect == "nothing written":
+        reservation.partial.unlink()
+    elif defect == "source swap":
+        # the same records, a different file under them, re-encoded while we prepared
+        base.paths["aa"].write_bytes(b"a different encode of the same film\n")
+    else:  # "aborted": the writer is finished with this reservation already
+        store.abort(reservation)
+
+    with pytest.raises(PreparedAudioRefused, match=refusal):
+        store.commit(reservation, result)
+    assert store.acquire(key) is None, "a refused result answered a later lookup"
+    assert charge(store) == (0, 0, 0), "the refused writer kept its budget"
+    assert not reservation.partial.exists(), "the refused publication left its partial behind"
+    assert elsewhere.read_bytes() == b"someone else's bytes", (
+        "the store removed a file it did not create"
+    )
+
+
+def test_only_the_files_this_store_created_are_removed(tmp_path: Path):
+    """Eviction, refusal and abort touch this store's paths and nothing else."""
+    base = base_lookup(tmp_path)
+    a, b, c = store_keys(base, 3)
+    store = store_at(tmp_path, max_bytes=2 * ENTRY_BYTES, max_entries=2)
+    sentinel = store.root / "keep-me.f32"
+    sentinel.write_bytes(b"not the store's")
+    stray = store.root / f"prepared-{'0' * 32}.partial.f32"  # our name shape, not ours
+    stray.write_bytes(bytes(ENTRY_BYTES))
+    assert not store.owns(stray)
+
+    lease_a = prepare(store, a)
+    lease_b = prepare(store, b)
+    with pytest.raises(PreparedAudioRefused, match="no room in this store"):
+        prepare(store, c)  # both entries are pinned, so there is nothing to evict
+    assert lease_a.path.is_file() and lease_b.path.is_file()
+    assert {path.name for path in store.root.iterdir()} == {
+        lease_a.path.name,
+        lease_b.path.name,
+        sentinel.name,
+        stray.name,
+    }, "a refusal evicted something or wrote something"
+
+    store.release(lease_b)
+    lease_c = prepare(store, c)
+    assert not lease_b.path.exists(), "the unleased entry was not evicted"
+    assert lease_a.path.is_file() and lease_c.path.is_file()
+    assert store.owned_paths() == frozenset({lease_a.path, lease_c.path})
+
+    # a refused publication removes its own partial and leaves every other file alone
+    store.release(lease_a)
+    failed = store.reserve(b)  # making room retires the now-unleased a
+    assert not lease_a.path.exists()
+    with pytest.raises(PreparedAudioRefused, match="is not the complete clip"):
+        store.commit(failed, write_prepared(failed, samples=CLIP_SAMPLES // 2))
+    assert not failed.partial.exists(), "a refused publication kept its own partial"
+    assert lease_c.path.is_file()
+    assert sentinel.read_bytes() == b"not the store's" and stray.is_file()
+    assert store.owned_paths() == frozenset({lease_c.path})
+
+
+def test_a_second_store_over_the_same_directory_adopts_nothing(tmp_path: Path):
+    """A window's store starts empty even where an earlier window wrote."""
+    base = base_lookup(tmp_path)
+    stored, fresh = store_keys(base, 2)
+    first = store_at(tmp_path, max_bytes=4 * ENTRY_BYTES, max_entries=4)
+    lease = prepare(first, stored)
+    assert charge(first) == (1, ENTRY_BYTES, 0)
+
+    second = PreparedAudioCache(first.root, max_bytes=4 * ENTRY_BYTES, max_entries=4)
+    assert charge(second) == (0, 0, 0), "the earlier window's files were adopted"
+    assert second.acquire(stored) is None, "an earlier window's entry answered a lookup"
+    assert second.keys() == () and second.owned_paths() == frozenset()
+    assert not second.owns(lease.path)
+
+    second_lease = prepare(second, fresh)
+    assert second_lease.path != lease.path
+    assert lease.path.is_file(), "the new store removed a file it did not create"
+
+
+def test_the_provisional_budgets_are_defaults_and_are_configurable(tmp_path: Path):
+    store = PreparedAudioCache(tmp_path / "prepared-store")
+    assert (store.max_bytes, store.max_entries) == (
+        DEFAULT_PREPARED_BYTES,
+        DEFAULT_PREPARED_ENTRIES,
+    )
+    assert (DEFAULT_PREPARED_BYTES, DEFAULT_PREPARED_ENTRIES) == (16 * 1024**3, 64)
+    with pytest.raises(ValueError, match="positive"):
+        PreparedAudioCache(tmp_path / "other-store", max_bytes=0)
