@@ -7511,3 +7511,50 @@ test file was changed in this task.
 - Deferred: environment only — `.venv/bin/python` dangled at the removed `/usr/bin/python3.14`
   when this task started and was repaired during it (now 3.15.2 / pytest 9.2.0); no repo file
   changed for that. DONE.
+
+## TASK_24 — Repeatable scaling fixtures and independent query references — DONE
+
+- Outcome: `scripts/diagnostics/project_scaling.py` is an importable seeded builder
+  (`build_project(size, seed)`, `build_all`, CLI `main`) for 1k/5k/10k-clip projects
+  built as immutable records directly — no 10k edit commands, since generation is
+  not the timed workload of the later scaling tasks. Each track takes an exact
+  rational slot budget over two hours (picture + positive gap; the last clip fills
+  its slot, so every track closes at exactly 7200 s), one shared 4-stream catalogue
+  (`filmB` has asset-local origin and `input_start` 1/2), seven mixed rational
+  rates, and overlap only across tracks. `tests/test_query_reference.py` adds
+  independent linear references for track/clip/source lookup, `video_clip_at`,
+  `audio_clips_at` and `clips_in_interval` — plain scans with explicit half-open
+  comparisons, sharing no helper with production — plus the hand-checked ten-clip
+  fixture whose known expected ids pin both sides.
+- Acceptance:
+  - Sizes, duration, valid non-overlapping same-track clips:
+    `test_fixture_size_duration_and_nonoverlapping_same_track_clips[1k|5k|10k]` —
+    clip count vs `SIZES`, `output_end() == F(7200)`, every clip's stream matches
+    its track kind and sits inside registered bounds, and the same-track overlap
+    audit is one `sorted()` per track plus `itertools.pairwise` neighbour checks
+    (no quadratic scan). No timing assertion anywhere in the file.
+  - Deterministic seed: `test_fixture_seed_is_deterministic` — same seed gives an
+    equal `Project` (ids included); seed+1 gives different clips.
+  - Current queries vs the references with known expected results:
+    `test_id_lookups_match_references`,
+    `test_video_point_winner_at_boundaries_gaps_and_stacks`,
+    `test_audio_clips_at_point_preserve_original_project_order`,
+    `test_interval_hits_boundaries_empty_ranges_and_track_filter` — production ==
+    reference == hand-computed ids at covered start/excluded end, gap silence,
+    topmost-enabled-track wins over overlapping lower tracks, original project
+    tuple order (not time order) for `audio_clips_at` and `clips_in_interval`,
+    muted/disabled/orphan clip treatment, exact touches, and missing ids.
+- Commands/results:
+  - `PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_query_reference.py`
+    -> exit 0, 8 passed, no skips, 0.64 s.
+  - `.venv/bin/ruff check scripts/diagnostics/project_scaling.py
+    tests/test_query_reference.py` -> `All checks passed!`, exit 0.
+- Deferred (semantic observations found while hand-checking, recorded and
+  preserved by the tests, production contracts unchanged; both are stated in the
+  test module docstring): (1) `clips_in_interval` with a zero-width or reversed
+  window is a point probe (`clip_start < end and start < clip_end`), not an empty
+  match — the first red run was the hand expectation, corrected to the observed
+  contract; (2) a clip whose `track_id` names no track is excluded by
+  `audio_clips_at` (track lookup fails) but returned by `clips_in_interval`
+  (no track resolution at all); `RemoveTrackCommand` cascades, so the command
+  path cannot create that state today. TASK_24-core must keep both. DONE.
