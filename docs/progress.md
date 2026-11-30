@@ -7992,3 +7992,110 @@ test file was changed in this task.
     so the numbers above stay comparable. (2) `Project.output_end()` remains a max scan and
     is now the dominant query row at 10k (24.45 ms, 10.8× for 10× clips); the task allows
     leaving it and no task owns indexing it. DONE.
+
+## TASK_26 — Video items produced by one boundary sweep instead of a rescan per window — DONE
+
+- Outcome: `render/plan.py::_plan_video` no longer resolves a point query per boundary
+  window. Each enabled video clip reaching into the range now contributes one start and
+  one end event, clipped to the range; sorted, those events are the same partition on
+  video clip edges as before, and the walk between them carries the winner. The active
+  clips live in a min-heap keyed by `(track rank, position in project.clips)` — that one
+  key is the stacking rule, so the smallest live entry is the topmost enabled track's
+  project-first clip, which is what `Project.video_clip_at` answered for a point strictly
+  inside the segment. Ended entries are dropped from a `live` set and skipped when they
+  reach the heap top, so a removal never searches the heap and a stale clip can never win
+  a later frame. `_video_track_ranks` decides each track id from the *first* `Track`
+  record carrying it, the same rule `Project.track` uses.
+  Untouched by design: the one global lattice (`Quantisation.frame_index` = ceil at every
+  boundary), `start_frame`/`end_frame` as index differences, the skip of a segment whose
+  two edges snap to the same index, and `_merge_video_items`. `VideoItem` construction is
+  the same code with `source_start/source_end` written `ZERO` for a black item, so the
+  quantisation and merging could not move. An end event sorts before a start event at a
+  shared instant (`_END = 0`, `_START = 1`); in this representation both are applied
+  before the segment is judged and each entry is unique, so the tie order is stated for
+  the half-open rule rather than being separately observable — the hand-worked hand-over
+  test below is what pins the observable half-open behaviour.
+  One behaviour difference, on an invalid composition only: with duplicate track ids where
+  the first record for an id is not an enabled video track, the old code left the clip out
+  of the boundary list but its point query could still make it win a window. The first
+  record now decides both, so such an id neither cuts nor shows picture
+  (`test_the_first_record_with_a_track_id_decides_picture_and_boundary_together`).
+  `validate_project` reports duplicate track ids either way.
+- Acceptance:
+  - Seeded differential against an independent brute-force plan: the new
+    `tests/test_render_plan.py::ref_video_items` answers every **output frame** of the
+    render range with `tests/test_query_reference.py::ref_video_clip_at` (linear scan,
+    explicit half-open comparisons, no index, no midpoint probe) at that frame's own
+    lattice time, then coalesces runs of frames into items with `source_start`/
+    `source_end` recomputed from the clip's own fields rather than
+    `Clip.source_time_at`. `assert_picture_plan_matches_reference` compares the **full
+    `VideoItem` sequence** (frozen-dataclass equality, so every field) plus contiguity,
+    non-empty frames, per-item `output_start/output_end` against the lattice, and that no
+    neighbours are left unmerged. Nodes:
+    `test_the_seeded_small_projects_match_the_frame_by_frame_picture_plan[0..5]` (six
+    seeded 12-clip compositions on two enabled and one disabled video track, rates from
+    `project_scaling.RATES`, both editions, slot edges at fractions with denominators up
+    to 100 so most edges are frame-unaligned, clip 1 filling its slot so some edges are
+    shared instants; each case also asserts black items exist, ≥3 winners, a `vmid` clip
+    lying under a `vtop` one, `vmid` winning somewhere, and the deliberate 1/1000 s clip
+    winning nothing);
+    `test_a_window_of_the_seeded_scaling_fixture_matches_the_picture_reference[window0..2]`
+    (the TASK_24 seed-24 1k fixture over `[1200..1220) [3600..3640) [6900..6930)`, which
+    that run shows as 2/3/3 video items with black items and 1/2/2 items where a `v1` clip
+    wins while a `v2` clip also covers);
+    `test_a_partial_range_of_a_seeded_project_matches_the_picture_reference` (four ranges:
+    from the start, starting mid-clip, a short middle range, and one ending past the
+    composition).
+  - Zero-frame ranges and equal endpoints:
+    `test_two_edges_inside_one_frame_and_steal_no_frame` hand-works
+    `ceil(1/3·25) = ceil((1/3+1/1000)·25) = 9`, pins the single `wide` item
+    `(0, 25)` and requires the reference to agree, so the frameless clip neither becomes
+    an item nor holds the frame past its own end; endpoint equality is the contiguity and
+    lattice assertions in the shared helper.
+  - Tie/hand-over: `test_clips_that_meet_at_one_instant_hand_over_at_exactly_that_frame`
+    pins `[("under",0,25), ("over",25,50), ("after",75,50)]` for clips touching at 2 s
+    (frame 50) under a top-track clip. `test_overlapping_clips_on_one_track_keep_the_
+    project_first_winner` pins the project-order half of the heap key.
+  - Differential is load-bearing (red baseline): inverting the rank in
+    `_video_track_ranks` (bottom track wins) failed 11 of the 14 new tests, and the run
+    was repeated after reverting; the mutation was never committed.
+  - Picture-identity regression unchanged: `tests/test_picture_identity.py` was not
+    touched (`git diff --stat` = `render/plan.py` + `tests/test_render_plan.py`) and all
+    34 of its tests pass inside the named run.
+  - Plan-section scaling against the TASK_24-core baseline, medians of 5 (operation
+    counts from the same rows: video items 5/4/21 at 1k, 12/10/63 at 5k, 18/18/88 at 10k;
+    audio items 6/6/27, 30/34/138, 60/60/300; `ops=` in a row is the clip count):
+    10k `[0..60)` 80.53 → 34.21 ms, `[3600..3660)` 141.64 → 36.06 ms,
+    `[6900..7200)` 779.24 → 67.85 ms; 5k 36.89/59.92/327.32 → 16.99/19.08/37.97 ms;
+    1k 5.91/8.52/28.93 → 3.12/3.44/5.57 ms and the whole composition 495.51 → 213.14 ms
+    (180 000 frames, 488 video items). Growth 1k→10k is now 11.0×/10.5×/12.2× for 10×
+    clips, where TASK_24-core printed 16.6× and 26.9× for the last two.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_render_plan.py tests/test_picture_identity.py` → exit 0, **100 passed in
+    97.66 s** (`/tmp/opencode/task26/pytest.log`): 66 in `test_render_plan.py` (52
+    existing + 14 new, no skips) and 34 unchanged picture-identity tests.
+  - `PYTHONPATH=src .venv/bin/python scripts/diagnostics/project_scaling.py --section plan`
+    → exit 0, one run, full stdout `/tmp/opencode/task26/scaling-plan.log` (fingerprint and
+    whole-process memory rows come with the section: keys `7ecc5909…`/`48ada8bb…`/
+    `4ae81c45…`, 9.57/49.13/100.25 ms; run peak `VmHWM` 38.3 MiB). The whole-composition
+    row is still 1k-only (`WHOLE_RANGE_SIZES`), so nothing self-reported at 5k/10k.
+    Attribution for the reviewer: that baseline predates TASK_25b's interval view, whose
+    queries `build_plan` also calls (`_check_sources` → `clips_in_interval`, and the old
+    picture pass → `video_clip_at` per window), so the before/after delta covers both
+    changes; what this task removes is the per-window clip scan in the picture pass. What
+    is left inside the 67.85 ms `[6900..7200)` row at 10k is largely not picture work:
+    TASK_24-core priced `_peak_level` alone at 20.07 ms for that same window and item
+    count.
+  - `.venv/bin/ruff check src/video_editor/render/plan.py tests/test_render_plan.py` →
+    `All checks passed!`, exit 0.
+- Deferred: (1) `scripts/diagnostics/project_scaling.py` `HOT_PATHS` (`:662-663`) still
+    states "`_plan_video`: one `video_clip_at` per picture-boundary window … boundary
+    windows × clips", which this change makes stale; extends TASK_25b Deferred (1) about
+    the same block. (2) The remaining super-linear plan growth at fixed windows
+    (11.0×/10.5×/12.2× for 10× clips) sits outside the picture sweep: `_plan_audio` is one
+    linear `project.clips` pass and `_peak_level` is items × change-points
+    (`render/plan.py:1499`); TASK_26b owns the warning evaluator. (3) Whole-composition
+    `build_plan` at 5k/10k remains unmeasured — the script deliberately limits that row to
+    1k, and the 1k figure moved from 495.51 ms to 213.14 ms. DONE.
+

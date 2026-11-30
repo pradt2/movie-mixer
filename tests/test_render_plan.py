@@ -1,12 +1,29 @@
-"""Pure render-plan tests: quantisation, stacking, gaps, fades, ranges, geometry."""
+"""Pure render-plan tests: quantisation, stacking, gaps, fades, ranges, geometry.
 
+The picture items are also checked against a second, deliberately slow answer
+(:func:`ref_video_items`): every output frame is asked of the independent linear
+winner scan from ``tests/test_query_reference.py`` and the frames are then coalesced
+into items. That is the differential the boundary sweep in ``render/plan.py`` is
+measured against — it never consults the planner.
+"""
+
+import random
+import sys
 from dataclasses import replace
 from fractions import Fraction
+from itertools import pairwise
+from pathlib import Path
 
 import pytest
 
-from core_helpers import T25, T23976, ZERO, add_clip, make_base
-from video_editor.core.commands import (
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts" / "diagnostics"))
+
+import project_scaling  # noqa: E402
+
+from core_helpers import T25, T23976, ZERO, add_clip, make_base, video_source  # noqa: E402
+from test_query_reference import ref_video_clip_at  # noqa: E402
+from video_editor.core.commands import (  # noqa: E402
     AddClipCommand,
     RegisterSourceCommand,
     RemoveClipsCommand,
@@ -14,8 +31,9 @@ from video_editor.core.commands import (
     SetGainCommand,
     SetTrackEnabledCommand,
     SetTrackMutedCommand,
+    validate_project,
 )
-from video_editor.core.model import (
+from video_editor.core.model import (  # noqa: E402
     Clip,
     OutputSettings,
     Project,
@@ -23,11 +41,12 @@ from video_editor.core.model import (
     Track,
     TrackKind,
 )
-from video_editor.render.plan import (
+from video_editor.render.plan import (  # noqa: E402
     MAX_PICTURE_TICK,
     PictureSampling,
     Quantisation,
     RenderPlanError,
+    VideoItem,
     build_plan,
     picture_chain_reaches_its_first_grid_point,
     picture_read_window,
@@ -1032,3 +1051,274 @@ def test_the_approximate_chain_is_refused_only_past_its_measured_reach():
         window_pictures=stamps,
     )
     assert picture_chain_reaches_its_first_grid_point(outside) is False
+
+
+# --------------------------------------- picture items vs a frame-by-frame reference
+
+#: seeds of :func:`seeded_video_project`, and the windows asked of the TASK_24 1k
+#: scaling fixture: the scaling script's own places, shortened to what a per-frame
+#: reference can afford to scan
+SEEDED_VIDEO_PROJECTS = (0, 1, 2, 3, 4, 5)
+FIXTURE_WINDOWS: tuple[tuple[Fraction, Fraction], ...] = (
+    (F(1200), F(1220)),
+    (F(3600), F(3640)),
+    (F(6900), F(6930)),
+)
+
+
+def seeded_video_project(seed: int) -> Project:
+    """Small seeded composition: three nested video tracks, the last one disabled.
+
+    The track spans nest — ``vtop`` closes at 2.5 s, ``vmid`` at about 4 s and the
+    disabled ``voff`` at 6 s — so the middle track must win where the top one has
+    finished, and the tail is black because only a disabled track reaches it. Each
+    track's last clip fills its slot and clip 1 fills it exactly, so some clip edges
+    are shared instants. Every slot boundary is a fraction of a second with
+    denominators up to 100, so at 25 fps most edges are *not* frame aligned. The last
+    ``vmid`` clip is 1/1000 s long and begins 1/200 s inside its slot, so both of its
+    edges snap to the same frame index and it wins no frame. Rates come from the
+    scaling fixture's exact-rational set and both editions are used.
+    """
+    rng = random.Random(seed)
+    sources = project_scaling.source_catalogue()
+    video = tuple(s for s in sources if s.kind is TrackKind.VIDEO)
+    tracks = (
+        Track("vtop", TrackKind.VIDEO, "V top"),
+        Track("vmid", TrackKind.VIDEO, "V mid"),
+        Track("voff", TrackKind.VIDEO, "V disabled", enabled=False),
+    )
+    clips: list[Clip] = []
+    for track_id, count, span in (("vtop", 5, F(5, 2)), ("vmid", 5, F(5)), ("voff", 2, F(6))):
+        budget = span / count
+        cursor = ZERO
+        for n in range(count):
+            rate = rng.choice(project_scaling.RATES)
+            start = cursor
+            if track_id == "vmid" and n == count - 1:
+                width = F(1, 1000)
+                start = cursor + F(1, 200)  # between two frame times, and under one
+            elif n in (1, count - 1):
+                width = budget  # exactly touching its neighbour: one shared instant
+            else:
+                width = budget * F(rng.randrange(55, 96), 100)
+            stream = rng.choice(video)
+            room = stream.end - stream.origin - width * rate
+            source_in = stream.origin + room * F(rng.randrange(1, 1000), 1000)
+            clips.append(Clip(
+                id=f"{track_id}{n}",
+                asset_id=stream.asset_id,
+                stream_index=stream.stream_index,
+                track_id=track_id,
+                source_in=source_in,
+                source_out=source_in + width * rate,
+                output_start=start,
+                rate=rate,
+            ))
+            cursor += budget
+    return Project(sources=sources, tracks=tracks, clips=tuple(clips))
+
+
+def ref_video_items(
+    project: Project, out_start: Fraction, out_end: Fraction
+) -> tuple[VideoItem, ...]:
+    """The picture items the composition owes, built one output frame at a time.
+
+    Deliberately a different decomposition from the planner's boundary sweep: each
+    output frame's owner is resolved at that frame's own lattice time by the
+    independent linear scan :func:`ref_video_clip_at` (no index, no midpoint probe,
+    explicit half-open comparisons), and consecutive frames with the same owner are
+    then coalesced into one item. Source bounds come from the clip's own fields
+    rather than from ``Clip.source_time_at``, so every field of the produced
+    :class:`VideoItem` is checked against something that did not compute it.
+    """
+    quant = Quantisation(project.output.frame_rate, project.output.sample_rate)
+    first, last = quant.render_range_frames(out_start, out_end)
+    owners = [
+        ref_video_clip_at(project, quant.frame_time(frame)) for frame in range(first, last)
+    ]
+    items: list[VideoItem] = []
+    start = 0
+    while start < len(owners):
+        clip = owners[start]
+        finish = start + 1
+        while finish < len(owners) and owners[finish] is clip:
+            finish += 1
+        output_start = quant.frame_time(first + start)
+        output_end = quant.frame_time(first + finish)
+        items.append(
+            VideoItem(
+                start_frame=start,
+                frames=finish - start,
+                clip=clip,
+                source_start=ZERO if clip is None
+                else clip.source_in + (output_start - clip.output_start) * clip.rate,
+                source_end=ZERO if clip is None
+                else clip.source_in + (output_end - clip.output_start) * clip.rate,
+                output_start=output_start,
+                output_end=output_end,
+            )
+        )
+        start = finish
+    return tuple(items)
+
+
+def assert_picture_plan_matches_reference(plan, project: Project) -> None:
+    """Full sequence equality with the frame-by-frame plan, plus its shape rules."""
+    expected = ref_video_items(project, plan.output_start, plan.output_end)
+    assert plan.video_items == expected, "items differ in frames, winner or exact bounds"
+    assert sum(item.frames for item in plan.video_items) == plan.total_frames
+    previous_end = 0
+    for item in plan.video_items:
+        assert item.frames > 0, "a zero-frame item should not exist"
+        assert item.start_frame == previous_end, "items must be contiguous and in order"
+        previous_end = item.end_frame
+        assert item.output_start == plan.quantisation.frame_time(
+            item.start_frame + plan.quantisation.frame_index(plan.output_start)
+        )
+        assert item.output_end == plan.quantisation.frame_time(
+            item.end_frame + plan.quantisation.frame_index(plan.output_start)
+        )
+    for left, right in pairwise(plan.video_items):
+        same_clip = left.clip is not None and left.clip is right.clip
+        assert not (same_clip and left.source_end == right.source_start), (
+            "neighbouring frames of one slice must be merged into one item"
+        )
+
+
+@pytest.mark.parametrize("seed", SEEDED_VIDEO_PROJECTS)
+def test_the_seeded_small_projects_match_the_frame_by_frame_picture_plan(seed: int):
+    """Stacks, gaps, a disabled track, frame-unaligned edges and same-track ties."""
+    project = seeded_video_project(seed)
+    plan = build_plan(project)
+    assert_picture_plan_matches_reference(plan, project)
+
+    quant = Quantisation(project.output.frame_rate, project.output.sample_rate)
+    black = [item for item in plan.video_items if item.is_black]
+    assert black, "the gaps and the disabled track really are black"
+    assert len({item.clip for item in plan.video_items}) >= 3, "several clips win frames"
+    lower = [i for i in plan.video_items if i.clip is not None and i.clip.track_id == "vmid"]
+    assert lower, "the lower track wins inside a gap of the top one, not never"
+    under = [
+        clip for clip in project.clips
+        if clip.track_id == "vmid"
+        and any(
+            other.track_id == "vtop"
+            and other.output_start < clip.output_end
+            and clip.output_start < other.output_end
+            for other in project.clips
+        )
+    ]
+    assert under, "a vmid clip lies under a vtop one, so stacking is what decides it"
+    frameless = [
+        clip for clip in project.clips
+        if clip.track_id != "voff"
+        and quant.frame_index(clip.output_start) == quant.frame_index(clip.output_end)
+    ]
+    assert frameless, "the sub-frame clip is here to be refused a frame"
+    for clip in frameless:
+        assert all(item.clip is not clip for item in plan.video_items)
+
+
+@pytest.mark.parametrize("window", FIXTURE_WINDOWS)
+def test_a_window_of_the_seeded_scaling_fixture_matches_the_picture_reference(window):
+    """The TASK_24 fixture's own shapes: two stacked video tracks, rational tempos.
+
+    Only short windows: the reference is one linear scan per output frame, and this
+    is a correctness differential, not a benchmark.
+    """
+    start, end = window
+    project = project_scaling.build_project("1k")
+    plan = build_plan(project, start, end)
+    assert plan.total_frames > 0 and len(plan.video_items) >= 2
+    assert any(item.is_black for item in plan.video_items), "the window spans a real gap"
+    assert_picture_plan_matches_reference(plan, project)
+
+
+def test_a_partial_range_of_a_seeded_project_matches_the_picture_reference():
+    """The reference answers a window the same way, including one starting mid-clip."""
+    project = seeded_video_project(2)
+    whole = project.output_end()
+    for start, end in (
+        (F(0), whole),
+        (F(1), whole),  # starts inside clips on all three tracks
+        (F(1, 2), F(2)),
+        (whole - F(1), whole + F(1)),  # ends past the composition: black tail
+    ):
+        plan = build_plan(project, start, end)
+        assert_picture_plan_matches_reference(plan, project)
+
+
+def test_clips_that_meet_at_one_instant_hand_over_at_exactly_that_frame():
+    """End before start at a shared instant, hand-worked at 25 fps.
+
+    ``under`` [0,2) and ``after`` [2,5) touch on ``vbot`` exactly at frame 50, and
+    ``over`` [1,3) on the top track owns frames 25..74. A start processed before the
+    end would put the same frames under a clip that has already finished.
+    """
+    project = two_video_tracks()
+    project = add_clip(project, "under", "vbot", ZERO, F(2))
+    project = add_clip(project, "after", "vbot", F(2), F(3))
+    project = add_clip(project, "over", "vtop", F(1), F(2))
+    plan = build_plan(project)
+    assert [(i.clip.id, i.start_frame, i.frames) for i in plan.video_items] == [
+        ("under", 0, 25),
+        ("over", 25, 50),
+        ("after", 75, 50),
+    ]
+    assert_picture_plan_matches_reference(plan, project)
+
+
+def test_two_edges_inside_one_output_frame_add_no_item_and_steal_no_frame():
+    """A clip edge that snaps onto a frame another edge already reached.
+
+    Hand-worked at 25 fps: ``ceil(1/3 · 25) = 9`` and ``ceil((1/3 + 1/1000) · 25) = 9``
+    too, so ``narrow`` spans no output frame and must not hold one either — not as an
+    item of its own, and not by keeping the frame past its own end.
+    """
+    project = two_video_tracks()
+    project = add_clip(project, "wide", "vbot", ZERO, F(1))
+    project = add_clip(project, "narrow", "vtop", F(1, 3), F(1, 1000))
+    plan = build_plan(project, ZERO, F(1))
+    assert plan.total_frames == 25
+    assert [(i.clip.id, i.start_frame, i.frames) for i in plan.video_items] == [
+        ("wide", 0, 25)
+    ]
+    assert_picture_plan_matches_reference(plan, project)
+
+
+def test_overlapping_clips_on_one_track_keep_the_project_first_winner():
+    """The stacking key is (track priority, project order), not clip start order.
+
+    Clips on one track are rejected by ``AddClipCommand`` and reported by
+    ``validate_project``, but a snapshot that holds them must still answer what a
+    scan answers: the earlier record in ``project.clips`` owns every frame they share.
+    """
+    first = Clip("early", "va", 0, "vbot", ZERO, F(4), ZERO)
+    second = Clip("late", "va", 0, "vbot", F(2), F(6), F(2))
+    project = two_video_tracks().with_clips((first, second))
+    assert any("overlap" in problem for problem in validate_project(project))
+    plan = build_plan(project)
+    assert [(i.clip.id, i.frames) for i in plan.video_items] == [("early", 100), ("late", 50)]
+    assert_picture_plan_matches_reference(plan, project)
+
+
+def test_the_first_record_with_a_track_id_decides_picture_and_boundary_together():
+    """One record per id decides, so a disabled id cannot be re-opened by a twin.
+
+    Duplicate track ids are invalid — ``validate_project`` reports them — and the old
+    per-segment point query let the second ``twin`` record show picture while the
+    first kept the clip out of the boundary list. Both decisions now follow the first
+    record, so an id that is not an enabled video track makes no picture and no cut.
+    """
+    project = Project(
+        sources=(video_source("va"),),
+        tracks=(
+            Track("twin", TrackKind.VIDEO, "first", enabled=False),
+            Track("twin", TrackKind.VIDEO, "second"),
+        ),
+        clips=(Clip("dup", "va", 0, "twin", ZERO, F(10), ZERO),),
+    )
+    assert any("duplicate track id twin" in problem for problem in validate_project(project))
+    plan = build_plan(project)
+    assert [(i.is_black, i.frames) for i in plan.video_items] == [(True, 250)]
+

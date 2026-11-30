@@ -142,6 +142,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
+from heapq import heappop, heappush
 from itertools import pairwise
 
 from ..core.model import Clip, Project, StreamSource, TrackKind, envelope_gain
@@ -1286,6 +1287,33 @@ def _check_layout(
         )
 
 
+#: Sort keys of a video clip's two boundary events. An end sorts before a start at
+#: the same instant because the intervals are half-open: the clip ending there owns
+#: no frame at or after that point, so it must leave the active set first.
+_END, _START = 0, 1
+
+
+def _video_track_ranks(project: Project) -> dict[str, int]:
+    """Track id → stacking rank, for the tracks that can show picture at all.
+
+    The rank is the position in ``project.tracks``, so the smallest rank is the top
+    of the stack. A track id is decided by the *first* record carrying it, which is
+    the same rule ``Project.track`` uses: an id whose first record is not an enabled
+    video track shows no picture and contributes no boundary either. Duplicate ids
+    are reported by ``validate_project``; this only keeps the two decisions from
+    disagreeing about one.
+    """
+    ranks: dict[str, int] = {}
+    decided: set[str] = set()
+    for rank, track in enumerate(project.tracks):
+        if track.id in decided:
+            continue
+        decided.add(track.id)
+        if track.kind is TrackKind.VIDEO and track.enabled:
+            ranks[track.id] = rank
+    return ranks
+
+
 def _plan_video(
     project: Project,
     out_start: Fraction,
@@ -1293,47 +1321,74 @@ def _plan_video(
     quant: Quantisation,
     base_frame: int,
 ) -> tuple[VideoItem, ...]:
-    """Partition on *video* clip boundaries only, then resolve stacking."""
-    enabled_video = [
-        c
-        for c in project.clips
-        if (t := project.track(c.track_id)) is not None
-        and t.kind is TrackKind.VIDEO
-        and t.enabled
-        and overlaps(c.output_start, c.output_end, out_start, out_end)
-    ]
-    boundaries: set[Fraction] = {out_start, out_end}
-    for clip in enabled_video:
-        for edge in (clip.output_start, clip.output_end):
-            if out_start < edge < out_end:
-                boundaries.add(edge)
+    """Sweep the composition's output boundaries, carrying the winner between them.
 
+    Every enabled video clip reaching into the range contributes a start and an end
+    event, clipped to the range; sorted, those events are the same partition on
+    *video* clip boundaries as before. Between two adjacent events the set of
+    covering clips cannot change, so the winner is carried from one segment to the
+    next and touched only by the events at its own edges — no segment resolves a
+    point query against the clips again.
+
+    The active clips sit in a min-heap keyed by ``(track rank, position in
+    project.clips)``, because that one key *is* the stacking rule: the smallest live
+    entry is the topmost enabled video track's project-first clip, which is what
+    :meth:`Project.video_clip_at` answers for any point strictly inside the segment.
+    Ending clips are marked dead and skipped when they reach the top of the heap, so
+    a removal never searches the heap.
+
+    The quantisation is untouched: each boundary still snaps forward on the one
+    global frame lattice, a segment whose two edges snap to the same index still
+    yields no frame, and consecutive frames of one slice are still merged.
+    """
+    ranks = _video_track_ranks(project)
+    events: list[tuple[Fraction, int, int, int, Clip]] = []
+    for position, clip in enumerate(project.clips):
+        rank = ranks.get(clip.track_id)
+        if rank is None or not overlaps(clip.output_start, clip.output_end, out_start, out_end):
+            continue
+        clip_start = max(clip.output_start, out_start)
+        clip_end = min(clip.output_end, out_end)
+        if clip_end <= clip_start:
+            continue  # the range holds none of this clip: nothing to carry
+        # (position) is unique per clip and (kind) differs between a clip's own two
+        # events, so the ordering never has to compare a Clip record
+        events.append((clip_start, _START, rank, position, clip))
+        events.append((clip_end, _END, rank, position, clip))
+    events.sort()
+
+    boundaries = sorted({out_start, out_end, *(event[0] for event in events)})
+    active: list[tuple[int, int, Clip]] = []  # heap: (track rank, clip position, clip)
+    live: set[tuple[int, int]] = set()
     items: list[VideoItem] = []
-    for begin, finish in pairwise(sorted(boundaries)):
+    next_event = 0
+    for begin, finish in pairwise(boundaries):
+        while next_event < len(events) and events[next_event][0] <= begin:
+            _at, kind, rank, position, clip = events[next_event]
+            entry = (rank, position)
+            if kind == _END:
+                live.discard(entry)
+            else:
+                live.add(entry)
+                heappush(active, (*entry, clip))
+            next_event += 1
+        while active and (active[0][0], active[0][1]) not in live:
+            heappop(active)  # a clip that ended earlier: stale, never a winner again
+        winner = active[0][2] if active else None
+
         start_frame = quant.frame_index(begin) - base_frame
         end_frame = quant.frame_index(finish) - base_frame
         if end_frame <= start_frame:
             continue  # both edges snap to the same frame boundary: no frame of its own
         exact_start = quant.frame_time(start_frame + base_frame)
         exact_end = quant.frame_time(end_frame + base_frame)
-        winner = project.video_clip_at((begin + finish) / 2)
-        if winner is None:
-            items.append(
-                VideoItem(
-                    start_frame=start_frame,
-                    frames=end_frame - start_frame,
-                    output_start=exact_start,
-                    output_end=exact_end,
-                )
-            )
-            continue
         items.append(
             VideoItem(
                 start_frame=start_frame,
                 frames=end_frame - start_frame,
                 clip=winner,
-                source_start=winner.source_time_at(exact_start),
-                source_end=winner.source_time_at(exact_end),
+                source_start=ZERO if winner is None else winner.source_time_at(exact_start),
+                source_end=ZERO if winner is None else winner.source_time_at(exact_end),
                 output_start=exact_start,
                 output_end=exact_end,
             )
