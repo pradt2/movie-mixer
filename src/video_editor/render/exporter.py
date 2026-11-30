@@ -26,8 +26,11 @@ Guarantees and limits
 * **Sources are validated, not assumed.** Every asset this range actually reads
   is checked against its recorded identity (size + mtime_ns) before decoding and
   again before publication: a file replaced mid-render is refused rather than
-  published as a mix of two encodes. Assets outside the rendered range are not
-  required to be present.
+  published as a mix of two encodes. A source that only a prepared audio slice
+  decoded from has nothing to answer to in a project that recorded no identity, so
+  the identity measured while preparing is what that file is compared against
+  before publication. Assets outside the rendered range are not required to be
+  present.
 * **A recorded source end is a claim, so the tail is measured before encoding.**
   For every stream whose end a range presents material up to, the last moments are
   decoded on the stream's own timeline: sound by the span that actually decodes
@@ -61,13 +64,19 @@ Guarantees and limits
   :class:`RenderError`; a *cancelled* probe never degrades into "could not be
   measured" and lets the render carry on into publication.
 * Cancelling removes every temporary file this job owns — the staging file, each
-  lossless chunk intermediate and the concat list — and never touches a user file.
+  lossless chunk intermediate, the concat list and any prepared audio slice — and
+  never touches a user file.
 * Plans with many items are rendered in **chunks**: each chunk renders to a
   lossless intermediate (FFV1 + PCM, which have no encoder delay or tail
   padding), and the chunks are demuxed together for one final encode, so joins
   cannot introduce per-chunk priming gaps. Chunk ranges are produced by the
   same planner, so clip boundaries, black/silence fill and fade anchors stay
-  identical to a single-pass render.
+  identical to a single-pass render. A clip that several chunks read has its
+  processed sound prepared **once**, as a seekable lossless stream, and each chunk
+  reads its own piece of that by byte offset instead of re-decoding and re-timing
+  it (see :mod:`video_editor.render.prepared_audio`); the longest prefix those
+  chunks need is what is written, its exact size joins the temporary-space
+  preflight, and a clip used by only one chunk is left inside that chunk's encode.
 * **Picture this renderer cannot draw is refused, not approximated.** Interlaced
   picture and HDR picture cannot become SDR ``yuv420p`` without a deinterlacer or
   a tone mapper, neither of which exists here, so every picture stream this range
@@ -87,10 +96,11 @@ import json
 import shutil
 import threading
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..core.model import Clip, Project, StreamSource
 from ..core.timeutils import ONE
@@ -117,6 +127,7 @@ from ..media.process import (
 )
 from .cache import PreviewCache
 from .graph import (
+    BYTES_PER_SAMPLE,
     LAYOUT_CHANNELS,
     LOSSLESS_INTERMEDIATE,
     MP4_H264_AAC,
@@ -129,8 +140,12 @@ from .graph import (
     build_job,
     decimal,
     encoder_available,
+    normalise_layout,
 )
 from .plan import RenderPlan, build_plan
+
+if TYPE_CHECKING:  # prepared_audio imports this module, so only its type can be named
+    from .prepared_audio import PreparedAudio
 
 F = Fraction
 ZERO = F(0)
@@ -499,14 +514,25 @@ class RenderRequest:
         except DestinationSafetyError as exc:
             raise RenderError(str(exc)) from exc
 
-    def check_sources(self, asset_ids: set[str], when: str = "before rendering") -> None:
+    def check_sources(
+        self,
+        asset_ids: set[str],
+        when: str = "before rendering",
+        identities: Mapping[str, Identity] | None = None,
+    ) -> None:
         """Validate every source *asset_ids* actually reads — once per asset.
 
         Only assets this range reads are checked (a range that ignores an offline
         asset can still be rendered), while destination protection covers every
         asset in the project: relaxing one would be a data-loss risk, relaxing
         the other is simply correct scoping.
+
+        ``identities`` replaces the project's recorded identities for one call. A
+        prepared audio slice is only as good as the file it was decoded from, so the
+        identity this job measured while decoding it is what that file is compared
+        against before publication — even for a project that recorded none.
         """
+        recorded = self.asset_identities if identities is None else identities
         for asset_id in sorted(asset_ids):
             path = self.asset_paths.get(asset_id)
             # an asset id is not something the user can act on: name the file the
@@ -516,9 +542,7 @@ class RenderRequest:
                     f"Asset {asset_id} is missing on disk: no file is recorded for it. "
                     "Relink it before exporting."
                 )
-            entry = check(
-                Path(path), self.asset_identities.get(asset_id), Path(path).name
-            )
+            entry = check(Path(path), recorded.get(asset_id), Path(path).name)
             if entry.usable:
                 continue
             # the state word is part of the message: "missing" and "changed"
@@ -576,13 +600,17 @@ class RenderRequest:
             raise RenderError(f"Output directory does not exist: {self.destination.parent}")
         return ffmpeg, ffprobe
 
-    def check_temp_space(self, plan: RenderPlan) -> None:
+    def check_temp_space(self, plan: RenderPlan, extra_bytes: int = 0) -> None:
         """Refuse a chunked render that would fill the disk, before starting it.
 
         Chunked renders write lossless intermediates, which are large; failing
         with an estimate is better than running out of space half way through.
+        ``extra_bytes`` is material this job stages on top of that estimate and
+        knows exactly — the prepared audio slices, counted as samples x channels x
+        bytes — so it is reserved before any of it is written rather than found out
+        afterwards. The fuller staging policy stays TASK_30a/30b.
         """
-        needed = estimate_intermediate_bytes(plan)
+        needed = estimate_intermediate_bytes(plan) + max(0, extra_bytes)
         try:
             free = shutil.disk_usage(self.destination.parent).free
         except OSError as exc:  # pragma: no cover - unreadable mount point
@@ -866,6 +894,10 @@ def render(
     # said out loud once
     unanchored: set[tuple[str, int]] = set()
     inexact: set[tuple[str, int]] = set()
+    #: identity measured for every source a prepared audio slice was decoded from,
+    #: collected by the chunk path so the pre-publication check has one to compare
+    #: against even when the project recorded none
+    prepared_identities: dict[str, Identity] = {}
     measure = _stream_measure_lookups(request, cancel_event)
     progress = _ProgressAccount(on_progress)
     try:
@@ -881,10 +913,9 @@ def render(
             _run(job, progress.stage(0.0, ENCODE_STAGE_END), cancel_event)
             chunks = 1
         else:
-            request.check_temp_space(plan)
             chunks = _render_chunked(
                 request, plan, sources, staging, token, ffmpeg, owned, progress,
-                cancel_event, plans, unanchored, inexact,
+                cancel_event, plans, unanchored, inexact, prepared_identities,
             )
         container_duration = probe_duration(ffprobe, staging, cancel=cancel_event)
         tolerance = F(1) / plan.quantisation.frame_rate + AUDIO_PADDING_SECONDS
@@ -904,9 +935,15 @@ def render(
             # must not appear after the user asked for nothing
             raise RenderCancelled("render cancelled before the file was written")
         # the sources are re-validated: a file swapped mid-render would otherwise
-        # publish a composition assembled from two different encodes
+        # publish a composition assembled from two different encodes. A source that
+        # only a prepared audio slice read is compared against the identity measured
+        # while decoding it, so the job that made the slices vouches for that file.
         request.check_destination()
-        request.check_sources(request.assets_used(plans), when="after rendering")
+        request.check_sources(
+            request.assets_used(plans),
+            when="after rendering",
+            identities={**request.asset_identities, **prepared_identities},
+        )
         try:
             publish(
                 staging,
@@ -1021,6 +1058,104 @@ def _stream_measure_lookups(
     )
 
 
+@dataclass(frozen=True)
+class _SharedClipAudio:
+    """One clip several chunks read, and the longest prefix of it any of them needs.
+
+    ``plan`` is any chunk plan that contains the clip: its quantisation and layout
+    are the output's, and its contribution for that clip carries the whole-clip
+    counts the chain needs — which is what makes it a usable plan to prepare from.
+    """
+
+    plan: RenderPlan
+    asset_id: str
+    #: output samples per channel, counted from the clip's own first sample
+    samples: int
+
+
+def _shared_clip_audio(piece_plans: list[RenderPlan]) -> dict[str, _SharedClipAudio]:
+    """Which clips more than one piece reads, and the prefix that covers them all.
+
+    A piece reads a clip's processed samples from ``pre_samples`` up to
+    ``pre_samples + samples``, so several pieces of the same clip need the **longest**
+    of those prefixes — often well short of the whole clip. A clip appearing in one
+    piece is left alone: nothing is saved there, and its prefix would be a file that
+    nobody reads twice. Ordinary single-pass jobs never reach this at all.
+    """
+    pieces: dict[str, int] = {}
+    widest: dict[str, tuple[RenderPlan, str, int]] = {}
+    for plan in piece_plans:
+        for item in plan.audio_items:
+            clip_id = item.clip.id
+            pieces[clip_id] = pieces.get(clip_id, 0) + 1
+            end = item.pre_samples + item.samples
+            known = widest.get(clip_id)
+            if known is None or end > known[2]:
+                widest[clip_id] = (plan, item.clip.asset_id, end)
+    return {
+        clip_id: _SharedClipAudio(plan=plan, asset_id=asset_id, samples=end)
+        for clip_id, (plan, asset_id, end) in widest.items()
+        if pieces[clip_id] > 1
+    }
+
+
+def _prepare_shared_clip_audio(
+    request: RenderRequest,
+    plan: RenderPlan,
+    piece_plans: list[RenderPlan],
+    sources: dict[tuple[str, int], StreamSource],
+    staging: Path,
+    ffmpeg: str,
+    owned: list[Path],
+    cancel_event: threading.Event | None,
+    identities: dict[str, Identity],
+) -> dict[str, PreparedAudio]:
+    """Prepare every shared clip prefix before the first chunk is encoded.
+
+    The streams are written under the staging file's own name, so they are found by
+    the same pattern as the chunks, and each is put in *owned* before it is written:
+    success, failure and cancellation all remove them with the rest of the job's
+    temporaries. They carry the job's cancellation token, and they report **no**
+    progress — no chunk has started, and the job's 1.0 still belongs to the file.
+
+    The additional bytes are exact (``samples x channels x 4`` per stream), so they
+    join the existing space preflight before any of them is reserved or written.
+    ``identities`` collects the identity measured for each source this is about to
+    decode: the project may have recorded none, and a prepared slice still has to
+    answer for the file it came from at the final check.
+    """
+    # the cycle is real: prepared_audio runs a job through this module, so only the
+    # function it owns is imported here, when it is needed
+    from .prepared_audio import prepare_clip_audio
+
+    shared = _shared_clip_audio(piece_plans)
+    channels = LAYOUT_CHANNELS[normalise_layout(plan.channel_layout)]
+    slice_bytes = sum(clip.samples * channels * BYTES_PER_SAMPLE for clip in shared.values())
+    request.check_temp_space(plan, extra_bytes=slice_bytes)
+    # what each source is as it is about to be decoded. The preparation honours it and
+    # re-checks it; *identities* keeps it for a project that recorded none, so the
+    # pre-publication check still has the file's own measure to compare against.
+    measured: dict[str, Identity] = {}
+    for clip in shared.values():
+        path = request.asset_paths.get(clip.asset_id)
+        if path is None or clip.asset_id in request.asset_identities:
+            continue  # the project's own record takes precedence over a later measure
+        seen = check(Path(path), None, Path(path).name)
+        if seen.found is not None:
+            measured[clip.asset_id] = seen.found
+    identities.update(measured)
+    recorded = {**request.asset_identities, **measured}
+    prepared: dict[str, PreparedAudio] = {}
+    for index, (clip_id, clip) in enumerate(sorted(shared.items())):
+        partial = staging.with_name(f"{staging.stem}.audio{index:03d}.f32")
+        owned.append(partial)
+        prepared[clip_id] = prepare_clip_audio(
+            clip.plan, clip_id, clip.samples, request.asset_paths, sources, partial,
+            ffmpeg, recorded_identities=recorded, cancel=cancel_event,
+        )
+    return prepared
+
+
 def _render_chunked(
     request: RenderRequest,
     plan: RenderPlan,
@@ -1034,36 +1169,49 @@ def _render_chunked(
     plans: list[RenderPlan] | None = None,
     unanchored: set[tuple[str, int]] | None = None,
     inexact: set[tuple[str, int]] | None = None,
+    prepared_identities: dict[str, Identity] | None = None,
 ) -> int:
     """Lossless chunks, then one final encode (lossy encoders start once).
 
     Every job here is the render job's own: the token is handed to each chunk
-    encode and to the join, and every intermediate this creates is in *owned*
-    before it is written, so a cancellation or a refusal removes the chunks that
-    were already encoded along with the concat list and the staging file.
+    encode, to the audio preparations and to the join, and every intermediate this
+    creates is in *owned* before it is written, so a cancellation or a refusal
+    removes the chunks that were already encoded, the concat list, the staging file
+    and any prepared slice along with it.
 
     A chunk reports progress only for **itself**, and the stages are weighted by
     that chunk's own frame count: a 40-minute composition must not be reported as
     nearly done because one short chunk finished, and the join — which produces the
-    delivery encode — gets its own stage after all the encodes together.
+    delivery encode — gets its own stage after all the encodes together. Preparing a
+    shared clip is not a stage at all: it belongs to no chunk and reports nothing, so
+    the fraction the user sees is still the encodes and the join.
+
+    Every piece is planned before anything is encoded, because a clip several pieces
+    read has to be recognised as shared before the first encode, and because each
+    piece's own replanned ``AudioItem`` is what says how much of it is needed.
     """
     pieces = _chunk_ranges(plan, request.chunk_item_limit)
+    piece_plans = [request.plan_for(start, end) for start, end in pieces]
+    if plans is not None:
+        plans.extend(piece_plans)
+    prepared = _prepare_shared_clip_audio(
+        request, plan, piece_plans, sources, staging, ffmpeg, owned, cancel_event,
+        prepared_identities if prepared_identities is not None else {},
+    )
     intermediates: list[Path] = []
     measure = _stream_measure_lookups(request, cancel_event)
     # render() has already refused an empty range, so these weights are never all 0
     total_frames = plan.total_frames
     encoded_frames = 0
-    for index, piece in enumerate(pieces):
+    for index, piece_plan in enumerate(piece_plans):
         intermediate = staging.with_name(f"{staging.stem}.chunk{index:03d}.mkv")
         intermediates.append(intermediate)
         owned.append(intermediate)
-        piece_plan = request.plan_for(piece[0], piece[1])
-        if plans is not None:
-            plans.append(piece_plan)
         job = build_job(
             piece_plan, request.asset_paths, sources, intermediate, ffmpeg,
             LOSSLESS_INTERMEDIATE, measure.time_base_of, measure.first_frame_of,
             measure.previous_frame_of, measure.window_pictures_of,
+            prepared_audio=prepared,
         )
         if unanchored is not None:
             unanchored.update(job.unanchored)

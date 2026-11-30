@@ -8763,3 +8763,71 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   - `.venv/bin/ruff check src/video_editor/render/graph.py src/video_editor/render/prepared_audio.py
     src/video_editor/render/exporter.py tests/test_audio_slice_reuse.py` → `All checks passed!`, exit 0.
 - Deferred: none new. DONE.
+
+## TASK_28b1 — Chunks of one job read one prepared clip prefix — DONE
+
+- Outcome: `_render_chunked` now plans every piece before encoding (a shared clip has to be
+  recognised before the first encode), and `_shared_clip_audio` collects the clips more than
+  one piece reads with the **longest** `pre_samples + samples` those pieces need — a prefix,
+  not the whole clip. `_prepare_shared_clip_audio` prepares each once through
+  `prepare_clip_audio` into `<staging stem>.audioNNN.f32` before any chunk is encoded and hands
+  the `{clip id: PreparedAudio}` map to every piece's `build_job`; a clip in one piece, and an
+  ordinary single-pass job, prepare nothing. Slices are named from the staging file and put in
+  *owned* before they are written, so success, failure and cancellation remove them with the
+  pieces. `check_temp_space` takes one optional `extra_bytes` and is now called inside the chunk
+  path with the exact slice total (samples x channels x 4) before any of it is written; the
+  fuller staging policy stays TASK_30a/30b. Preparation carries the job's token and reports no
+  progress. `check_sources` takes an optional `identities` mapping: the chunk path measures each
+  source it decodes for a project that recorded none, and the pre-publication check compares
+  against that. In `tests/test_render_cancellation.py` the fake tools grew a `prepare` role and
+  now classify by the **output** format, because a chunk graph opens its prepared input with
+  `-f f32le` long before its muxer flag (mechanical compatibility for the new child).
+- Acceptance:
+  - one preparation, exact counts (`test_a_chunked_export_prepares_a_shared_clip_once`): the
+    lossy 44.1 kHz mono case re-timed 25/24 with fades (92 160 processed samples), range
+    `[0, 1.5)` forced into **3 pieces** (`chunk_item_limit=1`, cuts at 0.6 s and 1.2 s from two
+    short clips on a second track, so only clip `a` spans several). A wrapper around
+    `prepare_clip_audio` that delegates to the real function counted exactly **1** call —
+    clip `a`, **72 000 samples**, file on disk **288 000 bytes**, i.e. short of the clip's own
+    92 160. The three chunk argvs open that stream with `-skip_initial_bytes` 0 / 115 200 /
+    230 400 (= `pre_samples` x 1 channel x 4); the third piece opens one input only, with no
+    `-ss` and no source path.
+  - PCM equivalence: 72 000 samples of the export equal the single-pass render of the same
+    range, both FFV1 + `pcm_s16le` (the request's delivery preset is the lossless intermediate;
+    the chunk codecs are untouched) — worst difference **0.0**. Non-vacuity: level over the last
+    480 samples sits at 0.42x the steady level (mid the clip's own ramp, not the bottom of a
+    piece-local one), and the Goertzel at 660 Hz there exceeds 990 Hz by >4x.
+  - recorded cost of this case (printed by the node): `chunked export: 3 pieces, 1 preparation
+    of 288000 bytes, 2.66 s`.
+  - progress contract: progress events around the single preparation were `(0, 0)` — none before
+    it and none during it — and the job still reports 1.0 only after publication.
+  - cancellation: `test_cancelling_a_chunked_export_removes_its_pieces_and_its_slices` (same
+    file, the existing `Canceller`/`wait_for` pattern, real media) sets the token once a `.f32`
+    of exactly 288 000 bytes and a non-empty `.chunk` piece both exist → `RenderCancelled`, the
+    `*.partial*` set (slice, pieces, concat list, staging) is empty afterwards, no destination,
+    source `Identity` unchanged. Deterministic companion in
+    `test_a_hanging_join_after_lossless_chunks_is_cancelled_and_its_files_removed`: `prepare`
+    called **once** for the clip both chunks read, a `.f32` listed while the join hangs, all
+    temporaries gone, still 2 chunk encodes.
+  - space refusal before preparation (`test_a_chunked_export_refuses_the_space_before_it_prepares_anything`):
+    free space placed strictly between `estimate + TEMP_MARGIN_BYTES` and that plus the 288 000
+    slice bytes → `RenderError` "temporary space" with **0** preparation calls and no temporary
+    left, so the refusal is attributable to the slices being counted.
+  - captured identity (`test_a_source_only_a_slice_read_is_rechecked_before_publication`): a
+    different encode written over the source between the second and third chunk jobs (the first
+    piece is already encoded from the original) → `RenderError` naming
+    `cannot be used after rendering [changed]`, nothing published, temporaries gone. The project
+    recorded no identity, so without the measured one `check` would have answered ONLINE.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_audio_slice_reuse.py tests/test_render_cancellation.py tests/test_render_exporter.py::test_chunked_render_refuses_when_the_disk_is_full`
+    → **exit 0**, 29 passed in 26.84 s, 0 skipped (Python 3.15.2, FFmpeg 9.0.2). An earlier run of
+    the same node set exited 1 with 3 failures — a module-constant clash with that file's own
+    `SLICE_SAMPLES`, and the fake tools reading the *first* `-f` and so classifying chunk
+    encodes as preparations — both fixed, then rerun once; one `-s` run of the single export node
+    captured the measurement above.
+  - `.venv/bin/ruff check src/video_editor/render/exporter.py tests/test_audio_slice_reuse.py
+    tests/test_render_cancellation.py` → `All checks passed!`, exit 0.
+- Deferred: none new. (The space preflight now runs after the pieces are planned — planning is
+  pure, no child and no write — which is what lets it count the exact slice bytes; and
+  `estimate_intermediate_bytes` still sizes sound from `{"mono", "stereo"}.get(layout, 6)`, the
+  TASK_28b finding already recorded with follow-up TASK_30a.) DONE.

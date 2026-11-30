@@ -1,6 +1,7 @@
 """Every child the render job starts is cancellable, bounded and reaped (TASK_16).
 
-The encoder, the chunk join, the encoder-availability probe, the source-tail
+The encoder, the chunk join, the audio preparation a shared clip gets before the
+chunks, the encoder-availability probe, the source-tail
 measurement and the verification probes are driven here by **fake programs**: small
 executables that stay silent, flood stderr, hang, or answer badly, so what is under
 test is the job's handling of a child and not FFmpeg's behaviour.  Two real-FFmpeg
@@ -29,8 +30,9 @@ says a plain child dies **1.3 ms** after ``SIGTERM``.
   ``os.kill(pid, 0)`` raising ``ProcessLookupError``, and independently by listing
   ``/proc/self/task/*/children``.  No ``process-runner-*`` thread outlives the call.
 * **No leftover artifacts** is proved from the directory after the call: the staging
-  file, every chunk intermediate and the concat list are gone, and the destination is
-  either absent or byte-identical to the file that was there before.
+  file, every chunk intermediate, the concat list and any prepared audio slice are
+  gone, and the destination is either absent or byte-identical to the file that was
+  there before.
 """
 
 from __future__ import annotations
@@ -69,6 +71,9 @@ WIDTH, HEIGHT = 64, 48
 SECONDS = F(4)
 FRAMES = 100
 SAMPLES = 192_000
+#: what one prepared audio slice has to hold for the chunked case below: the shared
+#: sound clip's whole processed length, as float32 per channel
+PREPARE_BYTES = SAMPLES * 2 * 4
 
 #: Measured Linux pipe capacity (``/tmp/opencode/m13/pipe_probe.log``): how much
 #: stderr a child can write before it blocks if nobody reads it.
@@ -111,6 +116,19 @@ def flag_value(name):
     return None
 
 
+def output_format():
+    """The container/format named for the file this call writes.
+
+    Not the first ``-f``: a render graph opens its inputs first, and a prepared
+    stream is read with ``-f f32le`` long before the muxer flag.  The last one is the
+    format of the output.
+    """
+    if "-f" not in args:
+        return None
+    index = len(args) - 1 - args[::-1].index("-f")
+    return args[index + 1] if index + 1 < len(args) else None
+
+
 if KIND == "ffprobe":
     if "-count_packets" in args:
         role = "streams"
@@ -119,13 +137,15 @@ if KIND == "ffprobe":
     else:
         role = "probe-other"
 else:
-    target = flag_value("-f")
+    target = output_format()
     if "-encoders" in args:
         role = "capability"
     elif target == "null":
         role = "measure"
     elif target == "concat":
         role = "join"
+    elif target == "f32le":
+        role = "prepare"
     else:
         role = "encode"
 
@@ -182,6 +202,17 @@ def stream_json(document):
 def encode_output():
     with open(args[-1], "wb") as handle:
         handle.write(b"fake rendered media: never decoded by these tests\\n")
+
+
+def prepared_stream():
+    """A prepared slice: headerless float PCM of exactly the size the job promised.
+
+    The exporter refuses a stream whose size disagrees with the prefix it asked for,
+    so the stand-in has to write that many bytes; ``FAKE_PREPARE_BYTES`` is what the
+    test's own composition needs, and a disagreement fails loudly rather than passing.
+    """
+    with open(args[-1], "wb") as handle:
+        handle.write(b"\\0" * int(os.environ.get("FAKE_PREPARE_BYTES", "0")))
 
 
 if behaviour == "hang":
@@ -255,6 +286,10 @@ if role == "probe-other":
     sys.stderr.write("this fake tool does not read media headers\\n")
     raise SystemExit(1)
 
+if role == "prepare":
+    prepared_stream()
+    raise SystemExit(0)
+
 encode_output()
 raise SystemExit(0)
 '''
@@ -296,10 +331,10 @@ class FakeTools:
 
     A call's role is read from its own arguments: ``-encoders`` is the capability
     probe, ``-f null`` the decode measurement, ``-f concat`` the chunk join,
-    ``-count_packets`` the stream verification, ``-show_format`` alone the duration
-    probe.  What that role does comes from ``FAKE_ROLES``; every call appends its pid
-    to ``<role>.calls``, so a test can prove which children ran and reap-check the one
-    it cancelled.
+    ``-f f32le`` a prepared audio slice, ``-count_packets`` the stream verification,
+    ``-show_format`` alone the duration probe.  What that role does comes from
+    ``FAKE_ROLES``; every call appends its pid to ``<role>.calls``, so a test can prove
+    which children ran and reap-check the one it cancelled.
     """
 
     def __init__(self, tmp_path: Path) -> None:
@@ -328,6 +363,7 @@ class FakeTools:
         monkeypatch.setenv("FAKE_HEIGHT", str(HEIGHT))
         monkeypatch.setenv("FAKE_SAMPLE_RATE", str(SAMPLE_RATE))
         monkeypatch.setenv("FAKE_OUTPUT_US", str(int(SECONDS * 1_000_000)))
+        monkeypatch.setenv("FAKE_PREPARE_BYTES", str(PREPARE_BYTES))
 
     def calls(self, role: str) -> list[int]:
         try:
@@ -469,7 +505,7 @@ def request_for(tmp_path: Path, tools: FakeTools, destination: Path, **overrides
 
 
 def staging_files(tmp_path: Path) -> list[str]:
-    """Every owned temporary: staging file, chunk intermediates and the concat list."""
+    """Every owned temporary: staging file, chunk intermediates, concat list, slices."""
     return sorted(path.name for path in tmp_path.glob("*.partial.*"))
 
 
@@ -716,7 +752,8 @@ def test_a_hanging_join_after_lossless_chunks_is_cancelled_and_its_files_removed
 
     The chunk files really exist while the join hangs — they are listed at the
     instant the token is set — and after the cancellation none of them, nor the
-    concat list, nor the staging file, is left behind.
+    concat list, nor the staging file, nor the prepared slice two chunks share, is
+    left behind.
     """
     tools = FakeTools(tmp_path)
     tools.install(monkeypatch, {"join": "hang"})
@@ -740,8 +777,11 @@ def test_a_hanging_join_after_lossless_chunks_is_cancelled_and_its_files_removed
     answered = time.monotonic() - canceller.set_at
     assert answered < CANCEL_BOUND_SECONDS, f"cancel answered in {answered:.3f} s"
     assert tools.call_count("encode") == 2, "three items at one per chunk is two chunks"
+    # the sound clip both chunks read is prepared once, before either of them
+    assert tools.call_count("prepare") == 1, "two chunks re-prepared the same clip"
     assert any(".chunk" in name for name in seen_while_hung), seen_while_hung
     assert any(name.endswith(".concat.txt") for name in seen_while_hung), seen_while_hung
+    assert any(name.endswith(".f32") for name in seen_while_hung), seen_while_hung
     assert_reaped(tools.wait_for_call("join"))
     assert staging_files(tmp_path) == []
     assert not out.exists()
