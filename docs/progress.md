@@ -9017,3 +9017,91 @@ ac3   24/25         98 048 → 5 758 208                 98 933 → 6 000 000   
   here adopts or cleans a directory it did not create (documented in the `PreparedAudioCache`
   docstring and in `close()`). No existing task reclaims those; `PreviewCache.prune_orphans`
   runs over the preview cache's own root, not the prepared store's. DONE.
+
+## TASK_28b2 — Separate preview requests reuse one window's complete processed clips — DONE
+
+- Outcome: `RenderRequest` gained `prepared_store` and `prepare_preview` gained the
+  matching argument, so a preview window can share complete processed clips and an
+  export cannot (it names no store and stays on the TASK_28b1 job-local prefixes).
+  `render()` now calls `_resolve_prepared_clips` after the existing source checks and
+  before any encode: for each `AudioItem` it builds the `PreparedClipKey` (which re-checks
+  the asset identity), `acquire`s a complete entry or, on a miss, prepares the **whole**
+  clip into the store only when `_prepared_prefix_pays_for_itself` says the range discards
+  a substantial prefix — `pre_samples >= PREPARED_CLIP_MIN_PREFIX_SECONDS` (30 s of output)
+  **and** `>= PREPARED_CLIP_MIN_PREFIX_RATIO` (4x) `item.samples`, the provisional policy
+  from the 28a sample counts, not a timing threshold. One map feeds the single-pass encode
+  and every chunk; `_shared_clip_audio` now skips those clips, so a clip the store did not
+  resolve still gets its job-local prefix in the same job. Every lease is released in
+  `render()`'s `finally`, and the identity captured for the bytes actually read joins
+  `prepared_identities` so the pre-publication source check answers for a project that
+  recorded none. A refused reservation or a failed preparation aborts the reservation and
+  appends "clip X is processed for this range instead of from stored audio: <reason>" to
+  the render's warnings; the clip then takes the unchanged exact path, and a cancellation
+  propagates with the reservation aborted and the lease never taken.
+- Acceptance (`tests/test_audio_slice_reuse.py` +7 nodes, `tests/test_render_preview.py`
+  +1; counts come from wrapping the real `prepare_clip_audio` and the real `build_job`,
+  both of which call through, so each count is a real child invocation and each argv
+  assertion is the argv that really ran):
+  - two requests, one preparation (`test_two_late_previews_share_one_preparation_and_both_are_exact`):
+    two separate `prepare_preview` requests over one 120 s retimed AAC clip, ranges
+    `[50,55)` and `[76,81)` (pre 2 400 000 / 3 648 000 >= 1 440 000 and >= 4x the 240 000
+    each keeps), same store: `calls == [("a", 5_529_600)]` after **both** renders, written
+    inside `store.root`, `entry_count` 1 / `reserved_bytes` 0 / `leases_of` 0; both jobs
+    open exactly one input (`-f f32le -ar 48000 -ch_layout mono -skip_initial_bytes N`),
+    at 9 600 000 and 14 592 000 bytes of the one stored file, with no source path, no `-ss`
+    and no `atempo`/`afade`/`aresample`/`volume=` in the graph; each preview equals the
+    independent contiguous `FLOAT_PCM` render over its range, worst difference exactly
+    `0.0` over 240 000 samples each, and the two windows really are different thirds of the
+    stream (660 Hz against 990 Hz, >4x). `reused` is False for both, the preview cache ends
+    with 2 entries, and the source is untouched;
+  - no hit after an edit or a changed file, and no preparation for an early range
+    (`test_a_relevant_edit_or_changed_asset_cannot_read_the_old_stored_clip`,
+    `test_an_early_or_short_or_used_prefix_prepares_nothing`): a gain change makes a second
+    preparation and a second key (store at 2 entries, old key still addressable) and the
+    new job reads only the new path at 1 728 000 x 4 with the old path absent from argv; a
+    re-encode at the same path against a recorded identity is refused
+    `cannot be used before rendering [changed]` with no third preparation; ranges `[0,3)`
+    (pre 0), `[10,12)` (480 000 < 30 s) and `[31,41)` (1 488 000 but only 3.1x the 480 000
+    it keeps) prepare nothing at all (`calls == []`), leave the store directory empty, and
+    keep the full `atempo`/`afade`/`aresample` chain reading its own source;
+  - cancellation and refused capacity (`test_a_cancelled_preparation_leaves_no_entry_no_partial_and_no_lease`,
+    `test_a_store_with_no_room_falls_back_to_the_exact_path_and_says_so`): with an FFmpeg
+    shim that hangs only on the `f32le` preparation, a cancel once the store's own
+    `.partial.f32` has bytes in it ends in `RenderCancelled` with `keys() == ()`,
+    `(entry_count, total_bytes, reserved_bytes) == (0, 0, 0)`, `owned_paths()` empty, no
+    `.f32` left in the store directory (only the child's own pid file, and that child is
+    reaped), no destination and no job temporary; a store with `max_bytes = bytes-1` refuses
+    before decoding (`calls == []`, nothing charged or written) and the render succeeds with
+    exactly one warning, "clip a is processed for this range instead of from stored
+    audio: … no room in this store …" — asserted to contain no "hit"/"cached"/"reused" —
+    while its samples are sample-exact against the contiguous render (worst `0.0`);
+  - identity mid-job (`test_a_source_swapped_mid_job_is_refused_though_nothing_was_recorded`):
+    the request recorded no identity, the source is replaced after the preparation and
+    before the encode, and the job is refused `cannot be used after rendering [changed]`,
+    publishes nothing and leaves no temporary, while the entry committed earlier survives
+    (`entry_count` 1, `owned_paths()` exactly that file) with its lease given back;
+  - one map for a chunked job (`test_a_chunked_preview_shares_the_stored_clip_and_still_prepares_the_rest`):
+    a forced 2-piece late preview prepares `[("a", 2_073_600) in the store, ("z", 384_000)
+    job-local]` — `z` spans the cut but starts too near the range to pass the rule — the
+    store owns only `a`, both pieces read `a` (6 912 000 / 7 488 000) and `z` (576 000 /
+    1 152 000) by offset, the single-piece clip `w` keeps its ordinary source chain in the
+    piece that holds it, and the joined preview is sample-exact against the single-pass
+    render of the same range (worst `0.0`);
+  - request wiring (`test_only_a_preview_that_opts_in_carries_a_prepared_store`): a
+    non-opting preview and a plain `RenderRequest` carry no store, opting in does not
+    change the preview fingerprint (`key` equal), a prepared hit is never `reused`, the
+    store directory stays empty for a range that does not use it, and the cached file is
+    still what a repeat request reuses.
+- Commands/results: `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_audio_slice_reuse.py tests/test_prepared_audio_cache.py
+  tests/test_render_preview.py` -> **exit 0**, 72 passed in 94.03 s, 0 skipped (Python
+  3.15.2: 64 existing nodes + 8 new); `.venv/bin/ruff check` on
+  `src/video_editor/render/exporter.py src/video_editor/render/preview.py
+  tests/test_audio_slice_reuse.py tests/test_render_preview.py` -> `All checks passed!`,
+  exit 0. No new long-workload diagnostic.
+- Deferred: a chunked render stages every piece through `LOSSLESS_INTERMEDIATE`
+  (`pcm_s16le`), so a chunked preview asked for a float delivery preset stays 16-bit
+  quantised — observed worst `|delta|` 1.53e-05 against the single-pass `FLOAT_PCM` render
+  of the same range (`render/exporter.py:1429`), which is why the chunked case above
+  compares as TASK_28b1's does. No existing task covers float staging; it belongs with
+  TASK_28b4's warm/cold preview measurement. DONE.

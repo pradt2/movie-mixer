@@ -65,7 +65,9 @@ Guarantees and limits
   measured" and lets the render carry on into publication.
 * Cancelling removes every temporary file this job owns — the staging file, each
   lossless chunk intermediate, the concat list and any prepared audio slice — and
-  never touches a user file.
+  never touches a user file. A file belonging to a window's prepared-audio store is not
+  one of this job's temporaries: the store created it, charges it and retires it, and
+  this job only ever holds a lease on it.
 * Plans with many items are rendered in **chunks**: each chunk renders to a
   lossless intermediate (FFV1 + PCM, which have no encoder delay or tail
   padding), and the chunks are demuxed together for one final encode, so joins
@@ -77,6 +79,19 @@ Guarantees and limits
   it (see :mod:`video_editor.render.prepared_audio`); the longest prefix those
   chunks need is what is written, its exact size joins the temporary-space
   preflight, and a clip used by only one chunk is left inside that chunk's encode.
+* **A preview window may share one store of complete processed clips** (TASK_28b2). A
+  request that names a :class:`~video_editor.render.prepared_audio.PreparedAudioCache`
+  looks each participating clip up by
+  :func:`~video_editor.render.prepared_audio.prepared_clip_key` after the source checks
+  and before any encode: a complete entry is leased for the whole job and read by byte
+  offset by the single-pass encode and by every chunk through the same map, and a late
+  range that misses one prepares the **complete** clip into the store — only when the
+  prefix that range would otherwise discard is long enough for that to pay
+  (:data:`PREPARED_CLIP_MIN_PREFIX_SECONDS` and :data:`PREPARED_CLIP_MIN_PREFIX_RATIO`).
+  An early or short range, a store with no room, a failed preparation and an export
+  request (which names no store at all) all keep the ordinary exact path; a refusal is
+  reported in the render's warnings and never approximated, and every lease this job
+  took is given back when the job ends, however it ended.
 * **Picture this renderer cannot draw is refused, not approximated.** Interlaced
   picture and HDR picture cannot become SDR ``yuv420p`` without a deinterlacer or
   a tone mapper, neither of which exists here, so every picture stream this range
@@ -142,10 +157,15 @@ from .graph import (
     encoder_available,
     normalise_layout,
 )
-from .plan import RenderPlan, build_plan
+from .plan import AudioItem, RenderPlan, build_plan
 
-if TYPE_CHECKING:  # prepared_audio imports this module, so only its type can be named
-    from .prepared_audio import PreparedAudio
+if TYPE_CHECKING:  # prepared_audio imports this module, so only its types can be named
+    from .prepared_audio import (
+        PreparedAudio,
+        PreparedAudioCache,
+        PreparedClipKey,
+        PreparedLease,
+    )
 
 F = Fraction
 ZERO = F(0)
@@ -173,6 +193,18 @@ PICTURE_TAIL_PROBE_TIMEOUT_SECONDS = 60.0
 
 #: Plans with more items than this are rendered through lossless chunks.
 MAX_ITEMS_PER_GRAPH = 96
+
+#: When a range starts inside a clip, that clip's whole processed prefix is built and
+#: all of it before the range is thrown away: TASK_28a measured a 2 s range at the end of
+#: a 120 s clip processing 5 760 000 samples to keep 96 000 of them. Preparing the
+#: **complete** clip into a window's store (TASK_28b2) pays for that work once, so it is
+#: worth starting only when the discarded prefix is both long in itself and long compared
+#: with what the range keeps. These two numbers are the provisional policy taken from
+#: those sample counts — not a timing threshold, and not a claim about any particular
+#: machine. A range that fails either test stays on the demand-bounded chain, where an
+#: early range pays only for what it plays.
+PREPARED_CLIP_MIN_PREFIX_SECONDS = F(30)
+PREPARED_CLIP_MIN_PREFIX_RATIO = 4
 
 #: Free space kept free besides the estimated temporary requirement.
 TEMP_MARGIN_BYTES = 512 * 1024 * 1024
@@ -365,6 +397,12 @@ class RenderRequest:
     #: not) plus other protected project files. Enforced regardless of
     #: ``overwrite``: confirming a replacement is not consent to destroy a source.
     guard: DestinationGuard = field(default_factory=DestinationGuard)
+    #: a window's store of complete processed clips (TASK_28b2), consulted after the
+    #: source checks and before any encode. Only a preview that opts in supplies one;
+    #: an export leaves it ``None`` and stays job-local (TASK_28b1). What is read
+    #: through it is *input* to this render, never a substitute for the file this
+    #: render produces: leases are held for the whole job and released in its finally.
+    prepared_store: PreparedAudioCache | None = None
     #: asset/stream -> measured picture-timestamp index (see ``stream_index_for``).
     #: Not an input: it is filled in while rendering, and deliberately survives
     #: chunking so a long export probes each stream once, not once per chunk.
@@ -898,15 +936,28 @@ def render(
     #: collected by the chunk path so the pre-publication check has one to compare
     #: against even when the project recorded none
     prepared_identities: dict[str, Identity] = {}
+    #: leases held on this window's prepared-audio store, by clip id. Not a temporary:
+    #: the files are the store's, and what this job owes is the lease, given back in the
+    #: finally below however the job ends.
+    leases: dict[str, PreparedLease] = {}
+    store = request.prepared_store
     measure = _stream_measure_lookups(request, cancel_event)
     progress = _ProgressAccount(on_progress)
+    #: why a clip could not be served from the store, said out loud in the result
+    prepared_warnings: list[str] = []
     try:
+        #: complete processed clips for this whole job: one map, shared by the
+        #: single-pass encode and by every chunk
+        stored_audio = _resolve_prepared_clips(
+            request, plan, sources, ffmpeg, leases, prepared_identities,
+            prepared_warnings, cancel_event,
+        )
         item_count = len(plan.video_items) + len(plan.audio_items)
         if item_count <= request.chunk_item_limit:
             job = build_job(
                 plan, request.asset_paths, sources, staging, ffmpeg, request.preset,
                 measure.time_base_of, measure.first_frame_of, measure.previous_frame_of,
-                measure.window_pictures_of,
+                measure.window_pictures_of, prepared_audio=stored_audio,
             )
             unanchored.update(job.unanchored)
             inexact.update(job.inexact_picture)
@@ -916,6 +967,7 @@ def render(
             chunks = _render_chunked(
                 request, plan, sources, staging, token, ffmpeg, owned, progress,
                 cancel_event, plans, unanchored, inexact, prepared_identities,
+                stored_audio,
             )
         container_duration = probe_duration(ffprobe, staging, cancel=cancel_event)
         tolerance = F(1) / plan.quantisation.frame_rate + AUDIO_PADDING_SECONDS
@@ -968,6 +1020,7 @@ def render(
                 plan.warnings
                 + capability_warnings
                 + tuple(tail_warnings)
+                + tuple(prepared_warnings)
                 + _unanchored_warning(unanchored)
                 + _inexact_picture_warning(inexact)
             ),
@@ -976,6 +1029,11 @@ def render(
             produced_audio_samples=output_facts.audio_samples,
         )
     finally:
+        # a lease is what this job owes the store, and it is owed back whatever the job
+        # did: while it is held, the file being read is neither evicted nor removed
+        if store is not None:
+            for lease in leases.values():
+                store.release(lease)
         for path in owned:
             path.unlink(missing_ok=True)
 
@@ -1073,7 +1131,9 @@ class _SharedClipAudio:
     samples: int
 
 
-def _shared_clip_audio(piece_plans: list[RenderPlan]) -> dict[str, _SharedClipAudio]:
+def _shared_clip_audio(
+    piece_plans: list[RenderPlan], skip: frozenset[str] = frozenset()
+) -> dict[str, _SharedClipAudio]:
     """Which clips more than one piece reads, and the prefix that covers them all.
 
     A piece reads a clip's processed samples from ``pre_samples`` up to
@@ -1081,12 +1141,19 @@ def _shared_clip_audio(piece_plans: list[RenderPlan]) -> dict[str, _SharedClipAu
     of those prefixes — often well short of the whole clip. A clip appearing in one
     piece is left alone: nothing is saved there, and its prefix would be a file that
     nobody reads twice. Ordinary single-pass jobs never reach this at all.
+
+    *skip* names the clips this window's store already hands over complete
+    (TASK_28b2): a job-local copy of one of those would be a second file holding the
+    same samples, so those clips are not considered here and the pieces read the stored
+    entry instead.
     """
     pieces: dict[str, int] = {}
     widest: dict[str, tuple[RenderPlan, str, int]] = {}
     for plan in piece_plans:
         for item in plan.audio_items:
             clip_id = item.clip.id
+            if clip_id in skip:
+                continue
             pieces[clip_id] = pieces.get(clip_id, 0) + 1
             end = item.pre_samples + item.samples
             known = widest.get(clip_id)
@@ -1109,6 +1176,7 @@ def _prepare_shared_clip_audio(
     owned: list[Path],
     cancel_event: threading.Event | None,
     identities: dict[str, Identity],
+    skip: frozenset[str] = frozenset(),
 ) -> dict[str, PreparedAudio]:
     """Prepare every shared clip prefix before the first chunk is encoded.
 
@@ -1122,13 +1190,15 @@ def _prepare_shared_clip_audio(
     join the existing space preflight before any of them is reserved or written.
     ``identities`` collects the identity measured for each source this is about to
     decode: the project may have recorded none, and a prepared slice still has to
-    answer for the file it came from at the final check.
+    answer for the file it came from at the final check. *skip* names clips the window's
+    store already supplies complete (TASK_28b2); they are not copied here, and a clip
+    the store did **not** resolve still gets exactly this job-local prefix.
     """
     # the cycle is real: prepared_audio runs a job through this module, so only the
     # function it owns is imported here, when it is needed
     from .prepared_audio import prepare_clip_audio
 
-    shared = _shared_clip_audio(piece_plans)
+    shared = _shared_clip_audio(piece_plans, skip)
     channels = LAYOUT_CHANNELS[normalise_layout(plan.channel_layout)]
     slice_bytes = sum(clip.samples * channels * BYTES_PER_SAMPLE for clip in shared.values())
     request.check_temp_space(plan, extra_bytes=slice_bytes)
@@ -1156,6 +1226,144 @@ def _prepare_shared_clip_audio(
     return prepared
 
 
+def _prepared_prefix_pays_for_itself(item: AudioItem, sample_rate: int) -> bool:
+    """Whether this range discards enough of the clip to pay for storing it whole.
+
+    Both halves of the rule matter on their own. A short prefix is cheap to rebuild
+    however often a range moves, however large the clip; and a prefix that is long but
+    mostly *used* by this range is work the ordinary chain had to do anyway, so storing
+    the rest of the clip would buy nothing this job can spend. See
+    :data:`PREPARED_CLIP_MIN_PREFIX_SECONDS` for where these numbers come from.
+    """
+    return (
+        item.pre_samples >= PREPARED_CLIP_MIN_PREFIX_SECONDS * sample_rate
+        and item.pre_samples >= PREPARED_CLIP_MIN_PREFIX_RATIO * item.samples
+    )
+
+
+def _store_complete_clip(
+    request: RenderRequest,
+    plan: RenderPlan,
+    sources: dict[tuple[str, int], StreamSource],
+    item: AudioItem,
+    key: PreparedClipKey,
+    store: PreparedAudioCache,
+    ffmpeg: str,
+    warnings: list[str],
+    cancel_event: threading.Event | None,
+) -> PreparedLease | None:
+    """Prepare one clip whole into the window's store, or say why it cannot.
+
+    Returns the lease to read it through, or ``None`` after putting the reason in
+    *warnings*: the store has no room, or the preparation failed. Either answer leaves
+    the caller's clip on the ordinary exact path, and neither is presented as a hit.
+    The reservation is given back whatever happens between ``reserve`` and ``commit`` —
+    including this job being cancelled mid-child — so no partial entry, byte charge or
+    slot outlives a preparation that produced nothing.
+    """
+    # same cycle as in _prepare_shared_clip_audio: prepared_audio runs a job through here
+    from .prepared_audio import PreparedAudioRefused, prepare_clip_audio
+
+    clip_id = item.clip.id
+    try:
+        reservation = store.reserve(key)
+    except PreparedAudioRefused as exc:
+        warnings.append(
+            f"clip {clip_id} is processed for this range instead of from stored "
+            f"audio: {exc}"
+        )
+        return None
+    lease: PreparedLease | None = None
+    try:
+        try:
+            prepared = prepare_clip_audio(
+                plan, clip_id, key.clip_samples, request.asset_paths, sources,
+                reservation.partial, ffmpeg,
+                recorded_identities=request.asset_identities, cancel=cancel_event,
+            )
+        except RenderError as exc:
+            warnings.append(
+                f"clip {clip_id} is processed for this range instead of from stored "
+                f"audio: preparing it did not succeed ({exc})"
+            )
+            return None
+        try:
+            lease = store.commit(reservation, prepared)
+        except PreparedAudioRefused as exc:
+            warnings.append(
+                f"clip {clip_id} is processed for this range instead of from stored "
+                f"audio: {exc}"
+            )
+            return None
+    finally:
+        if lease is None:
+            # nothing was published from this reservation, so it is still this job's to
+            # give up: that is what returns its bytes and removes its own partial. An
+            # already-finished reservation gives up nothing a second time.
+            store.abort(reservation)
+    return lease
+
+
+def _resolve_prepared_clips(
+    request: RenderRequest,
+    plan: RenderPlan,
+    sources: dict[tuple[str, int], StreamSource],
+    ffmpeg: str,
+    leases: dict[str, PreparedLease],
+    identities: dict[str, Identity],
+    warnings: list[str],
+    cancel_event: threading.Event | None,
+) -> dict[str, PreparedAudio]:
+    """Every clip this render may read already-processed, before any encode starts.
+
+    Called only when the request named a store, and only after the source checks: an
+    asset that is not the file the project was built from is refused by those checks,
+    and :func:`~video_editor.render.prepared_audio.prepared_clip_key` repeats the
+    identity question for the clip it is about to name (and
+    :func:`~video_editor.render.prepared_audio.prepare_clip_audio` asks it again on both
+    sides of the decode, as does the store before it publishes).
+
+    A stored complete clip is **leased** into *leases* — held until the render's finally
+    releases it — and returned here for the graph to read by byte offset. A miss for a
+    range that discards a substantial late prefix prepares the complete clip into the
+    store; any other miss is left to the ordinary chain, which is the cheaper exact path
+    for a range near the clip's start. For every clip actually served this way,
+    *identities* records the file identity captured for the bytes being read, so the
+    end-of-job source check has something to compare against even for a project that
+    recorded none. Nothing here is reported as progress: the encodes still own that.
+    """
+    store = request.prepared_store
+    if store is None:
+        return {}
+    # the same cycle again: only the name this module needs, imported when needed
+    from .prepared_audio import prepared_clip_key
+
+    audio: dict[str, PreparedAudio] = {}
+    for item in sorted(plan.audio_items, key=lambda a: a.clip.id):
+        clip_id = item.clip.id
+        _check_cancelled(
+            cancel_event, f"before resolving the prepared audio for clip {clip_id}"
+        )
+        key = prepared_clip_key(
+            plan, clip_id, request.asset_paths, sources, request.asset_identities
+        )
+        lease = store.acquire(key)
+        if lease is None:
+            if not _prepared_prefix_pays_for_itself(item, plan.quantisation.sample_rate):
+                continue  # an early or short range: nothing substantial to avoid
+            lease = _store_complete_clip(
+                request, plan, sources, item, key, store, ffmpeg, warnings, cancel_event
+            )
+            if lease is None:
+                continue
+        leases[clip_id] = lease
+        audio[clip_id] = lease.prepared
+        asset_id = item.clip.asset_id
+        if asset_id not in request.asset_identities:
+            identities[asset_id] = key.actual_identity
+    return audio
+
+
 def _render_chunked(
     request: RenderRequest,
     plan: RenderPlan,
@@ -1170,6 +1378,7 @@ def _render_chunked(
     unanchored: set[tuple[str, int]] | None = None,
     inexact: set[tuple[str, int]] | None = None,
     prepared_identities: dict[str, Identity] | None = None,
+    stored_audio: dict[str, PreparedAudio] | None = None,
 ) -> int:
     """Lossless chunks, then one final encode (lossy encoders start once).
 
@@ -1189,15 +1398,23 @@ def _render_chunked(
     Every piece is planned before anything is encoded, because a clip several pieces
     read has to be recognised as shared before the first encode, and because each
     piece's own replanned ``AudioItem`` is what says how much of it is needed.
+
+    *stored_audio* is the map this request resolved through its window's store
+    (TASK_28b2): those clips are read by every piece that needs them and are **not**
+    copied job-locally, while every other clip a piece repeats still gets the
+    job-local prefix above. Both maps are handed to the same ``build_job`` call.
     """
     pieces = _chunk_ranges(plan, request.chunk_item_limit)
     piece_plans = [request.plan_for(start, end) for start, end in pieces]
     if plans is not None:
         plans.extend(piece_plans)
+    stored = stored_audio or {}
     prepared = _prepare_shared_clip_audio(
         request, plan, piece_plans, sources, staging, ffmpeg, owned, cancel_event,
         prepared_identities if prepared_identities is not None else {},
+        skip=frozenset(stored),
     )
+    prepared.update(stored)
     intermediates: list[Path] = []
     measure = _stream_measure_lookups(request, cancel_event)
     # render() has already refused an empty range, so these weights are never all 0

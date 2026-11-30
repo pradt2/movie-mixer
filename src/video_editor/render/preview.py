@@ -8,6 +8,13 @@ the same planner as export, which is the whole point of a preview. So does the
 capability preflight: a picture this renderer cannot draw (interlaced, HDR) is
 refused for a preview exactly as it is for an export, and before any cached file
 is served, because a half-size wrong picture is still a wrong picture.
+
+What is optional is the sound shortcut (TASK_28b2): a preview may name this
+window's store of complete processed clips, and then a range that lands late in a
+long clip reads that clip's already-processed samples instead of rebuilding its
+prefix. What the store contributes is input to the render, never a file to show
+instead of rendering one — only a request that names a store consults one, and the
+rendered preview is still produced, checked and cached as before.
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ from .cache import PreviewCache, render_fingerprint
 from .exporter import RenderRequest
 from .graph import PREVIEW_H264_FAST, CodecPreset
 from .plan import Quantisation, RenderPlan, build_plan
+from .prepared_audio import PreparedAudioCache
 
 F = Fraction
 
@@ -145,6 +153,7 @@ def prepare_preview(
     ffprobe: str | None = None,
     asset_identities: dict[str, Identity] | None = None,
     guard: DestinationGuard | None = None,
+    prepared_store: PreparedAudioCache | None = None,
 ) -> PreviewJob:
     """Resolve one preview: reuse a cached file, or hand back a render request.
 
@@ -154,6 +163,12 @@ def prepare_preview(
     through the same request, so a chunked preview is the same composition as a
     single-pass one. *asset_identities* and *guard* carry the same source checks
     an export gets: a preview of a replaced file is refused rather than shown.
+
+    *prepared_store* is this window's store of complete processed clips (TASK_28b2).
+    Only a preview that supplies one consults it, and what it contributes is **input**
+    to the render — processed sound for the range being drawn. It never answers for the
+    rendered file: :attr:`PreviewJob.reused` still means "the preview cache has this
+    range", and a prepared hit still renders, at the preview's own size and preset.
     """
     identities = dict(asset_identities or {})
     protection = guard if guard is not None else DestinationGuard()
@@ -207,6 +222,7 @@ def prepare_preview(
             cache=cache,
             asset_identities=identities,
             guard=protection,
+            prepared_store=prepared_store,
         )
         return PreviewJob(request=request, key=key, plan=plan, reused=True)
     destination = cache.path_for(key)
@@ -224,5 +240,6 @@ def prepare_preview(
         cache=cache,
         asset_identities=identities,
         guard=protection,
+        prepared_store=prepared_store,
     )
     return PreviewJob(request=request, key=key, plan=plan, reused=False)

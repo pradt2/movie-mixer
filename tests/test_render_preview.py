@@ -16,9 +16,10 @@ from media_fixtures import HAS_FFMPEG, make_colour_steps, make_tone
 from video_editor.core.commands import SetTrackMutedCommand
 from video_editor.core.model import OutputSettings, Project
 from video_editor.render.cache import PreviewCache
-from video_editor.render.exporter import render
+from video_editor.render.exporter import RenderRequest, render
 from video_editor.render.graph import MP4_H264_AAC, PREVIEW_H264_FAST
 from video_editor.render.plan import Quantisation
+from video_editor.render.prepared_audio import PreparedAudioCache
 from video_editor.render.preview import (
     DEFAULT_PREVIEW_SECONDS,
     MAX_PREVIEW_SECONDS,
@@ -338,6 +339,40 @@ def test_a_preview_spanning_cuts_black_and_two_tones_matches_the_export(tmp_path
     assert p660_late > 0.02 and p990_late > 0.02  # both tracks contribute
     assert 0.2 < p990_late / p660_late < 0.9  # the half-gain contribution stays half
     assert tail < 0.01  # a gap is silent, not a hold of the last sound
+
+
+def test_only_a_preview_that_opts_in_carries_a_prepared_store(tmp_path):
+    """The prepared-clip store is per request; the preview key and cache stay as they were.
+
+    Sound for a range is not a rendered preview: opting in must not change what the
+    preview cache keys on, must not make a request "reused", and must not touch a
+    request that did not opt in — an ordinary export stays job-local (TASK_28b1).
+    """
+    steps = make_colour_steps(tmp_path)
+    tone = make_tone(tmp_path, "t.wav", 660)
+    project = project_for(steps, tone)
+    paths = {"steps": steps, "t660": tone, "t990": tone}
+    cache = PreviewCache(tmp_path / "cache")
+    store = PreparedAudioCache(tmp_path / "prepared")
+
+    plain = prepare_preview(project, paths, F(0), F(2), cache)
+    assert plain.request.prepared_store is None
+    opted = prepare_preview(project, paths, F(0), F(2), cache, prepared_store=store)
+    assert opted.request.prepared_store is store
+    assert opted.key == plain.key, "opting into stored audio changed what a preview keys on"
+    assert not opted.reused and list(store.root.iterdir()) == []
+
+    render(opted.request)
+    # an early range pays nothing for stored audio, and the rendered file is still the
+    # cache's answer: a second identical request is reused without consulting the store
+    again = prepare_preview(project, paths, F(0), F(2), cache, prepared_store=store)
+    assert again.reused and again.request.destination == opted.request.destination
+    assert list(store.root.iterdir()) == [], "a preview wrote to the store for nothing"
+    assert RenderRequest(project, paths, tmp_path / "export.mp4").prepared_store is None
+
+    # and with no store on the request, the very same render still works (28b1 semantics)
+    unstored = prepare_preview(project, paths, F(1), F(3), cache)
+    assert render(unstored.request).produced_audio_samples > 0
 
 
 def test_a_chunked_preview_covers_the_whole_range(tmp_path):
