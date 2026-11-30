@@ -901,6 +901,40 @@ class GraphBuilder:
         return out
 
     def _audio_item(self, item: AudioItem) -> str:
+        """One contribution, anchored at sample 0 of the render range.
+
+        TASK_27 split this from the processing: all that is left here is placement —
+        exact leading silence when the clip starts inside the range, and the tail pad
+        that makes every contribution the same length as the range.
+        """
+        sliced = self._processed_clip_audio(item)
+        if item.start_sample <= 0:
+            placed = sliced
+        else:
+            q = self.plan.quantisation
+            silence = self._label("sil")
+            self.filter_parts.append(
+                f"anullsrc=r={q.sample_rate}:cl={self.layout},"
+                f"atrim=start_sample=0:end_sample={item.start_sample},{self._aformat()}"
+                f"[{silence}]"
+            )
+            placed = self._label("ap")
+            self.filter_parts.append(
+                f"[{silence}][{sliced}]concat=n=2:v=0:a=1[{placed}]"
+            )
+        # Padded to the whole range before mixing so every contribution is
+        # anchored to the same output sample 0; the mix is then cut once.
+        return self._pad_tail(placed)
+
+    def _processed_clip_audio(self, item: AudioItem) -> str:
+        """This clip's audio, processed and cut to the range, before it is placed.
+
+        The chain ends at the range's own piece with its timestamps rebased: no
+        leading silence, no pad to the full range. That is deliberate, so a
+        different placement can take the contribution as it stands (TASK_27b
+        concatenates them per track) instead of cutting away padding that was
+        added to be cut away again.
+        """
         clip = item.clip
         source = self.sources.get((clip.asset_id, clip.stream_index))
         if source is None:
@@ -962,22 +996,7 @@ class GraphBuilder:
             chain.append("asetpts=PTS-STARTPTS")
         sliced = self._label("as")
         self.filter_parts.append(f"{label_in}{','.join(chain)}[{sliced}]")
-        if item.start_sample <= 0:
-            placed = sliced
-        else:
-            silence = self._label("sil")
-            self.filter_parts.append(
-                f"anullsrc=r={q.sample_rate}:cl={self.layout},"
-                f"atrim=start_sample=0:end_sample={item.start_sample},{self._aformat()}"
-                f"[{silence}]"
-            )
-            placed = self._label("ap")
-            self.filter_parts.append(
-                f"[{silence}][{sliced}]concat=n=2:v=0:a=1[{placed}]"
-            )
-        # Padded to the whole range before mixing so every contribution is
-        # anchored to the same output sample 0; the mix is then cut once.
-        return self._pad_tail(placed)
+        return sliced
 
     def _source_sample_cap(self, item: AudioItem, source: StreamSource) -> int | None:
         """Source-rate sample count covering this clip's whole source slice.

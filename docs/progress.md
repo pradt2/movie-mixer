@@ -8181,3 +8181,50 @@ test file was changed in this task.
     outside this task's boundary; the named section does not price it separately, and the
     `plan` section was not re-run here, so no knock-on to the `build_plan` rows is claimed.
     DONE.
+
+## TASK_27 — Processed clip audio separated from range placement — DONE
+
+- Outcome: `render/graph.py::_audio_item` no longer both processes a clip and places it.
+  `_processed_clip_audio` now owns the contribution chain — stream validation, the exact
+  source read, the source-axis sample cap, rate/layout conversion before any counting,
+  whole-clip tempo and length, fades, gain, the range's `atrim` and its timestamp rebase —
+  and answers one `as`-labelled stream. What is left in `_audio_item` is placement only:
+  exact leading silence when the clip starts inside the range, then the tail pad that makes
+  every contribution as long as the range. The point of the seam is that placement receives
+  a contribution whose extent is already what the plan asked, which is what TASK_27b will
+  concatenate per track instead of padding it out only to cut the padding away again. Mix
+  strategy (`amix=normalize=0:duration=longest`, cut once) is untouched, and no abstraction
+  was added beyond the one helper.
+- Acceptance:
+  - Existing graph checks pass with no assertion edited: all 39 `tests/test_render_graph.py`
+    tests, including the three that pin audio chain order and counts
+    (`test_fades_are_anchored_to_the_clip_then_cut_to_the_range`,
+    `test_the_source_slice_is_bounded_on_the_streams_own_axis`,
+    `test_a_range_inside_a_clip_still_builds_the_whole_clip`) and
+    `test_offset_contribution_gets_exact_leading_silence` for the placement side.
+  - "Same behaviour and graph order" measured, not assumed: argv plus `-filter_complex` for
+    9 configurations (no clip at all; one 48 kHz clip; five ranges of a 96 kHz clip — whole
+    clip inside the range, range starting mid-clip, range both starting and ending inside the
+    clip, range wider than the clip on the right; fades+gain in a mid-chunk; two clips)
+    generated against `HEAD`'s `graph.py` copied aside and against the edited one: 12975
+    bytes each, `diff` empty (`/tmp/opencode/t27/{old,new}.txt`).
+  - Selected decoded-audio timing on rendered PCM:
+    `test_a_range_cut_inside_a_fade_continues_the_ramp` (3 rates) and
+    `test_a_retimed_clip_across_a_chunk_boundary_stays_within_tolerance` pass unmodified.
+  - New seam check `test_the_sliced_contribution_is_cut_to_the_range_before_it_is_placed`:
+    for a plan whose item is `pre_samples=48000`, `samples=144000` in a `total_samples=240000`
+    range, the `as` part ends with
+    `atrim=start_sample=48000:end_sample=192000,asetpts=PTS-STARTPTS[asN]` (extent
+    `192000-48000 == item.samples`), `240000` appears nowhere in that part, and the single
+    stage consuming that label is exactly `[asN]apad,atrim=start_sample=0:end_sample=240000`.
+    So the requested sample extent is proven before placement, not after the pad.
+- Commands/results:
+  - `PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+    tests/test_render_graph.py
+    tests/test_render_audio_timing.py::test_a_range_cut_inside_a_fade_continues_the_ramp
+    tests/test_render_audio_timing.py::test_a_retimed_clip_across_a_chunk_boundary_stays_within_tolerance`
+    → exit 0, **43 passed in 13.23 s**, no skips (`/tmp/opencode/t27/pytest.log`: 39 graph
+    tests, 3 fade-cut rate parameters, 1 retime; Python 3.15.2).
+  - `.venv/bin/ruff check src/video_editor/render/graph.py tests/test_render_graph.py` →
+    `All checks passed!`, exit 0.
+- Deferred: none observed inside this boundary. DONE.

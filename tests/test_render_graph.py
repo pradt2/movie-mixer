@@ -74,6 +74,18 @@ def graph_of(job) -> str:
     return args[args.index("-filter_complex") + 1]
 
 
+def graph_parts(job) -> dict[str, str]:
+    """Every filter part, keyed by the single label it defines.
+
+    Each part ends with the one label it produces, so a stage and the stage that
+    consumes it can be told apart instead of being searched for in one long string.
+    """
+    parts = {}
+    for part in graph_of(job).split(";"):
+        parts[part[part.rindex("[") + 1 : -1]] = part
+    return parts
+
+
 def test_atempo_chain_stays_in_range_and_multiplies_exactly():
     for rate in (F(1), F(2), F(4), F(1, 3), T23976, F(10), F(1, 10)):
         chain = atempo_chain(rate)
@@ -440,6 +452,47 @@ def test_a_range_inside_a_clip_still_builds_the_whole_clip():
     cut = graph.index("atrim=start_sample=96000:end_sample=192000")
     assert "asetpts=PTS-STARTPTS" in graph[cut:], (
         "the range is cut without rebasing its timestamps"
+    )
+
+
+def test_the_sliced_contribution_is_cut_to_the_range_before_it_is_placed():
+    """TASK_27's seam: the processed contribution arrives already exactly cut.
+
+    The chain that processes the clip stops at the range's own piece of it, with the
+    timestamps rebased; the leading silence and the pad to the whole range are a
+    separate stage. So the extent the plan asked for is visible where the clip's
+    audio is finished, and a placement that concatenates instead of mixing cannot
+    inherit padding that it would then have to cut away.
+    """
+    p = register_96k(make_base())
+    # output [2,6) built from source [2,6); this range starts and ends inside it
+    p = add_clip(p, "a1", "at", F(2), F(4), asset="aa96", stream=3, source_in=F(2))
+    plan = build_plan(p, F(3), F(8))
+    item = plan.audio_items[0]
+    assert (item.pre_samples, item.samples, plan.total_samples) == (48000, 144000, 240000)
+    parts = graph_parts(job_for(p, out_start=F(3), out_end=F(8)))
+    sliced = [label for label in parts if label.startswith("as")]
+    assert len(sliced) == 1
+    contribution = parts[sliced[0]]
+    # last two stages: exactly ``samples`` samples starting at ``pre_samples`` of the
+    # clip, rebased to start at 0, and the chain ends there
+    assert contribution.endswith(
+        f"atrim=start_sample={item.pre_samples}"
+        f":end_sample={item.pre_samples + item.samples},asetpts=PTS-STARTPTS[{sliced[0]}]"
+    )
+    assert item.pre_samples + item.samples - item.pre_samples == item.samples
+    # the range's full length appears nowhere in it, and shows up only in the pad
+    # of the one stage that consumes this label
+    assert str(plan.total_samples) not in contribution
+    placed = [
+        label
+        for label, part in parts.items()
+        if label != sliced[0] and f"[{sliced[0]}]" in part
+    ]
+    assert len(placed) == 1, "this contribution is placed by more than one stage"
+    assert parts[placed[0]] == (
+        f"[{sliced[0]}]apad,atrim=start_sample=0:end_sample={plan.total_samples}"
+        f"[{placed[0]}]"
     )
 
 
