@@ -7347,3 +7347,48 @@ test file was changed in this task.
 - Deferred: environment only — `.venv/bin/python` dangles at the removed
   `/usr/bin/python3.14`, so the named command ran under uv's CPython 3.12.13 with the
   existing `.venv/lib/python3.14/site-packages` on `PYTHONPATH`; no repo file changed.
+
+## TASK_22c-fix9 — Measure the small resource baseline before the long install — DONE
+
+- Outcome: in `scripts/desktop_checks/long_project.py`, `check_caches_and_footprint` now
+  installs and measures the 30-clip subset first, then installs the full project and
+  measures it in the same window, and leaves the full document installed. `run()` calls
+  that check before any window installation of the long composition — until then it is
+  only a value built by `AddClipCommand` in memory — so planning, responsiveness, render
+  and persistence run after it on the installed 843-clip document. A worker left by the
+  long workload can therefore no longer raise the baseline it is compared against. The
+  matched view (`FOOTPRINT_VIEW_OFFSET`/`FOOTPRINT_VIEW_PPS`), the active/settled sampling,
+  the allowance still derived from subprocess reader concurrency
+  (`FOOTPRINT_READER_THREADS_PER_CHILD` × child-count difference) and every earlier check
+  are unchanged. Measurement labels now say which measurement ran when, each footprint
+  line prints its clip count, and the install points are printed; one added check asserts
+  the full project is the document left installed for the checks that follow. No extra
+  benchmark, no app worker-policy change and no absolute thread gate.
+- Acceptance:
+  - Order in the actual log (`/tmp/opencode/task22c-fix9/long_project.log`): line 13
+    `installed 1 of 2 in the window: 30 clips`, lines 14-19
+    `small (measured first) peak active [30 clips]: 20 OS threads` (child peak 1, pending
+    peak 4 per line 14) and `small (measured first) settled [30 clips]: 16 OS threads,
+    0 children, decoration queue=0`, then lines 20-21 `installing 2 of 2: the full
+    843 clip project, for the first time` / `installed 2 of 2 in the window: 843 clips`,
+    lines 22-27 `long (measured second) peak active [843 clips]: 18 OS threads` (child
+    peak 1) and `long (measured second) settled [843 clips]: 16 OS threads, 0 children`.
+  - Growth (log line 28): peak active 20 → 18, settled 16 → 16, so growth `0` against the
+    existing allowance `2` (child-count difference `0` × `2` reader threads, floored at 1).
+    The small baseline is the conservative side: its active window still held
+    `import-worker-1`/`import-worker-2` from the media import, i.e. nothing from the long
+    workload. No unexplained growth, no tolerance or baseline was changed.
+  - Same run, remaining checks on the full project all pass (log lines 31-57): full-document
+    check, whole-timeline planning 0.62 s, mid-timeline window plan 4.2 ms, still at 5400 s,
+    5 child widgets for 843 clips, repaints 24.4/11.4/7.4 ms, hit-test 58.7 ms, 200 playhead
+    moves 54.6 ms, edit+undo 25.1 ms, 10.000 s window from one writer process, peak 3 children,
+    save/reload 843 clips. `OK: 0 failed check(s)`.
+- Commands/results:
+  - `PYTHONFAULTHANDLER=1 PYTHONPATH=src:$PWD/.venv/lib/python3.14/site-packages
+    QT_QPA_PLATFORM=offscreen <uv cpython-3.12.13>/bin/python3.12 scripts/long_project_check.py`
+    -> exit 0 (`exit=0` recorded in the log), 0 failed checks, nothing skipped; background run,
+    wall clock not captured.
+  - `.venv/bin/ruff check scripts/desktop_checks/long_project.py` -> `All checks passed!`, exit 0.
+- Deferred: environment only — `.venv/bin/python` still dangles at the removed
+  `/usr/bin/python3.14`, so the named command ran under uv's CPython 3.12.13 with the existing
+  `.venv/lib/python3.14/site-packages` on `PYTHONPATH`; no repo file changed. DONE.

@@ -14,7 +14,10 @@ of clips, three tracks, mixed rates) from real probed media, and measures:
 * that clip hit-testing, playhead moves, an edit plus its undo, and saving and
   reopening stay usable;
 * that the decoration caches and the job queue stay inside their budgets;
-* how many child processes and threads are alive, and the peak memory.
+* how many child processes and threads are alive, and the peak memory — measured
+  on a small subset of the same project **before** the long project is ever put in
+  the window, so background work left by the long workload cannot inflate the
+  baseline it is compared against;
 
 Nothing here renders two hours of film: the full-length *plan* is exercised, plus
 one 10-second render window deep in the timeline, which is what a review pass
@@ -209,9 +212,11 @@ def _footprint_sample() -> dict:
     }
 
 
-def _footprint_text(label: str, sample: dict, children: list[str], pending: int) -> str:
+def _footprint_text(label: str, sample: dict, children: list[str], pending: int,
+                    clips: int | None = None) -> str:
+    head = f"{label} [{clips} clips]" if clips is not None else label
     return (
-        f"{label}: {sample['os_threads']} OS threads, "
+        f"{head}: {sample['os_threads']} OS threads, "
         f"{len(sample['python_threads'])} Python workers {sample['python_threads']}, "
         f"{len(sample['runner_threads'])} runner threads, "
         f"{sample['unaccounted_native_threads']} unaccounted native threads, "
@@ -220,7 +225,11 @@ def _footprint_text(label: str, sample: dict, children: list[str], pending: int)
 
 
 def _measure_footprint(win, project: Project, label: str, report: Report) -> dict:
-    """Measure the same bounded decoration workload on *project*."""
+    """Measure the same bounded decoration workload on *project*.
+
+    *label* names which measurement this is, so the log alone shows the order the
+    two projects were installed and measured in.
+    """
     win.timeline.set_view(FOOTPRINT_VIEW_OFFSET, FOOTPRINT_VIEW_PPS)
     G.pump(100)
     win.decorations.invalidate()
@@ -257,22 +266,24 @@ def _measure_footprint(win, project: Project, label: str, report: Report) -> dic
     observed_max = max(peak_active_os, settled_os)
 
     budget = ENVELOPE_BUDGET + STRIP_BUDGET
+    clips = len(project.clips)
     report.check(
         f"{label}: at least one active background decoration job was observed",
         bool(active_samples),
-        f"clips={len(project.clips)}, pending peak={peak_pending}, "
+        f"clips={clips}, pending peak={peak_pending}, "
         f"child peak={peak_active_children}",
     )
     report.check(
         f"{label}: the settled footprint sample was taken after pending work and children ended",
         settled_sample is not None,
-        _footprint_text("settled", settled_sample or {}, settled_children, settled_pending),
+        _footprint_text("settled", settled_sample or {}, settled_children, settled_pending,
+                        clips),
     )
     report.check(
         f"{label}: decoration caches stay inside their byte budget",
         win.decorations.cached_bytes <= budget,
         f"{win.decorations.cached_bytes} bytes held against a {budget} byte budget, "
-        f"{len(project.clips)} clips",
+        f"{clips} clips",
     )
     report.check(
         f"{label}: the decoration job queue stays bounded however long the timeline is",
@@ -292,15 +303,16 @@ def _measure_footprint(win, project: Project, label: str, report: Report) -> dic
         "unaccounted_native_threads": max(
             sample["unaccounted_native_threads"] for sample, _c, _p in active_samples
         ) if active_samples else 0,
-    }, [command for _s, children, _p in active_samples for command in children], peak_pending))
+    }, [command for _s, children, _p in active_samples for command in children], peak_pending,
+        clips))
     if settled_sample is not None:
         print(_footprint_text(
-            f"{label} settled", settled_sample, settled_children, settled_pending
+            f"{label} settled", settled_sample, settled_children, settled_pending, clips
         ))
 
     return {
         "label": label,
-        "clips": len(project.clips),
+        "clips": clips,
         "active_samples": len(active_samples),
         "peak_active_os_threads": peak_active_os,
         "settled_os_threads": settled_os,
@@ -428,6 +440,13 @@ def check_caches_and_footprint(win, project: Project, report: Report) -> None:
     legitimately change with an active child. The corrected comparison uses the
     same view and decoration request on a smaller project drawn from the long
     scene, then checks that worker concurrency does not scale with clip count.
+
+    The smaller project is installed and measured **first**, before the long
+    project has ever been put in the window: a worker the long workload leaves
+    behind would otherwise raise the baseline it is compared against. The full
+    project is installed afterwards and stays installed for the checks that
+    follow. Building the long project in memory beforehand is not a problem —
+    nothing touches the window until the small baseline has been taken.
     """
     original_project = project
     small_project = replace(original_project, clips=original_project.clips[:FOOTPRINT_CLIP_SAMPLE])
@@ -438,13 +457,27 @@ def check_caches_and_footprint(win, project: Project, report: Report) -> None:
                  f"{len(small_project.clips)} vs {len(original_project.clips)} clips, "
                  f"{len(small_project.tracks)} tracks")
 
-    long_footprint = _measure_footprint(win, original_project, "long", report)
+    print(f"measurement order: small {len(small_project.clips)} clips installed and measured "
+          f"first, then long {len(original_project.clips)} clips installed for the first time "
+          f"and measured in the same window; both use view offset "
+          f"{float(FOOTPRINT_VIEW_OFFSET)} s at {float(FOOTPRINT_VIEW_PPS)} px/s")
 
+    # the bin already holds the imported editions: the window takes the composition
+    # onto that same catalogue, as one document
     win.install_document(win.session.document.with_project(small_project))
     G.pump(500)
-    small_footprint = _measure_footprint(win, small_project, "small", report)
+    print(f"installed 1 of 2 in the window: {len(win.session.project.clips)} clips "
+          f"(small baseline: the first {len(small_project.clips)} of "
+          f"{len(original_project.clips)}; the remaining "
+          f"{len(original_project.clips) - len(small_project.clips)} are not installed yet)")
+    small_footprint = _measure_footprint(win, small_project, "small (measured first)", report)
+
+    print(f"installed 1 of 2 measured; now installing 2 of 2: the full "
+          f"{len(original_project.clips)} clip project, for the first time")
     win.install_document(win.session.document.with_project(original_project))
     G.pump(500)
+    print(f"installed 2 of 2 in the window: {len(win.session.project.clips)} clips (long)")
+    long_footprint = _measure_footprint(win, original_project, "long (measured second)", report)
 
     long_children = long_footprint["peak_active_children"]
     small_children = small_footprint["peak_active_children"]
@@ -457,12 +490,13 @@ def check_caches_and_footprint(win, project: Project, report: Report) -> None:
     report.check(
         "background work does not grow one thread per clip or per track",
         growth <= allowed_growth,
-        f"long {long_footprint['clips']} clips peak active "
-        f"{long_footprint['peak_active_os_threads']}/"
-        f"settled {long_footprint['settled_os_threads']} OS threads vs small "
-        f"{small_footprint['clips']} clips {small_footprint['peak_active_os_threads']}/"
-        f"{small_footprint['settled_os_threads']}; growth {growth}, allowance {allowed_growth} "
-        f"from child-count difference {child_difference} x "
+        f"small baseline {small_footprint['clips']} clips measured before the long install: "
+        f"peak active {small_footprint['peak_active_os_threads']}/"
+        f"settled {small_footprint['settled_os_threads']} OS threads vs long "
+        f"{long_footprint['clips']} clips measured second: peak active "
+        f"{long_footprint['peak_active_os_threads']}/settled "
+        f"{long_footprint['settled_os_threads']}; growth {growth}, allowance "
+        f"{allowed_growth} from child-count difference {child_difference} x "
         f"{FOOTPRINT_READER_THREADS_PER_CHILD} runner threads",
     )
     print(f"HISTORICAL OS-thread telemetry: long peak {long_footprint['observed_max_os_threads']}, "
@@ -472,6 +506,11 @@ def check_caches_and_footprint(win, project: Project, report: Report) -> None:
                  and small_footprint["peak_active_children"] <= 4,
                  f"long peak {long_footprint['peak_active_children']} child process(es), "
                  f"small peak {small_footprint['peak_active_children']} child process(es)")
+
+    report.check("the full project is the document left in the window for the checks that follow",
+                 win.session.project.clips == original_project.clips,
+                 f"{len(win.session.project.clips)} clips installed, "
+                 f"{len(original_project.clips)} expected")
 
 
 def run() -> int:
@@ -492,19 +531,18 @@ def run() -> int:
                  len(project.clips) >= 300 and project.output_end() >= TWO_HOURS,
                  f"{len(project.clips)} clips, {float(project.output_end()):.0f} s")
 
-    # the bin already holds the imported editions: the window takes the
-    # composition onto that same catalogue, as one document
-    win.install_document(win.session.document.with_project(project))
-    G.pump(500)
+    # Nothing is put in the window until the small resource baseline has been
+    # taken: the long composition is only a value in memory so far. This check
+    # installs the small subset, measures it, then installs the full project and
+    # leaves it there for every check below.
+    print("\ncaches and footprint (resource baseline before the long install)")
+    check_caches_and_footprint(win, project, report)
 
     print("\nplanning")
     check_planning(project, paths, report)
 
     print("\nresponsiveness")
     check_responsiveness(win, project, report)
-
-    print("\ncaches and footprint")
-    check_caches_and_footprint(win, project, report)
 
     print("\nrender window mid-timeline")
     check_render_window(win, project, paths, report)
