@@ -7236,3 +7236,31 @@ BLOCKED
     -> All checks passed!, exit 0.
 
 - Deferred: none.
+
+## TASK_22c-fix6 — Test bounded resource growth rather than a fixed OS thread count — DONE
+
+- Outcome: `check_caches_and_footprint` now measures the long project and a 30-clip
+  project built with `dataclasses.replace` from it using the same tracks, sources, output
+  settings, timeline view and bounded decoration request. It samples active and settled
+  states, reports `/proc` OS-thread and child counts, runner-thread names, unaccounted
+  native threads, decoration queue/cache bounds, and compares matched active/settled
+  states. The old absolute 16-thread reading remains telemetry only.
+- Allowance: each active child process can own two subprocess reader threads
+  (`process-runner-stdout` and `process-runner-stderr`). The growth gate allows the
+  observed child-count difference multiplied by two, with a minimum one pair. It is not
+  selected from the final thread totals.
+- Observed actual comparison (`/tmp/opencode/m22f-fix6b/run.log`):
+  - long: 843 clips, peak active 4 queued decoration jobs, 2 active child processes,
+    peak active 20 OS threads, settled 16 OS threads.
+  - small: 30 clips, peak active 4 queued decoration jobs, 1 active child process,
+    peak active 18 OS threads, settled 16 OS threads.
+  - active child difference 1, growth 2 threads, allowance 2 threads. Historical
+    telemetry: long peak 20, small peak 18, old gate 16.
+- Retained checks: decoration byte budgets, queue bounds, child cap, one render per
+  window, long planning responsiveness, hit testing/playhead/edit/undo, save/read and
+  persistence all completed and passed.
+- Commands/results:
+  - `VIDEO_EDITOR_CHECK_DIR=/tmp/opencode/m22f-fix6b PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/long_project_check.py`
+    -> `OK: 0 failed check(s)`, exit 0.
+  - `ruff check scripts/desktop_checks/long_project.py` -> All checks passed!, exit 0.
+- Deferred: none.

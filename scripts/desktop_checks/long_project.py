@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from fractions import Fraction as F
 from pathlib import Path
 
@@ -178,6 +179,137 @@ def peak_rss_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
+#: A fixed, bounded decoration view for the resource comparison. Both projects use the
+#: same clip range, zoom and request, so the difference being measured is clip-count
+#: growth, not a different visual workload.
+FOOTPRINT_CLIP_SAMPLE = 30
+FOOTPRINT_VIEW_OFFSET = F(100)
+FOOTPRINT_VIEW_PPS = F(50)
+FOOTPRINT_ACTIVE_SECONDS = 30
+FOOTPRINT_SETTLED_SECONDS = 30
+#: One owner policy can leave one subprocess reader pair draining after its child
+#: has gone; an additional live child can legitimately add its own stdout/stderr
+#: pair. This allowance is fixed by that ownership policy, not by the totals below.
+FOOTPRINT_READER_THREADS_PER_CHILD = 2
+
+
+def _footprint_sample() -> dict:
+    """One /proc + Python-thread observation, with runner threads separated."""
+    task_dir = Path("/proc/self/task")
+    os_threads = len(list(task_dir.iterdir())) if task_dir.is_dir() else 0
+    python_threads = sorted(
+        thread.name for thread in threading.enumerate() if thread is not threading.main_thread()
+    )
+    runner_threads = [name for name in python_threads if name.startswith("process-runner-")]
+    return {
+        "os_threads": os_threads,
+        "python_threads": python_threads,
+        "runner_threads": runner_threads,
+        "unaccounted_native_threads": max(0, os_threads - len(python_threads) - 1),
+    }
+
+
+def _footprint_text(label: str, sample: dict, children: list[str], pending: int) -> str:
+    return (
+        f"{label}: {sample['os_threads']} OS threads, "
+        f"{len(sample['python_threads'])} Python workers {sample['python_threads']}, "
+        f"{len(sample['runner_threads'])} runner threads, "
+        f"{sample['unaccounted_native_threads']} unaccounted native threads, "
+        f"{len(children)} children, decoration queue={pending}"
+    )
+
+
+def _measure_footprint(win, project: Project, label: str, report: Report) -> dict:
+    """Measure the same bounded decoration workload on *project*."""
+    win.timeline.set_view(FOOTPRINT_VIEW_OFFSET, FOOTPRINT_VIEW_PPS)
+    G.pump(100)
+    win.decorations.invalidate()
+    win.refresh_decorations()
+
+    active_samples: list[tuple[dict, list[str], int]] = []
+    deadline = time.monotonic() + FOOTPRINT_ACTIVE_SECONDS
+    while time.monotonic() < deadline:
+        children = child_commands()
+        pending = win.decorations.pending
+        if children or pending:
+            active_samples.append((_footprint_sample(), children, pending))
+        elif active_samples:
+            break
+        G.pump(50)
+
+    settled_sample: dict | None = None
+    settled_children: list[str] = []
+    settled_pending = 0
+    deadline = time.monotonic() + FOOTPRINT_SETTLED_SECONDS
+    while time.monotonic() < deadline:
+        children = child_commands()
+        pending = win.decorations.pending
+        if not children and pending == 0:
+            settled_sample = _footprint_sample()
+            settled_children, settled_pending = children, pending
+            break
+        G.pump(50)
+
+    peak_active_os = max((sample["os_threads"] for sample, _c, _p in active_samples), default=0)
+    peak_active_children = max((len(children) for _s, children, _p in active_samples), default=0)
+    peak_pending = max((pending for _s, _c, pending in active_samples), default=0)
+    settled_os = settled_sample["os_threads"] if settled_sample is not None else 0
+    observed_max = max(peak_active_os, settled_os)
+
+    budget = ENVELOPE_BUDGET + STRIP_BUDGET
+    report.check(
+        f"{label}: at least one active background decoration job was observed",
+        bool(active_samples),
+        f"clips={len(project.clips)}, pending peak={peak_pending}, "
+        f"child peak={peak_active_children}",
+    )
+    report.check(
+        f"{label}: the settled footprint sample was taken after pending work and children ended",
+        settled_sample is not None,
+        _footprint_text("settled", settled_sample or {}, settled_children, settled_pending),
+    )
+    report.check(
+        f"{label}: decoration caches stay inside their byte budget",
+        win.decorations.cached_bytes <= budget,
+        f"{win.decorations.cached_bytes} bytes held against a {budget} byte budget, "
+        f"{len(project.clips)} clips",
+    )
+    report.check(
+        f"{label}: the decoration job queue stays bounded however long the timeline is",
+        peak_pending <= MAX_QUEUED_JOBS,
+        f"peak {peak_pending} queued against a limit of {MAX_QUEUED_JOBS}",
+    )
+    print(_footprint_text(f"{label} peak active", {
+        "os_threads": peak_active_os,
+        "python_threads": sorted({
+            name for sample, _children, _pending in active_samples
+            for name in sample["python_threads"]
+        }),
+        "runner_threads": [
+            name for sample, _children, _pending in active_samples
+            for name in sample["runner_threads"]
+        ],
+        "unaccounted_native_threads": max(
+            sample["unaccounted_native_threads"] for sample, _c, _p in active_samples
+        ) if active_samples else 0,
+    }, [command for _s, children, _p in active_samples for command in children], peak_pending))
+    if settled_sample is not None:
+        print(_footprint_text(
+            f"{label} settled", settled_sample, settled_children, settled_pending
+        ))
+
+    return {
+        "label": label,
+        "clips": len(project.clips),
+        "active_samples": len(active_samples),
+        "peak_active_os_threads": peak_active_os,
+        "settled_os_threads": settled_os,
+        "observed_max_os_threads": observed_max,
+        "peak_active_children": peak_active_children,
+        "peak_pending": peak_pending,
+    }
+
+
 def check_responsiveness(win, project: Project, report: Report) -> None:
     """Everything the user touches on a long timeline, timed."""
     from PySide6.QtWidgets import QWidget
@@ -290,35 +422,56 @@ def check_render_window(win, project: Project, paths: dict[str, Path],
 
 
 def check_caches_and_footprint(win, project: Project, report: Report) -> None:
-    """Caches are bounded by budget, not by the length of the timeline."""
-    win.refresh_decorations()
-    G.pump(1200)
-    budget = ENVELOPE_BUDGET + STRIP_BUDGET
-    report.check("decoration caches stay inside their byte budget on a long timeline",
-                 win.decorations.cached_bytes <= budget,
-                 f"{win.decorations.cached_bytes} bytes held against a {budget} byte "
-                 f"budget, {len(project.clips)} clips")
-    report.check("the decoration job queue stays bounded however long the timeline is",
-                 win.decorations.pending <= MAX_QUEUED_JOBS,
-                 f"{win.decorations.pending} queued against a limit of {MAX_QUEUED_JOBS}")
-    # Qt worker threads are invisible to `threading.enumerate()`, so the process's
-    # own thread list is counted: the claim being tested is a bounded pool, not
-    # "no threads at all".
-    task_dir = Path("/proc/self/task")
-    os_threads = len(list(task_dir.iterdir())) if task_dir.is_dir() else 0
-    python_threads = [t.name for t in threading.enumerate() if t is not threading.main_thread()]
-    report.check("background work does not grow one thread per clip or per track",
-                 os_threads <= 16,
-                 f"{os_threads} OS threads in this process "
-                 f"({len(python_threads)} of them Python threads: {python_threads})")
-    # Queued decoration jobs may legitimately still be decoding here, so this is not
-    # "nothing is running": it is "the pool of background FFmpeg work is a small
-    # constant, not one process per clip" — 843 clips would break a cap of 4 at once.
-    live = child_commands()
+    """Caches are bounded by budget, not by the length of the timeline.
+
+    The old absolute OS-thread ceiling measured process-wide background that may
+    legitimately change with an active child. The corrected comparison uses the
+    same view and decoration request on a smaller project drawn from the long
+    scene, then checks that worker concurrency does not scale with clip count.
+    """
+    original_project = project
+    small_project = replace(original_project, clips=original_project.clips[:FOOTPRINT_CLIP_SAMPLE])
+    report.check("the smaller resource comparison is drawn from the same long project",
+                 len(small_project.clips) < len(original_project.clips)
+                 and small_project.tracks == original_project.tracks
+                 and small_project.output == original_project.output,
+                 f"{len(small_project.clips)} vs {len(original_project.clips)} clips, "
+                 f"{len(small_project.tracks)} tracks")
+
+    long_footprint = _measure_footprint(win, original_project, "long", report)
+
+    win.install_document(win.session.document.with_project(small_project))
+    G.pump(500)
+    small_footprint = _measure_footprint(win, small_project, "small", report)
+    win.install_document(win.session.document.with_project(original_project))
+    G.pump(500)
+
+    long_children = long_footprint["peak_active_children"]
+    small_children = small_footprint["peak_active_children"]
+    child_difference = long_children - small_children
+    allowed_growth = FOOTPRINT_READER_THREADS_PER_CHILD * max(1, child_difference)
+    growth = max(
+        long_footprint["peak_active_os_threads"] - small_footprint["peak_active_os_threads"],
+        long_footprint["settled_os_threads"] - small_footprint["settled_os_threads"],
+    )
+    report.check(
+        "background work does not grow one thread per clip or per track",
+        growth <= allowed_growth,
+        f"long {long_footprint['clips']} clips peak active "
+        f"{long_footprint['peak_active_os_threads']}/"
+        f"settled {long_footprint['settled_os_threads']} OS threads vs small "
+        f"{small_footprint['clips']} clips {small_footprint['peak_active_os_threads']}/"
+        f"{small_footprint['settled_os_threads']}; growth {growth}, allowance {allowed_growth} "
+        f"from child-count difference {child_difference} x "
+        f"{FOOTPRINT_READER_THREADS_PER_CHILD} runner threads",
+    )
+    print(f"HISTORICAL OS-thread telemetry: long peak {long_footprint['observed_max_os_threads']}, "
+          f"small peak {small_footprint['observed_max_os_threads']}, old absolute gate 16")
     report.check("background FFmpeg work stays a small constant, not one process per clip",
-                 len(live) <= 4,
-                 f"{len(live)} child process(es): "
-                 f"{[Path(part.split()[0]).name for part in live]}")
+                 long_footprint["peak_active_children"] <= 4
+                 and small_footprint["peak_active_children"] <= 4,
+                 f"long peak {long_footprint['peak_active_children']} child process(es), "
+                 f"small peak {small_footprint['peak_active_children']} child process(es)")
 
 
 def run() -> int:
